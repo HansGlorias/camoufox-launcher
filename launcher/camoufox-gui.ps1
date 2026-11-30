@@ -445,6 +445,7 @@ function Show-Overview($s) {
 
     $cards = @()
     $cards += New-ProxyCard $s
+    $cards += New-SwitchesCard $s
 
     $system = @()
     if ($s.OS -eq 'хост') {
@@ -471,7 +472,18 @@ function Show-Overview($s) {
     $cores = $c['navigator.hardwareConcurrency']
     $hardware += @{ K = 'Процессор'; V = $(if ($cores -is [int] -and $cores -gt 0) { Get-CoresText $cores } else { 'как у хоста' }) }
     if ($c.Contains('navigator.maxTouchPoints')) { $hardware += @{ K = 'Касания'; V = [string]$c['navigator.maxTouchPoints'] } }
-    $cards += New-Card 'Экран и железо' $hardware
+    $hardwareTone = ''
+    $display = Get-DisplayScreen
+    if ($display -and (Test-Number $c['screen.width']) -and (Test-Number $c['screen.height']) -and
+        ([int]$c['screen.width'] -ne $display.Width -or [int]$c['screen.height'] -ne $display.Height)) {
+        $hardware += New-Text "Монитор этой машины — $($display.Text): экран личности с ним не совпадает." 'WarnBrush' 12.5
+        $fit = New-Button "Экран по монитору" ([string][char]0xE7F4) { param($n) Set-IdentityScreenUi $n } $s.Name
+        $fit.HorizontalAlignment = 'Left'; $fit.Margin = '0,6,0,0'
+        $fit.ToolTip = 'Экран и рабочая область — как у монитора, окно ужимается под них; остальное железо не меняется'
+        $hardware += $fit
+        $hardwareTone = 'warn'
+    }
+    $cards += New-Card 'Экран и железо' $hardware $hardwareTone
 
     $language = @()
     $language += @{ K = 'Языки'; V = $s.LangList }
@@ -2136,6 +2148,199 @@ function Remove-IdentityProxyUi([string]$Name) {
     Set-Status "«$Name»: прокси убран" 'ok'
 }
 
+# ---- переключатели личности -------------------------------------------
+
+function New-SwitchesCard($s) {
+    $rows = @()
+    foreach ($key in $IdentitySwitches.Keys) {
+        $meta = $IdentitySwitches[$key]
+        $box = New-Object System.Windows.Controls.CheckBox
+        $box.IsChecked = [bool]$s.Switches[$key]
+        $box.Margin = '0,3,0,4'
+        $box.VerticalContentAlignment = 'Top'
+        $label = New-Text $meta.Title 'TextBrush' 13
+        $box.Content = $label
+        $box.ToolTip = $meta.Hint
+        $box.Tag = @{ Name = $s.Name; Key = $key }
+        $box.Add_Click({ $t = $this.Tag; $on = [bool]$this.IsChecked; Invoke-Safe { Set-IdentitySwitchUi $t.Name $t.Key $on } })
+        $rows += $box
+    }
+    $note = New-Text 'Подробности — в подсказке у каждого пункта. Меняется файл личности, действует со следующего запуска браузера.' 'DimBrush' 12
+    $note.Margin = '0,4,0,0'
+    $rows += $note
+    return New-Card 'Переключатели' $rows
+}
+
+function Set-IdentitySwitchUi([string]$Name, [string]$Key, [bool]$On) {
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) {
+        Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'
+        Show-Selected
+        return
+    }
+    $saved = Set-IdentitySwitch $Name $Key $On
+    if (-not $saved.Saved) { Set-Status ('Не записано: ' + ($saved.Summary.Errors -join '; ')) 'err'; Show-Selected; return }
+    Import-Summaries $Name
+    $title = $IdentitySwitches[$Key].Title
+    $when = if ($script:Running[$Name]) { ' · браузер открыт: подействует после перезапуска' } else { '' }
+    Set-Status ("«$Name»: $title — " + $(if ($On) { 'включено' } else { 'выключено' }) + $when) 'ok'
+}
+
+# Экран личности не совпадает с монитором этой машины — подогнать одной кнопкой.
+function Set-IdentityScreenUi([string]$Name) {
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
+    $d = Get-DisplayScreen
+    $answer = Show-Dialog -Title "Экран «$Name» по монитору?" -Buttons @('Подогнать', 'Отмена') `
+        -Message "Экран личности станет $($d.Text) (рабочая область $($d.AvailWidth) × $($d.AvailHeight)), окно браузера ужмётся под него. Остальное железо не меняется. Сайты, где личность уже бывала, увидят другой экран."
+    if ($answer.Index -ne 0) { return }
+    $saved = Set-IdentityScreenToDisplay $Name
+    if (-not $saved.Saved) { Set-Status ('Не записано: ' + ($saved.Summary.Errors -join '; ')) 'err'; return }
+    Import-Summaries $Name
+    Set-Status "«$Name»: экран $($d.Text), как у монитора" 'ok'
+}
+
+# ---- бэкап личностей --------------------------------------------------
+
+function Backup-IdentitiesUi {
+    $dialog = New-Object Microsoft.Win32.SaveFileDialog
+    $dialog.Title = 'Бэкап личностей'
+    $default = Get-DefaultBackupPath
+    $dialog.InitialDirectory = Split-Path $default
+    $dialog.FileName = Split-Path $default -Leaf
+    $dialog.Filter = 'Zip-архив (*.zip)|*.zip'
+    $dialog.OverwritePrompt = $true
+    if (-not $dialog.ShowDialog($script:Window)) { return }
+    $r = Backup-Identities $dialog.FileName
+    Set-Status ('Бэкап: {0} ({1} файлов, {2}). Профили браузера (куки, история) в него не входят.' -f $r.Path, $r.Count, (Format-Size $r.Size)) 'ok'
+}
+
+# ---- версия и обновление лаунчера --------------------------------------
+
+$script:LauncherVersion = $null
+$script:UpdateState = $null    # последняя проверка (update-check.json)
+$script:UpdateError = $null    # ошибка последней проверки или обновления в этом окне
+
+function Update-UpdateIndicator {
+    $ui = $script:Ui
+    $st = $script:UpdateState
+    if ($st -and $st['newer']) {
+        $ui.BtnUpdate.Visibility = 'Visible'
+        $ui.BtnUpdateText.Text = "Обновление $($st['latest'])"
+    } else { $ui.BtnUpdate.Visibility = 'Collapsed' }
+    $ui.FooterText.Text = $Root + "`n" + $(if ($script:LauncherVersion) { "лаунчер $($script:LauncherVersion)" } else { 'версия лаунчера неизвестна' })
+}
+
+# Сохранённый итог прошлой проверки — с поправкой на текущую версию (могли обновиться руками).
+function Import-UpdateState {
+    $script:LauncherVersion = Get-LauncherVersion
+    $st = Get-LauncherUpdateState
+    if ($st) {
+        $cur = ConvertTo-LauncherVersion $script:LauncherVersion
+        $new = ConvertTo-LauncherVersion ([string]$st['latest'])
+        $st['newer'] = [bool]($new -and (-not $cur -or $new -gt $cur))
+    }
+    $script:UpdateState = $st
+    Update-UpdateIndicator
+}
+
+function New-LauncherCard {
+    $rows = @()
+    $st = $script:UpdateState
+    $isGit = Test-LauncherIsGit
+    $rows += @{ K = 'Версия'; V = $(if ($script:LauncherVersion) { $script:LauncherVersion } else { 'неизвестна (нет version.txt — копия не из релиза)' }) }
+    $rows += @{ K = 'На GitHub'; V = $(if ($st) { "$($st['latest']) · проверено $($st['checked'])" } else { 'ещё не проверялось' }) }
+    $tone = ''
+    if ($st -and $st['newer']) { $rows += New-Text "Вышла $($st['latest']). Личности, профили браузера, движок и генератор при обновлении не трогаются." 'WarnBrush' 12.5; $tone = 'warn' }
+    elseif ($st) { $rows += New-Text 'Стоит последняя версия.' 'OkBrush' 12.5 }
+    if ($isGit) { $rows += New-Text 'Папка — git-клон: обновление через git pull, кнопка «Обновить» выключена.' 'DimBrush' 12 }
+    if ($script:UpdateError) { $rows += New-Text $script:UpdateError 'ErrBrush' 12.5; $tone = 'err' }
+
+    $checking = Test-TaskRunning 'update-check'; $updating = Test-TaskRunning 'self-update'
+    if ($updating) { $rows += New-Text ('Обновляю… ' + (Get-TaskLastLine 'self-update')) 'DimBrush' 12 }
+    $wrap = New-Object System.Windows.Controls.WrapPanel
+    $wrap.Margin = '0,8,0,0'
+    if ($st -and $st['newer']) {
+        $up = New-Button "Обновить до $($st['latest'])" ([string][char]0xE896) { Start-SelfUpdate } $null 'BtnPrimary'
+        $up.IsEnabled = -not $isGit -and -not $updating -and -not $checking
+        $up.Margin = '0,0,8,0'
+        [void]$wrap.Children.Add($up)
+    }
+    $check = New-Button $(if ($checking) { 'Проверяю…' } else { 'Проверить обновления' }) ([string][char]0xE72C) { Start-UpdateCheck } $null
+    $check.IsEnabled = -not $checking -and -not $updating
+    $check.Margin = '0,0,8,0'
+    [void]$wrap.Children.Add($check)
+    if ($st -and $st['page']) {
+        $page = New-Button 'Что нового' ([string][char]0xE8A7) { param($u) Start-Process $u } ([string]$st['page']) 'BtnGhost'
+        $page.ToolTip = [string]$st['page']
+        [void]$wrap.Children.Add($page)
+    }
+    $rows += $wrap
+    $auto = New-Object System.Windows.Controls.CheckBox
+    $auto.IsChecked = [bool](Get-LauncherSetting 'updateCheck' $true)
+    $auto.Content = New-Text 'Проверять обновления при запуске (раз в 12 часов, запрос к api.github.com)' 'TextBrush' 12.5
+    $auto.Margin = '0,8,0,0'
+    $auto.Add_Click({ $on = [bool]$this.IsChecked; Invoke-Safe { Set-LauncherSetting 'updateCheck' $on; Set-Status $(if ($on) { 'Проверка обновлений при запуске включена' } else { 'Проверка обновлений при запуске выключена' }) } })
+    $rows += $auto
+    return New-Card 'Лаунчер' $rows $tone
+}
+
+function Start-UpdateCheck([switch]$Quiet) {
+    $script:UpdateError = $null
+    if (Start-BackgroundTask 'update-check' 'update-check' @{} 'Complete-UpdateCheck' @{ Quiet = [bool]$Quiet; Title = 'проверка обновлений' }) {
+        if (-not $Quiet) { Set-Status 'Проверяю обновления лаунчера…' }
+    }
+}
+
+function Complete-UpdateCheck($Result, $Context) {
+    if ($Result['ok']) {
+        $script:UpdateState = $Result['data']
+        Update-UpdateIndicator
+        $st = $script:UpdateState
+        if ($st['newer']) { Set-Status "Вышла новая версия лаунчера: $($st['latest']) (раздел «Движок» → «Лаунчер»)" 'warn' }
+        elseif (-not $Context.Quiet) { Set-Status "Лаунчер свежий: $($st['latest'])" 'ok' }
+    } else {
+        # Тихая проверка при запуске (нет сети) не шумит в строке состояния.
+        if (-not $Context.Quiet) { $script:UpdateError = 'Проверка не удалась: ' + $Result['error']; Set-Status $script:UpdateError 'err' }
+        Write-GuiLog ('update-check: ' + $Result['error'])
+    }
+    if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
+}
+
+function Start-SelfUpdate {
+    $st = $script:UpdateState
+    if (Test-EditorDirty) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
+    $answer = Show-Dialog -Title "Обновить лаунчер до $($st['latest'])?" -Buttons @('Обновить', 'Отмена') `
+        -Message ("Скачаю архив релиза с GitHub, сверю SHA256 и положу его файлы поверх этой папки. Не трогаются: identities\, свои пресеты, engine\, runtime\, addons\ и профили браузера. Заменённые файлы сохранятся в $LauncherStateDir\update-backup\. Потом окно попросит перезапуск.")
+    if ($answer.Index -ne 0) { return }
+    $script:UpdateError = $null
+    if (Start-BackgroundTask 'self-update' 'self-update' @{} 'Complete-SelfUpdate' @{ Title = 'обновление лаунчера' }) {
+        Set-Status 'Обновляю лаунчер…'
+        if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
+    }
+}
+
+function Complete-SelfUpdate($Result, $Context) {
+    if (-not $Result['ok']) {
+        $script:UpdateError = 'Обновление не удалось: ' + $Result['error']
+        Set-Status $script:UpdateError 'err'
+        if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
+        return
+    }
+    $d = $Result['data']
+    Import-UpdateState
+    if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
+    $backup = if ($d['backup']) { " Прежние файлы — в $($d['backup'])." } else { '' }
+    $answer = Show-Dialog -Title "Лаунчер обновлён до $($d['to'])" -Buttons @('Перезапустить окно', 'Позже') `
+        -Message ("Заменено файлов: $($d['changed']), новых: $($d['added']).$backup Окно работает на старом коде, пока его не перезапустить.")
+    Set-Status "Лаунчер обновлён: $($d['from']) → $($d['to'])" 'ok'
+    if ($answer.Index -eq 0) { Restart-LauncherWindow }
+}
+
+function Restart-LauncherWindow {
+    if (Test-LauncherExe) { Start-Process -FilePath $LauncherExe -WorkingDirectory $Root }
+    else { Start-Process -FilePath 'powershell.exe' -ArgumentList ('-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File "{0}"' -f (Join-Path $PSScriptRoot 'camoufox-gui.ps1')) }
+    $script:Window.Close()
+}
+
 # ---- новая личность через camoucore -----------------------------------
 
 $script:GenMode = 'preset'
@@ -2292,6 +2497,9 @@ function Show-EnginePage {
     $panel.Children.Clear()
     $inv = @(Get-EngineInventory)
     $busyEngine = @($script:Tasks.Keys | Where-Object { $_ -like 'engine*' })
+
+    # Сам лаунчер: версия и обновление с GitHub.
+    [void]$panel.Children.Add((New-LauncherCard))
 
     # Установленные версии.
     $installed = @($inv | Where-Object { $_.Installed })
@@ -2549,7 +2757,7 @@ try {
     $right = @(if ($Properties) { 'схема ключей: есть' } else { 'схема ключей: нет' })
     if ($vmGpu) { $right += 'VM: отрисовка на GPU' }
     $ui.StatusRight.Text = $right -join ' · '
-    $ui.FooterText.Text = $Root
+    Import-UpdateState
     Set-Status 'Готово'
 
     # Рамка окна: свои кнопки, при развороте окно выходит за экран на ширину рамки.
@@ -2571,6 +2779,13 @@ try {
     $ui.NavGenerate.Add_Checked({ Invoke-Safe { Show-Page 'generate' } })
     $ui.NavPresets.Add_Checked({ Invoke-Safe { Show-Page 'presets' } })
     $ui.BtnNew.Add_Click({ Invoke-Safe { Open-Generator '' '' '' } })
+    $ui.BtnBackup.Add_Click({ Invoke-Safe { Backup-IdentitiesUi } })
+    $ui.BtnUpdate.Add_Click({ Invoke-Safe { $script:Ui.NavEngine.IsChecked = $true } })
+    # Двойной клик по имени в шапке карточки — переименовать (двойной клик по строке списка запускает).
+    $ui.DetName.Add_MouseLeftButtonDown({
+        param($sender, $e)
+        if ($e.ClickCount -eq 2) { $e.Handled = $true; Invoke-Safe { Rename-CurrentIdentity } }
+    })
     $ui.BtnWindowShortcut.Add_Click({ Invoke-Safe { New-CurrentWindowShortcut } })
 
     # Новая личность: любое изменение формы — новый предпросмотр через 0,25 с.
@@ -2840,6 +3055,7 @@ try {
             [void]$script:Ui.IdList.Focus()
             $script:Timer.Start()
             Invoke-Safe { Initialize-Launcher }
+            Invoke-Safe { if (Test-UpdateCheckDue) { Start-UpdateCheck -Quiet } }
         })
     } else {
         $script:ShotPath = [IO.Path]::GetFullPath($Screenshot)

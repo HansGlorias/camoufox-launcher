@@ -34,6 +34,15 @@
       -TimeoutSec <N>     таймаут для -Wait в секундах (0 — без таймаута)
       -Last               запустить последний использованный профиль
       -Json               только JSON в stdout; ошибки и предупреждения — в stderr
+      -CheckUpdate        есть ли новая версия лаунчера на GitHub
+      -Update             поставить её поверх этой папки (личности, движок, генератор не трогаются)
+      -Backup [-BackupPath x.zip]  zip с identities\ и своими пресетами (по умолчанию — в Документы)
+
+    Переключатели личности ("switches" в её JSON, в окне — карточка «Переключатели»):
+      realMedia (false) настоящие микрофон и камера вместо подменённых
+      noWebRtc  (false) WebRTC выключен даже с прокси
+      restoreSession (false) открывать вкладки прошлого сеанса
+      ublock    (true)  uBlock Origin в профиле
 
     Для -Generate:
       -From <имя>         базовый профиль (регион/язык/GPU/таблицы берутся из него)
@@ -85,6 +94,10 @@ param(
     [int]$TimeoutSec = 0,
     [switch]$Json,
     [switch]$Last,
+    [switch]$CheckUpdate,
+    [switch]$Update,
+    [switch]$Backup,
+    [string]$BackupPath,
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$BrowserArgs
 )
 
@@ -594,6 +607,12 @@ function Show-ProfileInfo([string]$Path) {
     Write-Host "Личность : $($identity -join ' · ')"
     $display = Get-DisplayScreen
     Write-Host ("Экран    : $($s.Screen)" + $(if ($display) { " · монитор $($display.Text -replace ' × ', 'x')" } else { '' }))
+    if ($s.Switches) {
+        $changed = @(foreach ($k in $IdentitySwitches.Keys) {
+            if ($s.Switches[$k] -ne $IdentitySwitches[$k].Default) { '{0}: {1}' -f $IdentitySwitches[$k].Title, $(if ($s.Switches[$k]) { 'вкл' } else { 'выкл' }) }
+        })
+        Write-Host ('Переключ.: ' + $(if ($changed.Count) { $changed -join ' · ' } else { 'по умолчанию' }))
+    }
 
     $renderer = [string]$s.Config['webGl:renderer']
     $vendor   = [string]$s.Config['webGl:vendor']
@@ -781,6 +800,25 @@ if ($Validate) {
         return
     }
     if ($failed) { exit 1 }
+    return
+}
+
+if ($CheckUpdate -or $Update) {
+    try {
+        $st = Test-LauncherUpdate
+        Write-Host ("Лаунчер: {0}, на GitHub: {1}" -f $(if ($st['current']) { $st['current'] } else { 'версия неизвестна' }), $st['latest'])
+        if (-not $st['newer']) { Write-Host 'Обновлять нечего.'; return }
+        if (-not $Update) { Write-Host "Вышла $($st['latest']): $($st['page'])`nПоставить: camoufox.cmd -Update"; return }
+        $r = Install-LauncherUpdate -Progress { param($t) Write-Host "  $t" }
+        Write-Host ("Обновлено: {0} -> {1}, заменено {2}, новых {3}" -f $r['from'], $r['to'], $r['changed'], $r['added']) -ForegroundColor Green
+        if ($r['backup']) { Write-Host "Прежние файлы: $($r['backup'])" }
+    } catch { Fail $_.Exception.Message }
+    return
+}
+
+if ($Backup) {
+    try { $r = Backup-Identities $BackupPath } catch { Fail $_.Exception.Message }
+    Write-Host ('Бэкап: {0} ({1} файлов, {2:N0} КБ). Профили браузера в него не входят.' -f $r.Path, $r.Count, ($r.Size / 1KB)) -ForegroundColor Green
     return
 }
 

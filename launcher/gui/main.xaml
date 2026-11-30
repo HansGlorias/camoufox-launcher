@@ -469,7 +469,16 @@
           <TextBlock Text="Camoufox" FontWeight="SemiBold" FontSize="13.5"/>
           <TextBlock Text="  ·  лаунчер личностей" Foreground="{StaticResource MutedBrush}"/>
         </StackPanel>
-        <TextBlock x:Name="EngineText" Grid.Column="2" VerticalAlignment="Center" Margin="0,0,16,0" Foreground="{StaticResource DimBrush}" FontSize="12"/>
+        <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+          <Button x:Name="BtnUpdate" Style="{StaticResource BtnPrimary}" Visibility="Collapsed" Margin="0,0,14,0" Padding="10,3,10,4"
+                  ToolTip="Вышла новая версия лаунчера: раздел «Движок», карточка «Лаунчер»">
+            <StackPanel Orientation="Horizontal">
+              <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE896;" FontSize="11" Margin="0,2,6,0"/>
+              <TextBlock x:Name="BtnUpdateText" Text="Обновление" FontSize="12"/>
+            </StackPanel>
+          </Button>
+          <TextBlock x:Name="EngineText" VerticalAlignment="Center" Margin="0,0,16,0" Foreground="{StaticResource DimBrush}" FontSize="12"/>
+        </StackPanel>
         <StackPanel Grid.Column="3" Orientation="Horizontal">
           <Button x:Name="BtnMin" Style="{StaticResource Cap}" Content="&#xE921;" ToolTip="Свернуть"/>
           <Button x:Name="BtnMax" Style="{StaticResource Cap}" Content="&#xE922;" ToolTip="Развернуть"/>
@@ -562,6 +571,9 @@
                       <TextBlock Text="Обновить"/>
                     </StackPanel>
                   </Button>
+                  <Button x:Name="BtnBackup" Style="{StaticResource BtnGhost}" ToolTip="Бэкап личностей: zip с identities\ и своими пресетами (личности в git не хранятся)">
+                    <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE74E;" FontSize="12" Margin="0,1,0,0"/>
+                  </Button>
                 </StackPanel>
               </Grid>
               <ListBox x:Name="IdList" Background="Transparent" BorderThickness="0" ItemContainerStyle="{StaticResource IdItem}"
@@ -597,7 +609,8 @@
                 <Grid Margin="0,0,0,10">
                   <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                   <StackPanel Orientation="Horizontal" VerticalAlignment="Center">
-                    <TextBlock x:Name="DetName" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center"/>
+                    <TextBlock x:Name="DetName" FontSize="20" FontWeight="SemiBold" VerticalAlignment="Center" Cursor="IBeam"
+                               ToolTip="Двойной клик — переименовать (F2)"/>
                     <Border x:Name="DetPill" CornerRadius="4" Padding="8,2,8,3" Margin="12,3,0,0" VerticalAlignment="Center">
                       <TextBlock x:Name="DetPillText" FontSize="12"/>
                     </Border>

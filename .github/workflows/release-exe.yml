@@ -1,6 +1,6 @@
 # Собирает Camoufox.exe и кладёт в релиз три файла:
 #   Camoufox.exe                       только exe (кладётся в корень проекта)
-#   camoufox-launcher-<тег>.zip        проект на этом теге + собранный Camoufox.exe
+#   camoufox-launcher-<тег>.zip        проект на этом теге + собранный Camoufox.exe + version.txt (тег)
 #   SHA256SUMS.txt                     суммы обоих
 # Exe собирается той же функцией, что и окно (Update-LauncherExe в camoufox-core.ps1):
 # csc из .NET Framework 4.8, Windows PowerShell 5.1. Exe не подписан.
@@ -47,8 +47,10 @@ jobs:
         shell: powershell
         run: |
           $name = "camoufox-launcher-$env:TAG"
+          # version.txt: the launcher reads its own version from it (update check).
+          [IO.File]::WriteAllText("$PWD\version.txt", "$env:TAG`n")
           # All entries (exe too) get the commit time, so the window will not rebuild the exe.
-          git archive --format=zip --prefix="$name/" --add-file=Camoufox.exe -o "$name.zip" HEAD
+          git archive --format=zip --prefix="$name/" --add-file=Camoufox.exe --add-file=version.txt -o "$name.zip" HEAD
           if ($LASTEXITCODE -ne 0) { throw 'git archive failed' }
           $lines = foreach ($f in 'Camoufox.exe', "$name.zip") {
               '{0}  {1}' -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant(), $f

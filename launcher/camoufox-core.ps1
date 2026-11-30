@@ -486,6 +486,311 @@ function Set-IdentityProxy([string]$Name, [string]$Text) {
     return Save-IdentityText $Name (ConvertTo-IdentityText $doc)
 }
 
+# ---- переключатели личности ---------------------------------------------
+#
+# Блок "switches" в файле личности: то, что удобно включать галочкой в окне,
+# не правя config и prefs руками. Применяется при запуске (Get-LaunchPlan,
+# Install-ProfileAddons); config и prefs личности не меняются, поэтому
+# выключил — и всё как было (например, нарисованные медиа-устройства остаются
+# в файле). В файле хранятся только значения, отличные от умолчания.
+#   "switches": { "realMedia": true, "ublock": false }
+$IdentitySwitches = [ordered]@{
+    realMedia = @{
+        Default = $false; Title = 'Настоящие микрофон и камера'
+        Hint = 'Подмена медиа-устройств выключается: сайт работает с настоящими микрофоном и камерой машины, но после разрешения видит их настоящие названия. Нарисованные устройства остаются в файле личности.'
+    }
+    noWebRtc = @{
+        Default = $false; Title = 'Выключить WebRTC'
+        Hint = 'WebRTC выключен всегда, даже с прокси. Без прокси он и так выключен. Ломает звонки в браузере, а у обычного Firefox WebRTC включён.'
+    }
+    restoreSession = @{
+        Default = $false; Title = 'Открывать вкладки прошлого сеанса'
+        Hint = 'При запуске браузер восстанавливает вкладки, открытые при прошлом закрытии (browser.startup.page = 3).'
+    }
+    ublock = @{
+        Default = $true; Title = 'uBlock Origin'
+        Hint = 'Блокировщик рекламы в этой личности. Выключение удаляет uBlock из профиля вместе с его настройками.'
+    }
+}
+# Переключатели, которые убирают расширение из профиля: ключ -> gecko id.
+$SwitchAddonIds = @{ ublock = 'uBlock0@raymondhill.net' }
+
+# Значения переключателей с учётом умолчаний. Errors — неверные значения,
+# Warnings — неизвестные ключи (их нет в этой версии лаунчера).
+function Read-IdentitySwitches($Document) {
+    $values = [ordered]@{}
+    foreach ($k in $IdentitySwitches.Keys) { $values[$k] = $IdentitySwitches[$k].Default }
+    $errors = @(); $warnings = @()
+    $raw = $Document['switches']
+    if ($null -ne $raw) {
+        if ($raw -isnot [System.Collections.IDictionary]) { $errors += 'switches должен быть объектом { "имя": true/false }' }
+        else {
+            foreach ($k in $raw.Keys) {
+                if (-not $IdentitySwitches.Contains($k)) { $warnings += "switches.${k}: такого переключателя нет (есть: $(@($IdentitySwitches.Keys) -join ', '))"; continue }
+                if ($raw[$k] -isnot [bool]) { $errors += "switches.${k}: нужно true или false"; continue }
+                $values[$k] = $raw[$k]
+            }
+        }
+    }
+    return [pscustomobject]@{ Values = $values; Errors = $errors; Warnings = $warnings }
+}
+
+# Ставит переключатель личности и записывает файл. Блок switches стоит перед
+# prefs и config, чтобы его было видно сразу.
+function Set-IdentitySwitch([string]$Name, [string]$Key, [bool]$On) {
+    if (-not $IdentitySwitches.Contains($Key)) { throw "нет переключателя '$Key'" }
+    $doc = Read-ProfileDocument (Get-IdentityPath $Name)
+    $switches = if ($doc['switches'] -is [System.Collections.IDictionary]) { $doc['switches'] } else { [ordered]@{} }
+    if ($On -eq $IdentitySwitches[$Key].Default) { $switches.Remove($Key) } else { $switches[$Key] = $On }
+    $new = [ordered]@{}
+    $placed = $false
+    foreach ($k in $doc.Keys) {
+        if ($k -eq 'switches') { continue }
+        if (-not $placed -and $k -in 'prefs', 'config') {
+            if ($switches.Count) { $new['switches'] = $switches }
+            $placed = $true
+        }
+        $new[$k] = $doc[$k]
+    }
+    if (-not $placed -and $switches.Count) { $new['switches'] = $switches }
+    return Save-IdentityText $Name (ConvertTo-IdentityText $new)
+}
+
+# Экран личности = монитор этой машины (Set-ConfigScreen) и запись файла.
+function Set-IdentityScreenToDisplay([string]$Name) {
+    $display = Get-DisplayScreen
+    if (-not $display) { throw 'монитор не определился' }
+    $doc = Read-ProfileDocument (Get-IdentityPath $Name)
+    if ($doc['config'] -isnot [System.Collections.IDictionary]) { throw "у личности нет объекта 'config'" }
+    Set-ConfigScreen $doc['config'] $display
+    return Save-IdentityText $Name (ConvertTo-IdentityText $doc)
+}
+
+# ---- бэкап личностей ----------------------------------------------------
+#
+# Личности (identities\) и свои пресеты в git не хранятся: бэкап — zip с ними.
+# Профили браузера (куки, история) не входят: они большие и живут в
+# %LOCALAPPDATA%\Camoufox\Profiles\.
+function Get-DefaultBackupPath {
+    $docs = [Environment]::GetFolderPath('MyDocuments')
+    return Join-Path $docs ('camoufox-identities-{0:yyyyMMdd-HHmm}.zip' -f (Get-Date))
+}
+
+function Backup-Identities([string]$ZipPath) {
+    if (-not $ZipPath) { $ZipPath = Get-DefaultBackupPath }
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $files = @()
+    if (Test-Path -LiteralPath $ProfilesDir) {
+        $files += @(Get-ChildItem -LiteralPath $ProfilesDir -File -Force | Where-Object { $_.Name -ne '.gitkeep' -and $_.Name -notlike '*.tmp' } |
+            ForEach-Object { @{ Path = $_.FullName; Entry = 'identities/' + $_.Name } })
+    }
+    if (Test-Path -LiteralPath $MyPresetsFile) { $files += @{ Path = $MyPresetsFile; Entry = 'presets/my-presets.json' } }
+    if (-not $files.Count) { throw 'нечего сохранять: в identities\ нет файлов' }
+    [void][IO.Directory]::CreateDirectory((Split-Path $ZipPath))
+    $tmp = "$ZipPath.tmp"
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+    $fs = [IO.File]::Open($tmp, 'CreateNew')
+    try {
+        $zip = New-Object IO.Compression.ZipArchive($fs, [IO.Compression.ZipArchiveMode]::Create)
+        try { foreach ($f in $files) { [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.Path, $f.Entry) } }
+        finally { $zip.Dispose() }
+    } finally { $fs.Dispose() }
+    Move-Item -LiteralPath $tmp -Destination $ZipPath -Force
+    return [pscustomobject]@{ Path = $ZipPath; Count = $files.Count; Size = (Get-Item -LiteralPath $ZipPath).Length }
+}
+
+# ---- версия и обновление лаунчера ---------------------------------------
+#
+# Релизы лаунчера — на GitHub; к каждому GitHub Actions прикладывает
+# camoufox-launcher-<тег>.zip (проект + Camoufox.exe + version.txt) и
+# SHA256SUMS.txt. Обновление кладёт файлы релиза поверх папки лаунчера и не
+# трогает своё: identities\, presets\my-presets.json, engine\, runtime\,
+# addons\. Профили браузера живут в %LOCALAPPDATA% и тоже не затрагиваются.
+# Заменённые файлы сначала копируются в %LOCALAPPDATA%\Camoufox\update-backup\.
+$LauncherRepo     = 'HansGlorias/camoufox-launcher'
+$LauncherStateDir = Join-Path $env:LOCALAPPDATA 'Camoufox'
+$LauncherSettingsPath = Join-Path $LauncherStateDir 'settings.json'
+$UpdateStatePath  = Join-Path $LauncherStateDir 'update-check.json'
+# Что обновление не трогает (пути от корня, через \; * — всё внутри).
+$UpdateKeep = @('identities\*', 'presets\my-presets.json', 'engine\*', 'runtime\*', 'addons\*')
+
+# Версия этой копии: version.txt из релиза; в git-клоне — git describe; иначе $null.
+function Get-LauncherVersion {
+    $file = Join-Path $Root 'version.txt'
+    if (Test-Path -LiteralPath $file) { return ([IO.File]::ReadAllText($file)).Trim() }
+    if (Test-LauncherIsGit) {
+        # Вывод читается целиком: Select-Object -First обрывает git, и код выхода случайный.
+        try {
+            $out = @(& git -C $Root describe --tags --always 2>$null)
+            if ($LASTEXITCODE -eq 0 -and $out.Count -and $out[0]) { return [string]$out[0] }
+        } catch { }
+    }
+    return $null
+}
+
+function Test-LauncherIsGit { return [bool](Test-Path -LiteralPath (Join-Path $Root '.git')) }
+
+# 'v0.0.3' / 'v0.0.3-2-gabc' -> [version] 0.0.3; $null, если не похоже на версию.
+function ConvertTo-LauncherVersion([string]$Tag) {
+    if ($Tag -match '^v?(\d+\.\d+(?:\.\d+){0,2})') { return [version]$Matches[1] }
+    return $null
+}
+
+function Read-JsonFile([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try { return ConvertTo-DeepHashtable (ConvertFrom-Json ([IO.File]::ReadAllText($Path, [Text.Encoding]::UTF8))) } catch { return $null }
+}
+
+function Write-JsonFile([string]$Path, $Value) {
+    [void][IO.Directory]::CreateDirectory((Split-Path $Path))
+    [IO.File]::WriteAllText($Path, (ConvertTo-Json -InputObject $Value -Depth 10), (New-Object Text.UTF8Encoding($false)))
+}
+
+# Настройки лаунчера на этой машине (не личностей): %LOCALAPPDATA%\Camoufox\settings.json.
+function Get-LauncherSetting([string]$Key, $Default) {
+    $s = Read-JsonFile $LauncherSettingsPath
+    if ($s -and $s.Contains($Key)) { return $s[$Key] }
+    return $Default
+}
+
+function Set-LauncherSetting([string]$Key, $Value) {
+    $s = Read-JsonFile $LauncherSettingsPath
+    if (-not $s) { $s = [ordered]@{} }
+    $s[$Key] = $Value
+    Write-JsonFile $LauncherSettingsPath $s
+}
+
+# Последний релиз лаунчера на GitHub: тег, версия, дата, заметки, ссылки на zip и суммы.
+function Get-LauncherLatestRelease {
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $headers = @{ 'User-Agent' = 'camoufox-launcher'; 'Accept' = 'application/vnd.github+json' }
+    # Invoke-RestMethod в PowerShell 5.1 читает ответ не в UTF-8 (заметки релиза
+    # по-русски превращаются в кракозябры): берём байты и декодируем сами.
+    try {
+        $resp = Invoke-WebRequest "https://api.github.com/repos/$LauncherRepo/releases/latest" -Headers $headers -TimeoutSec 20 -UseBasicParsing
+        $r = ConvertFrom-Json ([Text.Encoding]::UTF8.GetString($resp.RawContentStream.ToArray()))
+    } catch { throw "GitHub недоступен: $($_.Exception.Message)" }
+    $zip = @($r.assets | Where-Object { $_.name -like 'camoufox-launcher-*.zip' }) | Select-Object -First 1
+    $sums = @($r.assets | Where-Object { $_.name -eq 'SHA256SUMS.txt' }) | Select-Object -First 1
+    return [ordered]@{
+        tag = [string]$r.tag_name; version = [string](ConvertTo-LauncherVersion $r.tag_name)
+        published = [string]$r.published_at; page = [string]$r.html_url; notes = [string]$r.body
+        zipName = $(if ($zip) { [string]$zip.name }); zipUrl = $(if ($zip) { [string]$zip.browser_download_url })
+        sumsUrl = $(if ($sums) { [string]$sums.browser_download_url })
+    }
+}
+
+# Проверка обновления: итог пишется в update-check.json (окно показывает его
+# сразу при следующем запуске, не дожидаясь сети).
+function Test-LauncherUpdate {
+    $current = Get-LauncherVersion
+    $latest = Get-LauncherLatestRelease
+    $cur = ConvertTo-LauncherVersion $current
+    $new = ConvertTo-LauncherVersion $latest.tag
+    $state = [ordered]@{
+        checked = (Get-Date).ToString('yyyy-MM-dd HH:mm'); current = $current
+        latest = $latest.tag; page = $latest.page; notes = $latest.notes
+        # Без версии (старый zip без version.txt) любой релиз считается новее.
+        newer = [bool]($new -and (-not $cur -or $new -gt $cur))
+    }
+    Write-JsonFile $UpdateStatePath $state
+    return $state
+}
+
+function Get-LauncherUpdateState { return Read-JsonFile $UpdateStatePath }
+
+# Пора ли проверять в фоне: раз в 12 часов, если не выключено в настройках.
+function Test-UpdateCheckDue {
+    if (-not (Get-LauncherSetting 'updateCheck' $true)) { return $false }
+    $state = Get-LauncherUpdateState
+    if (-not $state -or -not $state['checked']) { return $true }
+    try { $last = [datetime]::ParseExact([string]$state['checked'], 'yyyy-MM-dd HH:mm', $null) } catch { return $true }
+    return ((Get-Date) - $last).TotalHours -ge 12
+}
+
+function Test-UpdateKeep([string]$Relative) {
+    foreach ($pattern in $UpdateKeep) {
+        if ($Relative -like $pattern) {
+            # identities\.gitkeep из релиза безвреден, остальное в identities\ — своё.
+            return -not ($Relative -eq 'identities\.gitkeep')
+        }
+    }
+    return $false
+}
+
+# Ставит последний релиз поверх этой папки. В git-клоне не работает: там
+# обновление — git pull (иначе рабочая копия разойдётся с репозиторием).
+function Install-LauncherUpdate([scriptblock]$Progress) {
+    $say = { param($t) if ($Progress) { & $Progress $t } }
+    if (Test-LauncherIsGit) { throw 'папка лаунчера — git-клон: обновляйте через git pull' }
+    $current = Get-LauncherVersion
+    $rel = Get-LauncherLatestRelease
+    if (-not $rel.zipUrl -or -not $rel.sumsUrl) { throw "в релизе $($rel.tag) нет архива лаунчера или SHA256SUMS.txt" }
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    if (-not (Test-Path -LiteralPath $curl)) { throw "нет $curl" }
+
+    $work = Join-Path $LauncherStateDir ('tmp\update\' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($work)
+    try {
+        $zip = Join-Path $work $rel.zipName
+        $sums = Join-Path $work 'SHA256SUMS.txt'
+        & $say "качаю $($rel.zipName)..."
+        & $curl -L --fail -sS --retry 2 -o $zip $rel.zipUrl
+        if ($LASTEXITCODE -ne 0) { throw "не скачался $($rel.zipName) (curl $LASTEXITCODE)" }
+        & $curl -L --fail -sS --retry 2 -o $sums $rel.sumsUrl
+        if ($LASTEXITCODE -ne 0) { throw "не скачался SHA256SUMS.txt (curl $LASTEXITCODE)" }
+        $sumPattern = '^([0-9a-f]{64})\s+\*?' + [regex]::Escape($rel.zipName) + '$'
+        $want = $null
+        foreach ($line in [IO.File]::ReadAllLines($sums)) { if (-not $want -and $line.Trim() -match $sumPattern) { $want = $Matches[1] } }
+        if (-not $want) { throw "в SHA256SUMS.txt нет суммы для $($rel.zipName)" }
+        $have = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        if ($have -ne $want) { throw "SHA256 архива не совпал с SHA256SUMS.txt — архив не ставлю" }
+        & $say 'SHA256 сошёлся, распаковываю...'
+
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $unpacked = Join-Path $work 'x'
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip, $unpacked)
+        $top = @(Get-ChildItem -LiteralPath $unpacked -Directory)
+        $src = if ($top.Count -eq 1 -and -not @(Get-ChildItem -LiteralPath $unpacked -File).Count) { $top[0].FullName } else { $unpacked }
+        if (-not (Test-Path -LiteralPath (Join-Path $src 'launcher\camoufox-core.ps1'))) { throw 'в архиве нет launcher\camoufox-core.ps1 — это не релиз лаунчера' }
+
+        $stamp = '{0}-{1:yyyyMMdd-HHmmss}' -f $(if ($current) { $current } else { 'unknown' }), (Get-Date)
+        $backup = Join-Path $LauncherStateDir "update-backup\$stamp"
+        $changed = 0; $added = 0; $kept = 0
+        foreach ($f in Get-ChildItem -LiteralPath $src -Recurse -File -Force) {
+            $rel2 = $f.FullName.Substring($src.Length + 1)
+            if (Test-UpdateKeep $rel2) { $kept++; continue }
+            $dest = Join-Path $Root $rel2
+            if (Test-Path -LiteralPath $dest) {
+                if ((Get-FileHash -LiteralPath $dest).Hash -eq (Get-FileHash -LiteralPath $f.FullName).Hash) { continue }
+                $b = Join-Path $backup $rel2
+                [void][IO.Directory]::CreateDirectory((Split-Path $b))
+                Copy-Item -LiteralPath $dest -Destination $b -Force
+                $changed++
+            } else { $added++ }
+            [void][IO.Directory]::CreateDirectory((Split-Path $dest))
+            try { Copy-Item -LiteralPath $f.FullName -Destination $dest -Force }
+            catch {
+                # Запущенный exe не перезаписать, но можно отодвинуть (как Update-LauncherExe).
+                $old = "$dest.old"
+                Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+                Rename-Item -LiteralPath $dest -NewName (Split-Path $old -Leaf)
+                Copy-Item -LiteralPath $f.FullName -Destination $dest -Force
+            }
+        }
+        # В старых архивах (до 0.0.4) version.txt нет: версию знаем по тегу релиза.
+        [IO.File]::WriteAllText((Join-Path $Root 'version.txt'), "$($rel.tag)`n")
+        & $say "готово: $($rel.tag), заменено $changed, новых $added"
+        Test-LauncherUpdate | Out-Null
+        return [ordered]@{
+            from = $current; to = $rel.tag; changed = $changed; added = $added; kept = $kept
+            backup = $(if ($changed) { $backup } else { $null })
+        }
+    } finally {
+        Remove-Item -LiteralPath $work -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
 # Блок лаунчера в user.js профиля браузера. Ключи, которые лаунчер ставил
 # раньше, а теперь не ставит (у личности убрали прокси), вычищаются и из
 # prefs.js — тогда Firefox берёт свои значения по умолчанию.
@@ -783,6 +1088,7 @@ function Get-ProfileSummary([string]$Path) {
         ProxyCheck = $null
         Generated = $null
         UaFrom   = $null
+        Switches = $null
     }
     try {
         $file = Get-Item $Path
@@ -815,6 +1121,8 @@ function Get-ProfileSummary([string]$Path) {
         }
         if ($document['proxyCheck'] -is [System.Collections.IDictionary]) { $summary.ProxyCheck = $document['proxyCheck'] }
         if ($document['generated'] -is [System.Collections.IDictionary]) { $summary.Generated = $document['generated'] }
+        $switchRead = Read-IdentitySwitches $document
+        $summary.Switches = $switchRead.Values
         $config = $merged.Config
         $prefs  = $merged.Prefs
         # UA — с версией движка (файл не меняется, меняется то, что уйдёт в браузер).
@@ -901,6 +1209,8 @@ function Get-ProfileSummary([string]$Path) {
         if ($summary.Proxy -and -not $summary.BrowserDataDir) {
             $problems.Errors = @($problems.Errors) + 'прокси работает только с browserProfile.mode = isolated (своя папка профиля)'
         }
+        if ($switchRead.Errors.Count) { $problems.Errors = @($problems.Errors) + $switchRead.Errors }
+        if ($switchRead.Warnings.Count) { $problems.Warnings = @($problems.Warnings) + $switchRead.Warnings }
         $display = Get-DisplayScreen
         if ($display -and (Test-Number $config['screen.width']) -and (Test-Number $config['screen.height'])) {
             $w = [int]$config['screen.width']; $h = [int]$config['screen.height']
@@ -1903,7 +2213,9 @@ function Repair-AddonSignature([string]$Dir) {
 # настройки расширения сохраняются. XPI пересобирается, если версия в addons\ другая.
 # Отметка о версии — в launcher-addons\ профиля, не в extensions\: файл без .xpi
 # Firefox там читает как ссылку на расширение и стирает.
-function Install-ProfileAddons([string]$ProfileDir) {
+#   $Disabled — gecko id расширений, которых в профиле быть не должно
+#   (переключатель личности): их xpi убирается, Firefox удаляет расширение сам.
+function Install-ProfileAddons([string]$ProfileDir, [string[]]$Disabled = @()) {
     if (-not (Test-Path $AddonsDir)) { return }
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $extDir = Join-Path $ProfileDir 'extensions'
@@ -1919,6 +2231,10 @@ function Install-ProfileAddons([string]$ProfileDir) {
         $oldStamp = "$xpi.version"
         if (Test-Path -LiteralPath $oldStamp) { Remove-Item -LiteralPath $oldStamp -Force }
         $stamp = Join-Path $stampDir "$id.version"
+        if ($Disabled -contains $id) {
+            foreach ($f in $xpi, $stamp) { if (Test-Path -LiteralPath $f) { Remove-Item -LiteralPath $f -Force } }
+            continue
+        }
         if ((Test-Path $xpi) -and (Test-Path $stamp) -and ((Get-Content $stamp -Raw).Trim() -eq [string]$manifest.version)) { continue }
         # Неподписанное или испорченное расширение Firefox удалит из профиля: не
         # ставим его поверх рабочего, оставляем то, что уже стоит.
@@ -2032,9 +2348,18 @@ function Get-LaunchPlan([string]$Path) {
         ConfigJson = $null; PrefsJson = $null; UserPrefs = $null; ProxyAddon = $null
     }
     if (-not $summary.Errors.Count) {
+        $sw = $summary.Switches
+        # Настоящие устройства: без ключей mediaDevices:* Camoufox их не подменяет.
+        if ($sw['realMedia']) {
+            foreach ($k in @($summary.Config.Keys)) { if ($k -like 'mediaDevices:*') { $summary.Config.Remove($k) } }
+        }
         # Прокси и WebRTC — в user.js профиля (их же видно в итоговом конфиге);
         # логин прокси — через своё расширение, путь к нему — в config.addons.
         $plan.UserPrefs = Get-ProxyPrefs $summary.Proxy
+        # Переключатели — в тот же блок: выключенный переключатель лаунчер
+        # из user.js и prefs.js вычищает, браузер возвращается к своему значению.
+        if ($sw['noWebRtc']) { $plan.UserPrefs['media.peerconnection.enabled'] = $false }
+        if ($sw['restoreSession']) { $plan.UserPrefs['browser.startup.page'] = 3 }
         foreach ($k in $plan.UserPrefs.Keys) { $summary.Prefs[$k] = $plan.UserPrefs[$k] }
         if ($summary.Proxy -and $summary.Proxy.Username) {
             $plan.ProxyAddon = Get-ProxyAddonDir $summary.Name
@@ -2075,7 +2400,8 @@ function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs) {
         }
         if ($summary.BrowserDataDir) {
             [void][IO.Directory]::CreateDirectory($summary.BrowserDataDir)
-            Install-ProfileAddons $summary.BrowserDataDir
+            $off = @(foreach ($k in $SwitchAddonIds.Keys) { if (-not $summary.Switches[$k]) { $SwitchAddonIds[$k] } })
+            Install-ProfileAddons $summary.BrowserDataDir $off
             $userJs = Join-Path $summary.BrowserDataDir 'user.js'
             if ($prefs['intl.accept_languages'] -and ![IO.File]::Exists($userJs)) {
                 # В Firefox 158 navigator.languages читает пользовательскую ветку prefs.

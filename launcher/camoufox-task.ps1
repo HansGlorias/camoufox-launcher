@@ -16,6 +16,8 @@
       releases        {}                                  релизы движка на GitHub
       engine          {args: [...]}                       install-engine.ps1 с этими ключами
       runtime         {args: [...]}                       install-runtime.ps1 с этими ключами
+      update-check    {}                                  Test-LauncherUpdate (последний релиз лаунчера)
+      self-update     {}                                  Install-LauncherUpdate (поставить его поверх)
 #>
 [CmdletBinding()]
 param(
@@ -111,6 +113,13 @@ try {
             $code = Invoke-ChildScript (Join-Path $PSScriptRoot 'install-runtime.ps1') @($req['args'])
             if ($code -ne 0) { throw "install-runtime завершился с кодом $code (подробности в журнале)" }
             $data = @{ code = 0 }
+        }
+        'update-check' {
+            Add-Log 'проверяю обновления лаунчера на GitHub...'
+            $data = Test-LauncherUpdate
+        }
+        'self-update' {
+            $data = Install-LauncherUpdate -Progress { param($t) Add-Log $t }
         }
         default { throw "неизвестная задача '$Kind'" }
     }

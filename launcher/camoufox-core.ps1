@@ -2104,7 +2104,10 @@ function Update-LauncherExe {
 
     $csc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
     if (-not (Test-Path -LiteralPath $csc)) { throw "нет компилятора .NET Framework: $csc" }
-    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('camoufox-' + [guid]::NewGuid().ToString('N') + '.exe')
+    # Имя сборки csc берёт из имени файла: собираем во временную папку под именем Camoufox.exe.
+    $tmpDir = Join-Path ([IO.Path]::GetTempPath()) ('camoufox-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($tmpDir)
+    $tmp = Join-Path $tmpDir 'Camoufox.exe'
     $cscArgs = @('/nologo', '/target:winexe', '/optimize+', '/platform:anycpu', "/out:$tmp", '/r:System.Windows.Forms.dll')
     if (Test-Path -LiteralPath $LauncherIcon) { $cscArgs += "/win32icon:$LauncherIcon" }
     $cscArgs += $LauncherSource
@@ -2120,7 +2123,7 @@ function Update-LauncherExe {
         } else {
             Copy-Item -LiteralPath $tmp -Destination $LauncherExe
         }
-    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    } finally { Remove-Item -LiteralPath $tmpDir -Recurse -Force -ErrorAction SilentlyContinue }
     return $LauncherExe
 }
 

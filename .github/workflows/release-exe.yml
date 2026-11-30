@@ -1,0 +1,62 @@
+# Собирает Camoufox.exe и кладёт в релиз три файла:
+#   Camoufox.exe                       только exe (кладётся в корень проекта)
+#   camoufox-launcher-<тег>.zip        проект на этом теге + собранный Camoufox.exe
+#   SHA256SUMS.txt                     суммы обоих
+# Exe собирается той же функцией, что и окно (Update-LauncherExe в camoufox-core.ps1):
+# csc из .NET Framework 4.8, Windows PowerShell 5.1. Exe не подписан.
+#
+# Срабатывает на публикацию релиза; для уже опубликованного — вручную, с тегом:
+#   gh workflow run release-exe.yml -f tag=v0.0.1
+name: Camoufox.exe к релизу
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Тег релиза, например v0.0.1
+        required: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+
+      - name: Собрать Camoufox.exe
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          . .\launcher\camoufox-core.ps1
+          $exe = Update-LauncherExe
+          if (-not $exe) { throw 'нет launcher\stub\Camoufox.cs' }
+          Get-Item $exe | Format-List Name, Length
+
+      - name: Архив проекта и суммы
+        shell: powershell
+        run: |
+          $name = "camoufox-launcher-$env:TAG"
+          # У всех файлов архива время коммита, у exe тоже: окно не станет его пересобирать.
+          git archive --format=zip --prefix="$name/" --add-file=Camoufox.exe -o "$name.zip" HEAD
+          if ($LASTEXITCODE -ne 0) { throw 'git archive не удался' }
+          $lines = foreach ($f in 'Camoufox.exe', "$name.zip") {
+              '{0}  {1}' -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant(), $f
+          }
+          [IO.File]::WriteAllText("$PWD\SHA256SUMS.txt", ($lines -join "`n") + "`n")
+          Get-Content SHA256SUMS.txt
+
+      - name: Приложить к релизу
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release upload $env:TAG Camoufox.exe "camoufox-launcher-$env:TAG.zip" SHA256SUMS.txt --clobber
+          if ($LASTEXITCODE -ne 0) { throw 'загрузка в релиз не удалась' }

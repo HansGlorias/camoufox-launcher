@@ -14,6 +14,8 @@ install-runtime.cmd         генератор личностей: портат�
 camoufox-gui.cmd            окно; при первом запуске соберёт Camoufox.exe
 ```
 
+Без git: в [релизах](https://github.com/HansGlorias/camoufox-launcher/releases) лежит `camoufox-launcher-<версия>.zip` — проект с уже собранным `Camoufox.exe`. Распаковать, запустить `install-engine.cmd` и `install-runtime.cmd`, дальше `Camoufox.exe`. Exe собирает GitHub Actions ([release-exe.yml](.github/workflows/release-exe.yml)) той же функцией, что и окно; он не подписан, поэтому при первом запуске скачанного exe Windows SmartScreen спросит, запускать ли. Суммы SHA256 — в `SHA256SUMS.txt` там же.
+
 Оба установщика можно запустить и из окна, раздел «Движок». Движок, архивы релизов и генератор лежат в папке проекта (`engine\`, `runtime\`), поэтому на общей папке VirtualBox виртуалка и хост пользуются одной копией и качают всё один раз.
 
 Дальше — `Camoufox.exe` или ярлык «Camoufox» на рабочем столе (кнопка «Ярлык окна на стол» внизу слева). Профили браузера (куки, пароли, история) живут только на этой машине в `%LOCALAPPDATA%\Camoufox\Profiles\` — в git их нет.
@@ -142,7 +144,8 @@ camoufox.cmd -Presets      пресеты железа и их id
 
 ```
 Z:\camoufox\
-├─ Camoufox.exe              окно и ярлыки без консоли; собирается окном, в git не хранится
+├─ .github\workflows\release-exe.yml   сборка Camoufox.exe и zip проекта к каждому релизу
+├─ Camoufox.exe              окно и ярлыки без консоли; собирается окном, в git не хранится (готовый — в релизах)
 ├─ camoufox.cmd
 ├─ camoufox-gui.cmd
 ├─ install-engine.cmd        установка и обновление движка

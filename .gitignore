@@ -16,5 +16,7 @@
 # Запускатор без консоли, собирается из launcher\stub\Camoufox.cs при старте окна
 /Camoufox.exe
 /Camoufox.exe.old
+# Кэш байткода Python
+__pycache__/
 # Портативный Python с camoucore и данные генератора (install-runtime.cmd)
 /runtime/

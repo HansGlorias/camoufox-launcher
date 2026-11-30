@@ -453,7 +453,7 @@ function Show-Overview($s) {
         $system += @{ K = 'Браузер'; V = "$build · UA и platform не подменяются" }
     } else {
         $system += @{ K = 'ОС'; V = $s.OS }
-        $system += @{ K = 'Браузер'; V = $s.Browser }
+        $system += @{ K = 'Браузер'; V = $s.Browser + $(if ($s.UaFrom) { " · в файле $($s.UaFrom), при запуске подставляется версия движка" } else { '' }) }
         $system += @{ K = 'platform'; V = $c['navigator.platform'] }
         $system += @{ K = 'User-Agent'; V = $c['navigator.userAgent'] }
     }
@@ -1127,7 +1127,9 @@ function Get-GenOsKey {
 
 function Get-GenFilter {
     $ui = $script:Ui
-    $cores = Get-ComboTag $ui.GenCores; $screen = Get-ComboTag $ui.GenScreen; $gpu = Get-ComboTag $ui.GenGpu
+    $cores = Get-ComboTag $ui.GenCores; $gpu = Get-ComboTag $ui.GenGpu
+    # С экраном монитора экран пресета не важен: фильтр по нему не применяется.
+    $screen = if ($ui.GenRealScreen.IsChecked) { '' } else { Get-ComboTag $ui.GenScreen }
     return @{
         Cores = @(if ($cores) { [int]$cores })
         Screen = @(if ($screen) { $screen })
@@ -1329,8 +1331,14 @@ function Show-GenPreview($Built) {
     $rows = @()
     $rows += @{ K = 'Источник'; V = $(if ($item.Source -eq 'own') { 'свой пресет' + $(if ($item.Label) { ": $($item.Label)" } else { '' }) } else { 'пресеты Camoufox' }) }
     $rows += @{ K = 'ОС'; V = $Built.OsKey }
-    $rows += @{ K = 'Экран'; V = ('{0} × {1}' -f $p.screen.width, $p.screen.height) }
-    if ($p.screen.availWidth) { $rows += @{ K = 'Доступно'; V = ('{0} × {1}' -f $p.screen.availWidth, $p.screen.availHeight) } }
+    if ($Built.Display) {
+        $d = $Built.Display
+        $rows += @{ K = 'Экран'; V = ('{0} · монитор этой машины (у пресета {1} × {2})' -f $d.Text, $p.screen.width, $p.screen.height) }
+        $rows += @{ K = 'Доступно'; V = ('{0} × {1}' -f $d.AvailWidth, $d.AvailHeight) }
+    } else {
+        $rows += @{ K = 'Экран'; V = ('{0} × {1} · из пресета' -f $p.screen.width, $p.screen.height) }
+        if ($p.screen.availWidth) { $rows += @{ K = 'Доступно'; V = ('{0} × {1}' -f $p.screen.availWidth, $p.screen.availHeight) } }
+    }
     if ($item.Cores) { $rows += @{ K = 'Процессор'; V = (Get-CoresText $item.Cores) } }
     $gpuText = if ($noGpu) {
         if ($config['webGl:renderer']) { 'не подменяется: WebGL из базы' } else { 'не подменяется: настоящая видеокарта' }
@@ -1389,7 +1397,7 @@ function Update-GenPreview {
     } else {
         $osTag = Get-ComboTag $ui.GenOs
         $built = New-CloneDocument -FromName (Get-ComboTag $ui.GenBase) -OsOverride $osTag -Seed $seed -Filter (Get-GenFilter) `
-            -PresetId $presetId -NoGpu:([bool]$ui.GenNoGpu.IsChecked)
+            -PresetId $presetId -NoGpu:([bool]$ui.GenNoGpu.IsChecked) -PresetScreen:(-not $ui.GenRealScreen.IsChecked)
     }
     $script:GenResult = $built
     Show-GenPreview $built
@@ -1442,7 +1450,7 @@ function Invoke-GenCreate {
     $seed = 0
     if (-not $presetId) { $seed = [int]$ui.GenSeed.Text.Trim() }
     $result = New-CloneProfile -FromName $base -NewName $name -OsOverride (Get-ComboTag $ui.GenOs) -Seed $seed `
-        -Filter (Get-GenFilter) -PresetId $presetId -NoGpu:([bool]$ui.GenNoGpu.IsChecked)
+        -Filter (Get-GenFilter) -PresetId $presetId -NoGpu:([bool]$ui.GenNoGpu.IsChecked) -PresetScreen:(-not $ui.GenRealScreen.IsChecked)
     if ($result.Errors.Count) { Set-Status ("«$name» не создана: " + $result.Errors[0]) 'err'; return }
 
     $script:GenForced = ''
@@ -2142,8 +2150,8 @@ function Set-GenMode([string]$Mode) {
     $ui.GenCamouScroll.Visibility = if ($camou) { 'Visible' } else { 'Collapsed' }
     $ui.GenTabs.Visibility = if ($camou) { 'Collapsed' } else { 'Visible' }
     $ui.GenModeHint.Text = if ($camou) {
-        'fpgen рисует типичного пользователя страны выхода прокси (железо, экран, языки), camoucore достраивает согласованную личность. Пояс, координаты и WebRTC — по адресу выхода.'
-    } else { 'Язык, часовой пояс, гео и prefs берутся из базы, железо — экран, ядра, GPU, голоса — из пресета.' }
+        'fpgen рисует типичного пользователя страны выхода прокси (железо, языки), camoucore достраивает согласованную личность. Пояс, координаты и WebRTC — по адресу выхода.'
+    } else { 'Язык, часовой пояс, гео и prefs берутся из базы, железо — ядра, GPU, голоса — из пресета.' }
     $prev = $script:GenLoading; $script:GenLoading = $true
     try { $ui.GenModeCamou.IsChecked = $camou; $ui.GenModePreset.IsChecked = -not $camou } finally { $script:GenLoading = $prev }
     if ($camou) { Show-CamouPanel }
@@ -2210,7 +2218,7 @@ function Show-CamouPanel {
     }
     $how = @(
         '1. Через прокси узнаётся адрес выхода, по базе GeoIP — страна, пояс и координаты.',
-        '2. fpgen (модель реального трафика Scrapfly) рисует пользователя Firefox этой страны на выбранной ОС: экран, ядра, языки.',
+        '2. fpgen (модель реального трафика Scrapfly) рисует пользователя Firefox этой страны на выбранной ОС: ядра, языки, железо под экран. Экран — как у монитора этой машины (галочка слева), иначе тоже от fpgen.',
         '3. camoucore достраивает остальное: WebGL под экран и видеокарту, шрифты, голоса, устройства, правила согласованности.',
         '4. Личность записывается в identities\ вместе с прокси; запускается обычным образом.',
         'Видеокарта: на машине той же ОС camoucore заявляет настоящую (на чём рисует движок); если она другая или программная, как в VM, canvas отдаёт шум, как в LibreWolf. Личность лучше создавать на той машине, где она будет жить.'
@@ -2226,6 +2234,7 @@ function Start-CamouGenerate {
         name = $name; os = (Get-ComboTag $ui.GenCamouOs)
         proxy = $(if ($proxy) { $proxy } else { $null })
         country = $ui.GenCountry.Text.Trim().ToUpper(); preset = $false
+        drawnScreen = -not $ui.GenRealScreen.IsChecked
     }
     $script:CamouLast = $null
     if (Start-BackgroundTask 'generate' 'generate' $req 'Complete-CamouGenerate' $name) {
@@ -2590,6 +2599,19 @@ try {
         }
     })
     $ui.GenNoGpu.Add_Click({ Invoke-Safe { Request-GenPreview } })
+    # Экран личности = монитор этой машины (по умолчанию); иначе — экран пресета или генератора.
+    $display = Get-DisplayScreen
+    if ($display) {
+        $ui.GenRealScreenText.Text = "экран как у этой машины: $($display.Text)" + $(if ($display.Scale -ne 1) { " (масштаб $([int]($display.Scale * 100))%)" } else { '' })
+    } else {
+        $ui.GenRealScreen.IsChecked = $false; $ui.GenRealScreen.IsEnabled = $false
+        $ui.GenRealScreenText.Text = 'экран как у этой машины: монитор не определился'
+    }
+    $ui.GenScreen.IsEnabled = -not $ui.GenRealScreen.IsChecked
+    $ui.GenRealScreen.Add_Click({ Invoke-Safe {
+        $script:Ui.GenScreen.IsEnabled = -not $script:Ui.GenRealScreen.IsChecked
+        if ($script:GenMode -ne 'camou') { Update-GenPresets; Request-GenPreview }
+    } })
     $ui.GenSeed.Add_TextChanged({ if (-not $script:GenLoading) { Request-GenPreview } })
     $ui.GenName.Add_TextChanged({ if (-not $script:GenLoading -and $script:GenReady) { Invoke-Safe { Update-GenCreateState } } })
     $ui.GenSeedNew.Add_Click({ Invoke-Safe { $script:Ui.GenSeed.Text = [string](New-GenSeed) } })

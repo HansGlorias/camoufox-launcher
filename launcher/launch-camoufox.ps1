@@ -40,7 +40,8 @@
       -OS <windows|macos|linux>  ОС пресета (по умолчанию — ОС базы)
       -Seed <N>           seed жеребьёвки (0 — случайный)
       -Cores <N[,N]>      жребий только среди пресетов с таким числом ядер
-      -Screen <ШxВ[,..]>  ... с таким экраном, например 1920x1080
+      -Screen <ШxВ[,..]>  ... с таким экраном пресета, например 1920x1080
+      -PresetScreen       экран из пресета; по умолчанию экран личности = монитор этой машины
       -Gpu <vendor[,..]>  ... с такой видеокартой: intel, nvidia, amd, apple, software, other
       -Preset <id>        конкретный пресет вместо жребия (id из -Presets)
       -NoGpu              не подменять GPU: WebGL-строки пресета не берутся
@@ -74,6 +75,7 @@ param(
     [string[]]$Gpu,
     [string]$Preset,
     [switch]$NoGpu,
+    [switch]$PresetScreen,
     [switch]$Presets,
     [switch]$Force,
     [switch]$Edit,
@@ -587,10 +589,11 @@ function Show-ProfileInfo([string]$Path) {
     }
 
     $identity = @($s.OS)
-    if ($s.Browser) { $identity += $s.Browser }
+    if ($s.Browser) { $identity += $s.Browser + $(if ($s.UaFrom) { " (в файле $($s.UaFrom), подставляется версия движка)" } else { '' }) }
     if ($s.Locale)  { $identity += $s.Locale }
     Write-Host "Личность : $($identity -join ' · ')"
-    Write-Host "Экран    : $($s.Screen)"
+    $display = Get-DisplayScreen
+    Write-Host ("Экран    : $($s.Screen)" + $(if ($display) { " · монитор $($display.Text -replace ' × ', 'x')" } else { '' }))
 
     $renderer = [string]$s.Config['webGl:renderer']
     $vendor   = [string]$s.Config['webGl:vendor']
@@ -792,7 +795,7 @@ if ($Generate) {
     foreach ($g in $gpuList) { if (-not $GpuVendorNames.Contains($g)) { Fail ("-Gpu: '$g' — нужно одно из: " + (@($GpuVendorNames.Keys) -join ', ')) } }
     $filter = @{ Cores = @($coreList | ForEach-Object { [int]$_ }); Screen = $screenList; Gpu = $gpuList }
     $result = New-CloneProfile -FromName $From -NewName $Profile -OsOverride $OS -Seed $Seed -Force:$Force `
-        -Filter $filter -PresetId $Preset -NoGpu:$NoGpu
+        -Filter $filter -PresetId $Preset -NoGpu:$NoGpu -PresetScreen:$PresetScreen
     if ($Json) {
         [pscustomobject]@{
             Name = $result.Name; OsKey = $result.OsKey; PresetId = $result.PresetId; Ok = ($result.Errors.Count -eq 0)
@@ -827,7 +830,7 @@ if ($Info) {
     if ($Json) {
         $s = Get-ProfileSummary $infoPath
         $s | Select-Object Name, State, StateText, LangTag, Locale, LangList, TimeZone,
-            OS, Browser, GPU, Screen, WebGlMode, WebGL2, Groups, Missing, WarnCount,
+            OS, Browser, UaFrom, GPU, Screen, WebGlMode, WebGL2, Groups, Missing, WarnCount,
             Keys, Changed, Problem, Errors, Warnings, Findings, MissingFields, Readable, Complete, StrictOk | ConvertTo-Json -Depth 4
         return
     }

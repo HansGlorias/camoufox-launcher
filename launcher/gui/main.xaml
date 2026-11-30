@@ -694,6 +694,10 @@
                     <TextBlock Style="{StaticResource Label}" Text="Имя"/>
                     <TextBox x:Name="GenName" Style="{StaticResource Field}"/>
                     <TextBlock x:Name="GenNameError" Foreground="{StaticResource ErrBrush}" FontSize="12" Margin="2,4,0,0" TextWrapping="Wrap"/>
+                    <CheckBox x:Name="GenRealScreen" Margin="2,12,0,0" VerticalContentAlignment="Top" IsChecked="True"
+                              ToolTip="Окно браузера можно развернуть на весь настоящий монитор. Если экран личности меньше монитора, страница увидит окно шире экрана; если больше — окно не поместится. Снимите, только если личность будет жить на другой машине.">
+                      <TextBlock x:Name="GenRealScreenText" Text="экран как у этой машины" TextWrapping="Wrap"/>
+                    </CheckBox>
 
                     <!-- Режим camoucore -->
                     <StackPanel x:Name="GenCamouFields">

@@ -12,7 +12,7 @@
     Виды:
       proxy-check     {name}                              Test-IdentityProxy
       proxy-apply     {name, check}                       Set-IdentityFromProxyCheck
-      generate        {name, os, proxy, country, preset}  New-GeneratedIdentity
+      generate        {name, os, proxy, country, preset, drawnScreen}  New-GeneratedIdentity
       releases        {}                                  релизы движка на GitHub
       engine          {args: [...]}                       install-engine.ps1 с этими ключами
       runtime         {args: [...]}                       install-runtime.ps1 с этими ключами
@@ -79,7 +79,7 @@ try {
         }
         'generate' {
             $r = New-GeneratedIdentity -Name $req['name'] -Os $req['os'] -Proxy $req['proxy'] -Country $req['country'] `
-                -Preset:([bool]$req['preset']) -Progress { param($t) Add-Log $t }
+                -Preset:([bool]$req['preset']) -DrawnScreen:([bool]$req['drawnScreen']) -Progress { param($t) Add-Log $t }
             $data = [ordered]@{
                 name = $r.Name; saved = $r.Saved; ip = $(if ($r.Ip) { [string]$r.Ip } else { $null })
                 country = $(if ($r.Country) { [string]$r.Country } else { $null }); info = $r.Info

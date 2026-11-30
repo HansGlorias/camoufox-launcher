@@ -408,7 +408,7 @@ function Set-IdentityFromProxyCheck([string]$Name, $Check) {
 # по адресу выхода. $Country — нарисовать под страну без прокси/вместо неё.
 function New-GeneratedIdentity {
     param([string]$Name, [string]$Os = 'windows', $Proxy, [string]$Country, [string]$Locale,
-          [switch]$Preset, [switch]$Force, [scriptblock]$Progress)
+          [switch]$Preset, [switch]$DrawnScreen, [switch]$Force, [scriptblock]$Progress)
     if (-not (Test-ProfileName $Name)) { throw "недопустимое имя: '$Name'" }
     $path = Get-IdentityPath $Name
     if ((Test-Path -LiteralPath $path) -and -not $Force) { throw "личность '$Name' уже есть" }
@@ -424,10 +424,16 @@ function New-GeneratedIdentity {
         $geo = Invoke-CamoucoreBridge 'geo' @{ ip = $exit.Ip } 300
         if (-not $Country) { $Country = $geo['country'] }
     }
-    & $say "camoucore рисует личность ($Os$(if ($Country) { ", $Country" }))..."
+    # Экран — монитор этой машины (Set-ConfigScreen); fpgen получает его как
+    # условие, чтобы остальное железо нарисовать под такой экран.
+    $display = if ($DrawnScreen) { $null } else { Get-DisplayScreen }
+    if (-not $DrawnScreen -and -not $display) { & $say 'монитор не определился: экран оставляю от генератора' }
+    & $say "camoucore рисует личность ($Os$(if ($Country) { ", $Country" })$(if ($display) { ", экран $($display.Text)" }))..."
     $req = [ordered]@{ exe = $ExePath; os = $Os; ip = $(if ($exit) { $exit.Ip }); country = $Country; locale = $Locale; preset = [bool]$Preset }
+    if ($display) { $req['screen'] = @{ width = $display.Width; height = $display.Height } }
     $gen = Invoke-CamoucoreBridge 'generate' $req 600
     $config = $gen['config']; $prefs = $gen['prefs']
+    if ($display) { Set-ConfigScreen $config $display }
 
     # navigator.languages в Firefox 158 читает intl.accept_languages из ветки
     # пользователя: лаунчер пишет её в user.js профиля из prefs личности.
@@ -440,6 +446,7 @@ function New-GeneratedIdentity {
     $doc['generated'] = [ordered]@{
         by = 'camoucore ' + (Get-RuntimeCamoucoreVersion); source = $gen['info']['source']
         os = $Os; country = $gen['info']['country']; locale = $gen['info']['locale']
+        screen = $(if ($display) { 'монитор ' + $display.Text } else { 'генератор' })
         date = (Get-Date).ToString('yyyy-MM-dd HH:mm'); engine = (Get-EngineVersion)
     }
     if ($exit) { $doc['proxyCheck'] = [ordered]@{ ip = $exit.Ip; country = $geo['country']; checked = (Get-Date).ToString('yyyy-MM-dd HH:mm') } }
@@ -775,6 +782,7 @@ function Get-ProfileSummary([string]$Path) {
         ProxyText = 'нет'
         ProxyCheck = $null
         Generated = $null
+        UaFrom   = $null
     }
     try {
         $file = Get-Item $Path
@@ -809,6 +817,8 @@ function Get-ProfileSummary([string]$Path) {
         if ($document['generated'] -is [System.Collections.IDictionary]) { $summary.Generated = $document['generated'] }
         $config = $merged.Config
         $prefs  = $merged.Prefs
+        # UA — с версией движка (файл не меняется, меняется то, что уйдёт в браузер).
+        $summary.UaFrom = Update-ConfigBrowserVersion $config
         $summary.Config = $config
         $summary.Readable = $true
         $summary.Prefs  = $prefs
@@ -890,6 +900,16 @@ function Get-ProfileSummary([string]$Path) {
         }
         if ($summary.Proxy -and -not $summary.BrowserDataDir) {
             $problems.Errors = @($problems.Errors) + 'прокси работает только с browserProfile.mode = isolated (своя папка профиля)'
+        }
+        $display = Get-DisplayScreen
+        if ($display -and (Test-Number $config['screen.width']) -and (Test-Number $config['screen.height'])) {
+            $w = [int]$config['screen.width']; $h = [int]$config['screen.height']
+            $shown = "экран личности $w × $h, монитор $($display.Text)"
+            if ($w -lt $display.Width -or $h -lt $display.Height) {
+                $problems.Warnings = @($problems.Warnings) + "${shown}: развёрнутое окно окажется больше экрана, это видно странице. Экран должен совпадать с монитором машины, где живёт личность"
+            } elseif ($w -gt $display.Width -or $h -gt $display.Height) {
+                $problems.Warnings = @($problems.Warnings) + "${shown}: окно личности не поместится на монитор. Экран должен совпадать с монитором машины, где живёт личность"
+            }
         }
         $summary.Errors    = $problems.Errors
         $summary.Findings  = $problems.Findings
@@ -1324,6 +1344,128 @@ function Get-BuildFirefoxVersion {
     return $null
 }
 
+# Версия Firefox в UA личности — всегда версия движка. UA записывается в личность
+# при генерации, а движок потом обновляется: без этого после перехода на новый
+# движок страница видела бы UA старой версии при новом поведении JS, CSS и TLS.
+# Правит $Config на месте (файл личности не трогает). Возвращает прежнюю версию,
+# если подставил другую, иначе $null.
+function Update-ConfigBrowserVersion($Config) {
+    if (-not $BuildMajor -or $Config -isnot [System.Collections.IDictionary]) { return $null }
+    $old = $null
+    foreach ($key in 'navigator.userAgent', 'headers.User-Agent') {
+        $ua = $Config[$key]
+        if ($ua -isnot [string] -or $ua -notmatch '(?:Firefox/|rv:)(\d+)\.\d+') { continue }
+        $was = $Matches[1]
+        $new = $ua -replace 'Firefox/\d+\.\d+', "Firefox/$BuildMajor.0" -replace 'rv:\d+\.\d+', "rv:$BuildMajor.0"
+        if ($new -cne $ua) {
+            if (-not $old) { $old = $was }
+            $Config[$key] = $new
+        }
+    }
+    return $old
+}
+
+# Основной монитор этой машины в CSS-пикселях, как его видит Firefox: размер и
+# рабочая область (без панели задач), делённые на масштаб Windows (125% ->
+# 1920x1080 становится 1536x864). Поток на время замера переключается в
+# per-monitor DPI, чтобы ответ не зависел от того, знает ли процесс (консоль
+# или WPF-окно) о масштабе. $null, если узнать не удалось. Кэшируется.
+$script:DisplayScreen = $null
+function Get-DisplayScreen {
+    if ($script:DisplayScreen) { return $script:DisplayScreen }
+    if (-not ('CamoufoxDisplay' -as [type])) {
+        # Имя типа не меняется между версиями: Add-Type живёт до конца процесса.
+        try {
+            Add-Type -ErrorAction Stop -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+public static class CamoufoxDisplay {
+    [StructLayout(LayoutKind.Sequential)] struct RECT { public int Left, Top, Right, Bottom; }
+    [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
+    [StructLayout(LayoutKind.Sequential)] struct MONITORINFO { public int cbSize; public RECT rcMonitor; public RECT rcWork; public uint dwFlags; }
+    [DllImport("user32.dll")] static extern IntPtr MonitorFromPoint(POINT pt, uint flags);
+    [DllImport("user32.dll")] static extern bool GetMonitorInfo(IntPtr monitor, ref MONITORINFO info);
+    [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+    [DllImport("shcore.dll")] static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint dpiX, out uint dpiY);
+    // Ширина, высота, ширина и высота рабочей области в физических пикселях, DPI,
+    // сдвиг рабочей области от края монитора (панель задач слева или сверху).
+    public static int[] Primary() {
+        IntPtr previous = IntPtr.Zero;
+        try { previous = SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch (EntryPointNotFoundException) { }
+        try {
+            IntPtr monitor = MonitorFromPoint(new POINT(), 1);
+            MONITORINFO info = new MONITORINFO();
+            info.cbSize = Marshal.SizeOf(typeof(MONITORINFO));
+            if (!GetMonitorInfo(monitor, ref info)) return null;
+            uint dpi = 96, dpiY;
+            try { if (GetDpiForMonitor(monitor, 0, out dpi, out dpiY) != 0) dpi = 96; }
+            catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
+            return new int[] {
+                info.rcMonitor.Right - info.rcMonitor.Left, info.rcMonitor.Bottom - info.rcMonitor.Top,
+                info.rcWork.Right - info.rcWork.Left, info.rcWork.Bottom - info.rcWork.Top, (int)dpi,
+                info.rcWork.Left - info.rcMonitor.Left, info.rcWork.Top - info.rcMonitor.Top };
+        } finally {
+            if (previous != IntPtr.Zero) SetThreadDpiAwarenessContext(previous);
+        }
+    }
+}
+'@
+        } catch { return $null }
+    }
+    try { $raw = [CamoufoxDisplay]::Primary() } catch { return $null }
+    if (-not $raw -or $raw[0] -le 0 -or $raw[1] -le 0) { return $null }
+    $scale = if ($raw[4] -gt 0) { $raw[4] / 96.0 } else { 1.0 }
+    $css = { param($v) [int][Math]::Round($v / $scale) }
+    $script:DisplayScreen = [pscustomobject]@{
+        Width = & $css $raw[0]; Height = & $css $raw[1]
+        AvailWidth = & $css $raw[2]; AvailHeight = & $css $raw[3]
+        AvailLeft = $(if ($raw.Count -gt 5) { & $css $raw[5] } else { 0 })
+        AvailTop = $(if ($raw.Count -gt 6) { & $css $raw[6] } else { 0 })
+        Scale = [Math]::Round($scale, 4)
+        Text = '{0} × {1}' -f (& $css $raw[0]), (& $css $raw[1])
+    }
+    return $script:DisplayScreen
+}
+
+# Экран личности = монитор этой машины. Окно браузера Camoufox открывает размером
+# window.outerWidth/Height, а развернуть его можно на весь настоящий монитор:
+# экран меньше монитора тогда выдаёт подмену (окно шире экрана), экран больше —
+# окно не помещается на монитор. Окно (outer, inner, позиция) ужимается в новую
+# рабочую область; окно, занимавшее всю прежнюю рабочую область, занимает новую.
+function Set-ConfigScreen($Config, $Display) {
+    if (-not $Display) { return }
+    $oldAvailW = $Config['screen.availWidth']; $oldAvailH = $Config['screen.availHeight']
+    $Config['screen.width'] = $Display.Width
+    $Config['screen.height'] = $Display.Height
+    $Config['screen.availWidth'] = $Display.AvailWidth
+    $Config['screen.availHeight'] = $Display.AvailHeight
+    # Сдвиг рабочей области — тоже настоящий: генератор иногда рисует экран вторым
+    # монитором (availLeft = 1920) при окне в screenX = 0, так не бывает.
+    if ($Config.Contains('screen.availLeft')) { $Config['screen.availLeft'] = $Display.AvailLeft }
+    if ($Config.Contains('screen.availTop')) { $Config['screen.availTop'] = $Display.AvailTop }
+    foreach ($axis in 'Width', 'Height') {
+        $avail = $Config["screen.avail$axis"]
+        $origin = if ($axis -eq 'Width') { $Display.AvailLeft } else { $Display.AvailTop }
+        $oldAvail = if ($axis -eq 'Width') { $oldAvailW } else { $oldAvailH }
+        $outerKey = "window.outer$axis"
+        $outer = $Config[$outerKey]
+        if (Test-Number $outer) {
+            $outer = if ($oldAvail -and $outer -ge $oldAvail) { $avail } else { [Math]::Min([int]$outer, $avail) }
+            $Config[$outerKey] = $outer
+        }
+        $innerKey = "window.inner$axis"
+        if (Test-Number $Config[$innerKey]) {
+            $limit = if (Test-Number $outer) { $outer } else { $avail }
+            $Config[$innerKey] = [Math]::Min([int]$Config[$innerKey], $limit)
+        }
+        $posKey = if ($axis -eq 'Width') { 'window.screenX' } else { 'window.screenY' }
+        if ((Test-Number $Config[$posKey]) -and (Test-Number $outer)) {
+            $Config[$posKey] = [Math]::Max($origin, [Math]::Min([int]$Config[$posKey], $origin + $avail - $outer))
+        }
+    }
+    if ($Config.Contains('window.devicePixelRatio')) { $Config['window.devicePixelRatio'] = $Display.Scale }
+}
+
 function Get-OsKey([string]$Platform) {
     if ($Platform -eq 'Win32') { return 'windows' }
     if ($Platform -eq 'MacIntel') { return 'macos' }
@@ -1428,9 +1570,9 @@ function New-CloneResult([string]$Name, $Errors, $Warnings, $OsKey, [string]$Pre
 # Итог: Errors, Warnings, OsKey, Document, Item (пресет из каталога), Pool (сколько было в жребии), Problems.
 function New-CloneDocument {
     param([string]$FromName, [string]$OsOverride, [int]$Seed, $Filter, [string]$PresetId, [switch]$NoGpu,
-          [string]$NewName, [switch]$Force)
+          [switch]$PresetScreen, [string]$NewName, [switch]$Force)
     $warnings = [System.Collections.Generic.List[string]]::new()
-    $r = [pscustomobject]@{ Errors = @(); Warnings = $warnings; OsKey = $null; Document = $null; Item = $null; Pool = 0; Problems = $null }
+    $r = [pscustomobject]@{ Errors = @(); Warnings = $warnings; OsKey = $null; Document = $null; Item = $null; Pool = 0; Problems = $null; Display = $null }
 
     if (-not $FromName) { $r.Errors = @('укажите базовый профиль'); return $r }
     if (!(Test-ProfileName $FromName)) { $r.Errors = @("недопустимое имя базы: '$FromName'"); return $r }
@@ -1529,6 +1671,12 @@ function New-CloneDocument {
         }
         $newConfig[$key] = $presetConfig[$key]
     }
+    # Экран — монитор этой машины, пресет даёт остальное железо (-PresetScreen — экран пресета).
+    if (-not $PresetScreen) {
+        $display = Get-DisplayScreen
+        if ($display) { Set-ConfigScreen $newConfig $display; $r.Display = $display }
+        else { $warnings.Add('монитор не определился: экран взят из пресета') }
+    }
 
     # Голоса: Windows — всегда из пресета; смена ОС на не-Windows — убираем базы.
     if ($osKey -eq 'windows') {
@@ -1567,12 +1715,12 @@ function ConvertTo-IdentityText($Document) {
 
 function New-CloneProfile {
     param([string]$FromName, [string]$NewName, [string]$OsOverride, [int]$Seed, [switch]$Force,
-          $Filter, [string]$PresetId, [switch]$NoGpu)
+          $Filter, [string]$PresetId, [switch]$NoGpu, [switch]$PresetScreen)
     if (-not $NewName) { return (New-CloneResult '' 'укажите имя нового профиля' @() $null) }
     if (!(Test-ProfileName $NewName)) { return (New-CloneResult $NewName "недопустимое имя: '$NewName'" @() $null) }
 
     $built = New-CloneDocument -FromName $FromName -OsOverride $OsOverride -Seed $Seed -Filter $Filter `
-        -PresetId $PresetId -NoGpu:$NoGpu -NewName $NewName -Force:$Force
+        -PresetId $PresetId -NoGpu:$NoGpu -PresetScreen:$PresetScreen -NewName $NewName -Force:$Force
     if ($built.Errors.Count) { return (New-CloneResult $NewName $built.Errors @() $null) }
 
     $newPath = Join-Path $ProfilesDir ($NewName + '.json')

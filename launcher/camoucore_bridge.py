@@ -9,7 +9,8 @@
     geo        {"ip": "1.2.3.4"} -> страна, пояс, координаты, язык по базе GeoIP
     generate   {"exe": путь к camoufox.exe, "os": "windows", "ip": "1.2.3.4" | null,
                 "country": "ID" | null, "locale": "en-US,en" | null,
-                "preset": true | {...} | null}
+                "preset": true | {...} | null,
+                "screen": {"width": 1920, "height": 1080} | null}   экран монитора, CSS px
                -> {"config": {...}, "prefs": {...}, "warnings": [...], "info": {...}}
 
 Ответ — JSON в stdout (UTF-8). Ошибка — текст в stderr и код 1.
@@ -98,7 +99,7 @@ def _decode_config(env: dict) -> dict:
 
 def cmd_generate(req: dict) -> dict:
     _redirect_geoip()
-    from camoucore.camoufox.fingerprints import generate_fingerprint
+    from camoucore.camoufox.fingerprints import Screen, generate_fingerprint
     from camoucore.camoufox.utils import launch_options
 
     exe = req['exe']
@@ -108,6 +109,14 @@ def cmd_generate(req: dict) -> dict:
     locale = req.get('locale') or None
     preset = req.get('preset')
     info = {'os': os_name, 'country': None, 'source': None, 'locale': None}
+    # Экран монитора (CSS px): fpgen рисует железо под него. Условие мягкое —
+    # если под такой экран в данных ничего нет, camoucore рисует без него;
+    # точный экран лаунчер всё равно ставит сам после генерации.
+    scr = req.get('screen') or {}
+    bound = None
+    if scr.get('width') and scr.get('height'):
+        w, h = int(scr['width']), int(scr['height'])
+        bound = Screen(min_width=w, max_width=w, min_height=h, max_height=h)
 
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter('always')
@@ -130,7 +139,7 @@ def cmd_generate(req: dict) -> dict:
             region = None
             if country:
                 try:
-                    fp = generate_fingerprint(os=os_name, location={'country': country})
+                    fp = generate_fingerprint(os=os_name, screen=bound, location={'country': country})
                     info['country'] = country
                     region = {'languages': fp.get('languages'), 'timeZone': (fp.get('intl') or {}).get('timeZone')}
                 except Exception as exc:  # мало данных по стране для Firefox на этой ОС
@@ -138,7 +147,7 @@ def cmd_generate(req: dict) -> dict:
                     note = 'языки и пояс — по всем браузерам страны' if region else 'регион не учтён'
                     warnings.warn(f'fpgen: Firefox на {os_name} в {country} не встречается в данных ({type(exc).__name__}); железо — без страны, {note}')
             if fp is None:
-                fp = generate_fingerprint(os=os_name)
+                fp = generate_fingerprint(os=os_name, screen=bound)
             kwargs['fingerprint'] = fp
             info['source'] = 'fpgen'
             # Языки типичного пользователя страны: fpgen рисует их вместе с остальным.

@@ -181,12 +181,37 @@ function Read-Overrides {
 }
 
 # Стоковая копия файла движка. Создаётся из самого файла, пока он не тронут
-# нами; если файл уже наш, а копии нет, — честная ошибка вместо порчи.
-function Get-StockCopy([string]$Path, [string]$StockPath, [scriptblock]$IsOurs) {
+# нами. Если в релизе файла нет, рядом остаётся отметка <копия>.none ($null —
+# стокового файла нет), чтобы следующий -Apply не принял наш файл за стоковый.
+# Если файл уже наш, а копии нет (установки до этой отметки), стоковый берётся
+# из архива релиза в engine\archive\; без архива — честная ошибка вместо порчи.
+#   $Entry — путь файла внутри архива релиза, например distribution/policies.json
+function Get-StockCopy([string]$Path, [string]$StockPath, [scriptblock]$IsOurs, [string]$EngineDir, [string]$Entry) {
     if (Test-Path -LiteralPath $StockPath) { return $StockPath }
-    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $none = "$StockPath.none"
+    if (Test-Path -LiteralPath $none) { return $null }
+    if (-not (Test-Path -LiteralPath $Path)) {
+        Write-TextFile $none "В релизе нет ${Entry}: стокового файла нет, $([IO.Path]::GetFileName($Path)) целиком наш.`n"
+        return $null
+    }
     if (& $IsOurs (Get-Content -LiteralPath $Path -Raw -Encoding UTF8)) {
-        throw "$Path уже с нашими правками, а стоковой копии $([IO.Path]::GetFileName($StockPath)) нет. Переустановите движок (-Force)"
+        $zip = Join-Path $DownloadDir ('camoufox-{0}-win.x86_64.zip' -f (Split-Path $EngineDir -Leaf))
+        if (-not (Test-Path -LiteralPath $zip)) {
+            throw "$Path уже с нашими правками, а стоковой копии $([IO.Path]::GetFileName($StockPath)) нет, архива релиза тоже. Переустановите движок (-Force)"
+        }
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $archive = [IO.Compression.ZipFile]::OpenRead($zip)
+        try {
+            $item = $archive.Entries | Where-Object { $_.FullName -eq $Entry } | Select-Object -First 1
+            if (-not $item) {
+                Write-TextFile $none "В релизе нет $Entry (проверено по $([IO.Path]::GetFileName($zip))): стокового файла нет.`n"
+                Say "Стоковой копии $([IO.Path]::GetFileName($StockPath)) не было: по архиву релиза файла $Entry в нём нет" 'DarkGray'
+                return $null
+            }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($item, $StockPath)
+            Say "Стоковая копия $([IO.Path]::GetFileName($StockPath)) восстановлена из архива релиза" 'DarkGray'
+            return $StockPath
+        } finally { $archive.Dispose() }
     }
     Copy-Item -LiteralPath $Path $StockPath
     return $StockPath
@@ -240,21 +265,43 @@ function Write-TextFile([string]$Path, [string]$Text) {
     [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
 }
 
+# uBlock Origin из релиза -> addons\ublock-origin (лаунчер ставит его в профили).
+# Подпись обязательна: Firefox удаляет из профиля расширение, не совпадающее с
+# подписью, поэтому версия из релиза берётся, только если после отката известных
+# правок Camoufox (Repair-AddonSignature) она подписана; иначе остаётся прежняя.
 function Update-ProjectUblock([string]$EngineDir) {
     $ubo = Join-Path $EngineDir 'addons\UBO'
     $manifest = Join-Path $ubo 'manifest.json'
-    if (-not (Test-Path $manifest)) { return }
-    $new = [version](Get-Content $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).version
     $ours = Join-Path $AddonsDir 'ublock-origin'
     $oursManifest = Join-Path $ours 'manifest.json'
-    if (Test-Path $oursManifest) {
-        $old = [version](Get-Content $oursManifest -Raw -Encoding UTF8 | ConvertFrom-Json).version
-        if ($old -ge $new) { return }
-        Remove-Item $ours -Recurse -Force
-        Say "uBlock Origin: $old -> $new (addons\ublock-origin)"
-    } else { Say "uBlock Origin $new -> addons\ublock-origin" }
+    $old = if (Test-Path $oursManifest) { [version](Get-Content $oursManifest -Raw -Encoding UTF8 | ConvertFrom-Json).version } else { $null }
+    if ($old) {
+        # Своя копия могла прийти испорченной из прошлых версий лаунчера.
+        $own = Repair-AddonSignature $ours
+        foreach ($f in $own.Fixed) { Say "uBlock Origin $old (addons\ublock-origin): вернул подписанный $f" }
+        if ($own.Problems.Count) { Say ("WARN: uBlock Origin $old в addons\ublock-origin не сходится с подписью: " + ((@($own.Problems) | Select-Object -First 3) -join '; ')) 'Yellow' }
+    }
+    if (-not (Test-Path $manifest)) { return }
+    $new = [version](Get-Content $manifest -Raw -Encoding UTF8 | ConvertFrom-Json).version
+    if ($old -and $old -ge $new -and -not $own.Problems.Count) { return }
+
+    # Сначала проверяем копию из релиза рядом, свою папку трогаем, только если она годится.
+    $staging = Join-Path $AddonsDir ('.ublock-' + [guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($AddonsDir)
-    Copy-Item $ubo $ours -Recurse
+    Copy-Item $ubo $staging -Recurse
+    try {
+        $check = Repair-AddonSignature $staging
+        foreach ($f in $check.Fixed) { Say "uBlock Origin ${new}: Camoufox правит $f, это ломает подпись — вернул подписанный (автообновление фильтров выключает наша политика)" }
+        if ($check.Problems.Count) {
+            Say ("WARN: uBlock Origin $new из релиза не сходится с подписью (" + ((@($check.Problems) | Select-Object -First 3) -join '; ') + '): Firefox его удалит, ' + $(if ($old) { "оставляю $old" } else { 'в addons\ не кладу' })) 'Yellow'
+            return
+        }
+        if ($old) { Remove-Item $ours -Recurse -Force; Say "uBlock Origin: $old -> $new (addons\ublock-origin)" }
+        else { Say "uBlock Origin $new -> addons\ublock-origin" }
+        Move-Item $staging $ours
+    } finally {
+        if (Test-Path -LiteralPath $staging) { Remove-Item -LiteralPath $staging -Recurse -Force }
+    }
 }
 
 # Get-OverridesHash (camoufox-core.ps1) пишется в engine-overrides.stamp: лаунчер
@@ -264,7 +311,7 @@ function Set-EngineOverrides([string]$EngineDir) {
     $warnings = @()
 
     $cfg = Join-Path $EngineDir 'camoufox.cfg'
-    $cfgStock = Get-StockCopy $cfg "$cfg.stock" { param($t) $t.Contains($CfgMarker) }
+    $cfgStock = Get-StockCopy $cfg "$cfg.stock" { param($t) $t.Contains($CfgMarker) } $EngineDir 'camoufox.cfg'
     if (-not $cfgStock) { throw "нет $cfg" }
     $built = Build-CamoufoxCfg (Get-Content -LiteralPath $cfgStock -Raw -Encoding UTF8) $edits['camoufox.cfg']
     Write-TextFile $cfg $built.Text
@@ -273,7 +320,7 @@ function Set-EngineOverrides([string]$EngineDir) {
     $dist = Join-Path $EngineDir 'distribution'
     [void][IO.Directory]::CreateDirectory($dist)
     $pol = Join-Path $dist 'policies.json'
-    $polStock = Get-StockCopy $pol (Join-Path $dist 'policies.stock.json') { param($t) $t.Contains('__COMMENT__ engine-overrides') }
+    $polStock = Get-StockCopy $pol (Join-Path $dist 'policies.stock.json') { param($t) $t.Contains('__COMMENT__ engine-overrides') } $EngineDir 'distribution/policies.json'
     $stockDoc = if ($polStock) { ConvertTo-DeepHashtable (ConvertFrom-Json ((Get-Content -LiteralPath $polStock -Raw -Encoding UTF8).TrimStart([char]0xFEFF))) } else { $null }
     if (-not $polStock) { $warnings += 'в релизе нет distribution\policies.json — ставлю только наш' }
     $ours = ConvertTo-DeepHashtable (ConvertFrom-Json ((Get-Content $OurPolicies -Raw -Encoding UTF8).TrimStart([char]0xFEFF)))

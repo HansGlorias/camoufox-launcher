@@ -1813,13 +1813,101 @@ function Get-EngineInventory {
     return @($items | Sort-Object { $v = $null; if ([version]::TryParse(($_.Version -replace '-.*$', ''), [ref]$v)) { $v } else { [version]'0.0' } }, Version -Descending)
 }
 
+# ---- подпись расширений -------------------------------------------------
+# Firefox требует подписи: расширение в профиле, у которого хоть один файл не
+# совпадает с META-INF/manifest.mf (или есть лишний), он при старте молча
+# удаляет — вместе с его настройками. Поэтому перед установкой в профиль
+# подпись сверяется по SHA256 из manifest.mf.
+
+# manifest.mf -> @{ 'путь/файла' = 'SHA256 в base64' }. Строки длиннее 72
+# символов в JAR-манифесте переносятся, продолжение начинается с пробела.
+function Read-AddonDigests([string]$Dir) {
+    $mf = Join-Path $Dir 'META-INF\manifest.mf'
+    if (-not (Test-Path -LiteralPath $mf)) { return $null }
+    $digests = [System.Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+    $lines = New-Object System.Collections.Generic.List[string]
+    foreach ($line in [IO.File]::ReadAllLines($mf)) {
+        if ($line.StartsWith(' ') -and $lines.Count) { $lines[$lines.Count - 1] += $line.Substring(1) } else { $lines.Add($line) }
+    }
+    $name = $null
+    foreach ($line in $lines) {
+        if ($line -match '^Name: (.+)$') { $name = $Matches[1] }
+        elseif ($name -and $line -match '^SHA256-Digest: (\S+)$') { $digests[$name] = $Matches[1] }
+        elseif (-not $line.Trim()) { $name = $null }
+    }
+    return $digests
+}
+
+function Get-Sha256Base64([byte[]]$Bytes) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return [Convert]::ToBase64String($sha.ComputeHash($Bytes)) } finally { $sha.Dispose() }
+}
+
+# Расхождения с подписью: 'изменён x', 'лишний x', 'нет x'; пусто — подпись сходится.
+function Get-AddonSignatureProblems([string]$Dir) {
+    $Dir = (Get-Item -LiteralPath $Dir).FullName.TrimEnd('\')
+    $digests = Read-AddonDigests $Dir
+    if ($null -eq $digests) { return @('нет META-INF\manifest.mf (расширение не подписано)') }
+    $left = [System.Collections.Generic.HashSet[string]]::new([string[]]@($digests.Keys), [StringComparer]::Ordinal)
+    $problems = @()
+    foreach ($f in Get-ChildItem -LiteralPath $Dir -Recurse -File) {
+        $rel = $f.FullName.Substring($Dir.Length + 1).Replace('\', '/')
+        if (-not $digests.ContainsKey($rel)) {
+            # manifest.mf и файлы подписи в нём не перечислены (cose.* — перечислены).
+            if (-not $rel.StartsWith('META-INF/')) { $problems += "лишний $rel" }
+            continue
+        }
+        [void]$left.Remove($rel)
+        if ((Get-Sha256Base64 ([IO.File]::ReadAllBytes($f.FullName))) -ne $digests[$rel]) { $problems += "изменён $rel" }
+    }
+    foreach ($rel in $left) { $problems += "нет $rel" }
+    return $problems
+}
+
+# Правки Camoufox в подписанных расширениях своего релиза. Сам Camoufox грузит
+# их без проверки подписи, а мы ставим их в профиль, где подпись обязательна.
+$KnownAddonEdits = @(
+    # 159.0-beta.43, uBlock Origin 1.75.4: автообновление списков фильтров
+    # выключено прямо в коде. У нас его выключает политика (3rdparty в
+    # engine-overrides\distribution\policies.json), так что откат ничего не меняет.
+    @{ File = 'js/background.js'; From = 'autoUpdate: false,'; To = 'autoUpdate: true,' }
+)
+
+# Откатывает известные правки Camoufox, если после отката файл совпадает с
+# подписью (иначе файл не трогается). Итог: Fixed — что откачено, Problems —
+# что не сходится и после этого (пусто — расширение можно ставить).
+function Repair-AddonSignature([string]$Dir) {
+    $problems = @(Get-AddonSignatureProblems $Dir)
+    $fixed = @()
+    if ($problems.Count) {
+        $digests = Read-AddonDigests $Dir
+        # Latin-1 переводит байты в символы один к одному: файл пишется байт в байт.
+        $latin1 = [Text.Encoding]::GetEncoding(28591)
+        foreach ($edit in $KnownAddonEdits) {
+            if ($problems -notcontains "изменён $($edit.File)") { continue }
+            $path = Join-Path $Dir $edit.File.Replace('/', '\')
+            $text = $latin1.GetString([IO.File]::ReadAllBytes($path))
+            if (-not $text.Contains($edit.From)) { continue }
+            $bytes = $latin1.GetBytes($text.Replace($edit.From, $edit.To))
+            if ((Get-Sha256Base64 $bytes) -ne $digests[$edit.File]) { continue }
+            [IO.File]::WriteAllBytes($path, $bytes)
+            $fixed += $edit.File
+        }
+        if ($fixed.Count) { $problems = @(Get-AddonSignatureProblems $Dir) }
+    }
+    return [pscustomobject]@{ Fixed = $fixed; Problems = $problems }
+}
+
 # Расширения из addons\<папка>\ (распакованные, подписанные) кладутся в профиль
 # браузера как extensions\<id>.xpi: Firefox ставит их сам и держит установленными,
 # настройки расширения сохраняются. XPI пересобирается, если версия в addons\ другая.
+# Отметка о версии — в launcher-addons\ профиля, не в extensions\: файл без .xpi
+# Firefox там читает как ссылку на расширение и стирает.
 function Install-ProfileAddons([string]$ProfileDir) {
     if (-not (Test-Path $AddonsDir)) { return }
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $extDir = Join-Path $ProfileDir 'extensions'
+    $stampDir = Join-Path $ProfileDir 'launcher-addons'
     foreach ($addon in Get-ChildItem $AddonsDir -Directory) {
         $manifestPath = Join-Path $addon.FullName 'manifest.json'
         if (-not (Test-Path $manifestPath)) { continue }
@@ -1828,8 +1916,18 @@ function Install-ProfileAddons([string]$ProfileDir) {
         if (-not $id) { $id = $manifest.applications.gecko.id }
         if (-not $id) { Warn "addons\$($addon.Name): нет gecko id в manifest.json, пропускаю"; continue }
         $xpi = Join-Path $extDir "$id.xpi"
-        $stamp = "$xpi.version"
+        $oldStamp = "$xpi.version"
+        if (Test-Path -LiteralPath $oldStamp) { Remove-Item -LiteralPath $oldStamp -Force }
+        $stamp = Join-Path $stampDir "$id.version"
         if ((Test-Path $xpi) -and (Test-Path $stamp) -and ((Get-Content $stamp -Raw).Trim() -eq [string]$manifest.version)) { continue }
+        # Неподписанное или испорченное расширение Firefox удалит из профиля: не
+        # ставим его поверх рабочего, оставляем то, что уже стоит.
+        $check = Repair-AddonSignature $addon.FullName
+        foreach ($f in $check.Fixed) { Warn "addons\$($addon.Name): вернул подписанный $f (Camoufox правит его в своём релизе, Firefox такое удаляет)" }
+        if ($check.Problems.Count) {
+            Warn ("addons\$($addon.Name): подпись не сходится ({0}) — Firefox удалит такое расширение, не ставлю" -f ((@($check.Problems) | Select-Object -First 3) -join '; '))
+            continue
+        }
         [void][IO.Directory]::CreateDirectory($extDir)
         $tmp = "$xpi.tmp"
         if (Test-Path $tmp) { Remove-Item $tmp -Force }
@@ -1845,6 +1943,7 @@ function Install-ProfileAddons([string]$ProfileDir) {
             } finally { $zip.Dispose() }
         } finally { $fs.Dispose() }
         Move-Item $tmp $xpi -Force
+        [void][IO.Directory]::CreateDirectory($stampDir)
         [IO.File]::WriteAllText($stamp, [string]$manifest.version)
     }
 }

@@ -1741,7 +1741,7 @@ function Show-PresetEditor {
       <Border x:Name="PCheck" DockPanel.Dock="Bottom" CornerRadius="8" Padding="12,9" Margin="0,10,0,0">
         <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto"><StackPanel x:Name="PCheckPanel"/></ScrollViewer>
       </Border>
-      <TextBox x:Name="PText" AcceptsReturn="True" AcceptsTab="True"/>
+      <TextBox x:Name="PText"/>
     </DockPanel>
   </Border>
 </Window>
@@ -1769,8 +1769,8 @@ function Show-PresetEditor {
     $combo.Add_SelectionChanged({ Update-PresetEditorCheck })
 
     $box = $script:Dlg.Text
-    $box.Style = $script:Window.FindResource('Code')
-    $box.IsReadOnly = $false
+    # Правка, Enter и Tab — стилем CodeEdit (свойства TextBoxBase только сеттерами, см. main.xaml).
+    $box.Style = $script:Window.FindResource('CodeEdit')
     $box.Text = $Text
     $box.Add_TextChanged({ Update-PresetEditorCheck })
 

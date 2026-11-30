@@ -221,6 +221,20 @@
       <Setter Property="VerticalScrollBarVisibility" Value="Auto"/>
       <Setter Property="TextWrapping" Value="NoWrap"/>
     </Style>
+    <!-- Свойства TextBox и TextBoxBase задаём только сеттерами стилей, не атрибутами:
+         на части машин XamlReader не находит их как CLR-члены ("Нельзя задать
+         неизвестный член TextBox.IsReadOnly"), а сеттер ищет DependencyProperty. -->
+    <Style x:Key="CodeEdit" TargetType="TextBox" BasedOn="{StaticResource Code}">
+      <Setter Property="IsReadOnly" Value="False"/>
+      <Setter Property="AcceptsReturn" Value="True"/>
+      <Setter Property="AcceptsTab" Value="True"/>
+      <Setter Property="UndoLimit" Value="200"/>
+    </Style>
+    <Style x:Key="CountryField" TargetType="TextBox" BasedOn="{StaticResource Field}">
+      <Setter Property="FontFamily" Value="Consolas"/>
+      <Setter Property="MaxLength" Value="2"/>
+      <Setter Property="CharacterCasing" Value="Upper"/>
+    </Style>
 
     <!-- Меню действий: создаётся в коде, стили задаются явно (у ContextMenu нет
          доступа к ресурсам окна через дерево элементов) -->
@@ -640,8 +654,7 @@
                           <StackPanel x:Name="EditCheckPanel"/>
                         </ScrollViewer>
                       </Border>
-                      <TextBox x:Name="JsonText" Style="{StaticResource Code}" IsReadOnly="False" AcceptsReturn="True" AcceptsTab="True"
-                               Background="{StaticResource PanelBrush}" UndoLimit="200"/>
+                      <TextBox x:Name="JsonText" Style="{StaticResource CodeEdit}"/>
                     </DockPanel>
                   </TabItem>
                   <TabItem x:Name="TabMerged" Header="Итоговый конфиг">
@@ -707,7 +720,7 @@
                       <TextBlock Style="{StaticResource Label}" Text="ОС — лучше та же, что у этой машины"/>
                       <ComboBox x:Name="GenCamouOs"/>
                       <TextBlock Style="{StaticResource Label}" Text="Страна, код ISO (ID, KZ, DE…); пусто — по выходу прокси"/>
-                      <TextBox x:Name="GenCountry" Style="{StaticResource Field}" FontFamily="Consolas" MaxLength="2" CharacterCasing="Upper" Width="80" HorizontalAlignment="Left"/>
+                      <TextBox x:Name="GenCountry" Style="{StaticResource CountryField}" Width="80" HorizontalAlignment="Left"/>
                       <TextBlock x:Name="GenCountryError" Foreground="{StaticResource ErrBrush}" FontSize="12" Margin="2,4,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
 

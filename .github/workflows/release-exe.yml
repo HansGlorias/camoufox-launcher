@@ -7,6 +7,9 @@
 #
 # Срабатывает на публикацию релиза; для уже опубликованного — вручную, с тегом:
 #   gh workflow run release-exe.yml -f tag=v0.0.1
+#
+# В шагах run — только ASCII: Actions пишет их во временный .ps1 в UTF-8 без BOM,
+# а Windows PowerShell 5.1 читает такой файл в ANSI, и кириллица ломает разбор.
 name: Camoufox.exe к релизу
 
 on:
@@ -27,7 +30,7 @@ jobs:
     env:
       TAG: ${{ github.event.release.tag_name || inputs.tag }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           ref: refs/tags/${{ env.TAG }}
 
@@ -37,16 +40,16 @@ jobs:
           $PSVersionTable.PSVersion.ToString()
           . .\launcher\camoufox-core.ps1
           $exe = Update-LauncherExe
-          if (-not $exe) { throw 'нет launcher\stub\Camoufox.cs' }
+          if (-not $exe) { throw 'launcher\stub\Camoufox.cs not found' }
           Get-Item $exe | Format-List Name, Length
 
       - name: Архив проекта и суммы
         shell: powershell
         run: |
           $name = "camoufox-launcher-$env:TAG"
-          # У всех файлов архива время коммита, у exe тоже: окно не станет его пересобирать.
+          # All entries (exe too) get the commit time, so the window will not rebuild the exe.
           git archive --format=zip --prefix="$name/" --add-file=Camoufox.exe -o "$name.zip" HEAD
-          if ($LASTEXITCODE -ne 0) { throw 'git archive не удался' }
+          if ($LASTEXITCODE -ne 0) { throw 'git archive failed' }
           $lines = foreach ($f in 'Camoufox.exe', "$name.zip") {
               '{0}  {1}' -f (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant(), $f
           }
@@ -59,4 +62,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           gh release upload $env:TAG Camoufox.exe "camoufox-launcher-$env:TAG.zip" SHA256SUMS.txt --clobber
-          if ($LASTEXITCODE -ne 0) { throw 'загрузка в релиз не удалась' }
+          if ($LASTEXITCODE -ne 0) { throw 'release upload failed' }

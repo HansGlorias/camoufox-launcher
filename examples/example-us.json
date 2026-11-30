@@ -1,0 +1,30 @@
+{
+  "prefs": {
+    "intl.locale.requested": "en-US",
+    "intl.accept_languages": "en-US,en"
+  },
+  "config": {
+    "timezone": "America/New_York",
+    "locale:language": "en",
+    "locale:region": "US",
+    "locale:all": "en-US, en",
+    "navigator.language": "en-US",
+    "headers.Accept-Language": "en-US,en;q=0.5",
+    "navigator.hardwareConcurrency": 8,
+    "navigator.maxTouchPoints": 0,
+    "screen.width": 1920,
+    "screen.height": 1080,
+    "screen.availWidth": 1920,
+    "screen.availHeight": 1040,
+    "screen.colorDepth": 24,
+    "screen.pixelDepth": 24,
+    "geolocation:latitude": 40.7128,
+    "geolocation:longitude": -74.006,
+    "geolocation:accuracy": 5000,
+    "voices": [
+      { "name": "Microsoft David - English (United States)", "lang": "en-US", "voiceUri": "urn:moz-tts:sapi:Microsoft David - English (United States)?en-US", "isLocalService": true, "isDefault": true },
+      { "name": "Microsoft Mark - English (United States)", "lang": "en-US", "voiceUri": "urn:moz-tts:sapi:Microsoft Mark - English (United States)?en-US", "isLocalService": true, "isDefault": false },
+      { "name": "Microsoft Zira - English (United States)", "lang": "en-US", "voiceUri": "urn:moz-tts:sapi:Microsoft Zira - English (United States)?en-US", "isLocalService": true, "isDefault": false }
+    ]
+  }
+}

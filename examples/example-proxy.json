@@ -1,0 +1,36 @@
+{
+  "proxy": {
+    "server": "socks5://203.0.113.10:1080",
+    "username": "login",
+    "password": "password"
+  },
+  "prefs": {
+    "intl.locale.requested": "de-DE",
+    "intl.accept_languages": "de-DE,de,en-US,en"
+  },
+  "config": {
+    "timezone": "Europe/Berlin",
+    "locale:language": "de",
+    "locale:region": "DE",
+    "locale:all": "de-DE, de, en-US, en",
+    "navigator.language": "de-DE",
+    "headers.Accept-Language": "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7",
+    "navigator.hardwareConcurrency": 4,
+    "navigator.maxTouchPoints": 0,
+    "screen.width": 1366,
+    "screen.height": 768,
+    "screen.availWidth": 1366,
+    "screen.availHeight": 728,
+    "screen.colorDepth": 24,
+    "screen.pixelDepth": 24,
+    "geolocation:latitude": 52.52,
+    "geolocation:longitude": 13.405,
+    "geolocation:accuracy": 5000,
+    "webrtc:ipv4": "203.0.113.10",
+    "voices": [
+      { "name": "Microsoft Hedda - German (Germany)", "lang": "de-DE", "voiceUri": "urn:moz-tts:sapi:Microsoft Hedda - German (Germany)?de-DE", "isLocalService": true, "isDefault": true },
+      { "name": "Microsoft Katja - German (Germany)", "lang": "de-DE", "voiceUri": "urn:moz-tts:sapi:Microsoft Katja - German (Germany)?de-DE", "isLocalService": true, "isDefault": false },
+      { "name": "Microsoft Stefan - German (Germany)", "lang": "de-DE", "voiceUri": "urn:moz-tts:sapi:Microsoft Stefan - German (Germany)?de-DE", "isLocalService": true, "isDefault": false }
+    ]
+  }
+}

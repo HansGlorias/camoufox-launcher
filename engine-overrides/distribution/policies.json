@@ -1,0 +1,98 @@
+{
+  "__COMMENT__ More Information": "https://github.com/mozilla/policy-templates/blob/master/README.md",
+  "policies": {
+    "AppUpdateURL": "https://localhost",
+    "DisableAppUpdate": true,
+    "DefaultSerialGuardSetting": 3,
+    "OverrideFirstRunPage": "",
+    "OverridePostUpdatePage": "",
+    "DisableSystemAddonUpdate": true,
+    "DisableProfileImport": true,
+    "DisableFirefoxStudies": true,
+    "DisableTelemetry": true,
+    "DisableFeedbackCommands": true,
+    "DisablePocket": true,
+    "DisableSetDesktopBackground": true,
+    "DisableDeveloperTools": false,
+    "NoDefaultBookmarks": true,
+    "DisableFirefoxScreenshots": true,
+    "DisableSafeMode": true,
+    "DontCheckDefaultBrowser": true,
+    "DisableFirefoxAccounts": true,
+    "WindowsSSO": false,
+    "ExtensionUpdate": false,
+    "Extensions": {
+      "Uninstall": [
+        "bing@search.mozilla.org",
+        "amazondotcom@search.mozilla.org",
+        "ebay@search.mozilla.org",
+        "twitter@search.mozilla.org",
+        "webcompat@mozilla.org",
+        "screenshots@mozilla.org",
+        "pictureinpicture@mozilla.org",
+        "formautofill@mozilla.org"
+      ]
+    },
+    "ExtensionSettings": {
+      "uBlock0@raymondhill.net": {
+        "updates_disabled": true
+      }
+    },
+    "3rdparty": {
+      "Extensions": {
+        "uBlock0@raymondhill.net": {
+          "userSettings": [["autoUpdate", "false"]]
+        }
+      }
+    },
+    "Preferences": {
+      "browser.contentblocking.category": {
+        "Value": "standard",
+        "Status": "user"
+      },
+      "network.trr.mode": {
+        "Value": 3,
+        "Status": "user"
+      },
+      "network.trr.uri": {
+        "Value": "https://1.1.1.1/dns-query",
+        "Status": "user"
+      },
+      "dom.security.https_only_mode": {
+        "Value": false,
+        "Status": "user"
+      },
+      "dom.security.https_first": {
+        "Value": true,
+        "Status": "user"
+      }
+    },
+    "Permissions": {
+      "Location": {
+        "BlockNewRequests": true
+      }
+    },
+    "SearchEngines": {
+      "PreventInstalls": true,
+      "Remove": [
+        "None",
+        "DuckDuckGo",
+        "Bing",
+        "Amazon.com",
+        "eBay",
+        "Twitter",
+        "Wikipedia (en)"
+      ],
+      "Default": "Google",
+      "DefaultPrivate": "Google",
+      "Add": [
+        {
+          "Name": "Google",
+          "Description": "Search with Google",
+          "Method": "GET",
+          "URLTemplate": "https://www.google.com/search?q={searchTerms}"
+        }
+      ]
+    }
+  }
+}

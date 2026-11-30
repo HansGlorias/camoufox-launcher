@@ -1,0 +1,2841 @@
+﻿#Requires -Version 5.1
+<#
+    Окно лаунчера Camoufox (WPF). Запуск: Camoufox.exe в корне проекта (без
+    консоли; собирается этим окном из stub\Camoufox.cs) или camoufox-gui.cmd.
+
+    Логика общая с командной строкой: camoufox-core.ps1 (сводка и проверка
+    личностей, итоговый конфиг, запуск, правка, переименование, удаление,
+    избранное, ярлыки). Разметка окна — gui\main.xaml.
+
+    Окно: список личностей (избранные сверху), карточка с вкладками Обзор,
+    Проверка, JSON (редактор: проверка на лету, с ошибками не сохраняет),
+    Итоговый конфиг; меню действий (⋯ или правый клик): переименовать,
+    ярлык на рабочем столе, удалить (в %LOCALAPPDATA%\Camoufox\Trash).
+    «Новая личность» — «По прокси (camoucore)»: гибридный генератор через
+    camoucore_bridge.py; «Из пресета» — как -Generate: база, ОС, фильтры
+    пресетов, seed, предпросмотр. «Пресеты железа» — список, исключение из
+    жребия, свои пресеты (presets\my-presets.json). «Движок» — версии, архив
+    релизов, загрузка, генератор. Карточка «Прокси» в обзоре личности: задать,
+    проверить, вписать пояс/гео/WebRTC. Долгое — фоновые задачи camoufox-task.ps1.
+
+    Ключи:
+      -Exe <путь>          движок, как у launch-camoufox.ps1
+      -Select <имя>        какую личность выбрать при открытии (иначе последняя запущенная)
+      -Page <раздел>       открыть раздел: identities, generate, presets, validate, engine
+      -GenMode <режим>     режим «Новой личности»: camou, preset (по умолчанию camou, если генератор стоит)
+      -Tab <0..3>          вкладка карточки: Обзор, Проверка, JSON, Итоговый конфиг
+      -Screenshot <png>    самопроверка: снимок окна в PNG и выход
+#>
+[CmdletBinding()]
+param(
+    [string]$Exe,
+    [string]$Select,
+    [ValidateSet('identities', 'generate', 'presets', 'validate', 'engine')][string]$Page = 'identities',
+    # Для самопроверки: режим «Новой личности» при открытии (camou, preset).
+    [Alias('GenMode')][ValidateSet('', 'camou', 'preset')][string]$StartGenMode = '',
+    [ValidateRange(0, 3)][int]$Tab = 0,
+    [string]$Screenshot
+)
+
+Add-Type -AssemblyName PresentationFramework, PresentationCore, WindowsBase, System.Drawing
+
+function Show-FatalError([string]$Message) {
+    [void][System.Windows.MessageBox]::Show($Message, 'Camoufox', 'OK', 'Error')
+}
+
+try {
+    . (Join-Path $PSScriptRoot 'camoufox-core.ps1')
+} catch {
+    Show-FatalError ("Не удалось загрузить camoufox-core.ps1:`n" + $_.Exception.Message)
+    exit 1
+}
+
+# В окне предупреждения ядра копятся и показываются в строке состояния,
+# а Fail не закрывает процесс.
+$script:WarnLog = [System.Collections.Generic.List[string]]::new()
+function Warn([string]$Message) { $script:WarnLog.Add($Message) }
+function Fail([string]$Message) { throw $Message }
+
+$script:Summaries  = @()
+$script:Running    = @{}
+$script:Starting   = @{}      # имя -> процесс, пока профиль браузера не занял parent.lock
+$script:Current    = $null
+$script:Rendered   = @{}
+$script:Updating   = $false
+$script:Signature  = ''
+$script:Validated  = $false
+$script:Favorites  = @()
+$script:EditorName     = $null   # чья личность в редакторе JSON
+$script:EditorOriginal = ''      # текст файла на момент загрузки или сохранения
+$script:EditorLoading  = $false
+$script:LastSaveOk     = $false
+$script:LeaveOk        = $false
+$script:Prompting      = $false   # идёт вопрос о несохранённой правке
+$script:Dlg            = $null    # открытый диалог (Show-Dialog, Show-PresetEditor)
+$script:GenOpening     = $false
+
+# ---- оформление -------------------------------------------------------
+
+function Get-Brush([string]$Key) { return $script:Window.FindResource($Key) }
+
+$StateStyles = @{
+    ok      = @('OkBgBrush', 'OkBrush')
+    warn    = @('WarnBgBrush', 'WarnBrush')
+    partial = @('WarnBgBrush', 'WarnBrush')
+    err     = @('ErrBgBrush', 'ErrBrush')
+    empty   = @('CardHoverBrush', 'DimBrush')
+}
+$ToneStyles = @{
+    ok   = @('OkBgBrush', 'OkBrush')
+    warn = @('WarnBgBrush', 'WarnBrush')
+    err  = @('ErrBgBrush', 'ErrBrush')
+    ''   = @('CardBrush', 'DimBrush')
+}
+
+function New-Text([string]$Text, [string]$Brush = 'TextBrush', [double]$Size = 13, [switch]$Bold, [switch]$Mono) {
+    $tb = New-Object System.Windows.Controls.TextBlock
+    $tb.Text = $Text
+    $tb.Foreground = Get-Brush $Brush
+    $tb.FontSize = $Size
+    $tb.TextWrapping = 'Wrap'
+    if ($Bold) { $tb.FontWeight = 'SemiBold' }
+    if ($Mono) { $tb.FontFamily = 'Consolas' }
+    return $tb
+}
+
+# $OnClick получает $Argument: замыкания (GetNewClosure) не видят функций скрипта,
+# поэтому данные для обработчика едут в Tag кнопки.
+function New-Button([string]$Text, [string]$Glyph, [scriptblock]$OnClick, $Argument, [string]$Style = 'Btn') {
+    $button = New-Object System.Windows.Controls.Button
+    $button.Style = $script:Window.FindResource($Style)
+    $stack = New-Object System.Windows.Controls.StackPanel
+    $stack.Orientation = 'Horizontal'
+    if ($Glyph) {
+        $icon = New-Object System.Windows.Controls.TextBlock
+        $icon.Text = $Glyph
+        $icon.FontSize = 12
+        $icon.FontFamily = $script:Window.FindResource('IconFont')
+        $icon.Margin = '0,2,7,0'
+        [void]$stack.Children.Add($icon)
+    }
+    $label = New-Object System.Windows.Controls.TextBlock
+    $label.Text = $Text
+    [void]$stack.Children.Add($label)
+    $button.Content = $stack
+    if ($OnClick) {
+        $button.Tag = @{ Action = $OnClick; Argument = $Argument }
+        $button.Add_Click({ $tag = $this.Tag; Invoke-Safe { & $tag.Action $tag.Argument } })
+    }
+    return $button
+}
+
+# Строки карточки: строка текста, @{K='подпись'; V='значение'} или готовый элемент.
+function New-Card([string]$Title, $Rows, [string]$Tone = '') {
+    $style = $ToneStyles[$Tone]
+    $border = New-Object System.Windows.Controls.Border
+    $border.Background = Get-Brush $style[0]
+    $border.CornerRadius = 8
+    $border.Padding = '14,11,14,12'
+    $border.Margin = '0,0,0,10'
+    $stack = New-Object System.Windows.Controls.StackPanel
+    if ($Title) {
+        $head = New-Text $Title $style[1] 12 -Bold:($Tone -ne '')
+        $head.Margin = '0,0,0,6'
+        [void]$stack.Children.Add($head)
+    }
+    foreach ($row in @($Rows)) {
+        if ($null -eq $row) { continue }
+        if ($row -is [System.Windows.UIElement]) { [void]$stack.Children.Add($row); continue }
+        if ($row -is [hashtable]) {
+            $grid = New-Object System.Windows.Controls.Grid
+            $grid.Margin = '0,1,0,2'
+            $c1 = New-Object System.Windows.Controls.ColumnDefinition
+            $c1.Width = if ($row.NoLabel) { '0' } else { '128' }
+            $c2 = New-Object System.Windows.Controls.ColumnDefinition
+            [void]$grid.ColumnDefinitions.Add($c1); [void]$grid.ColumnDefinitions.Add($c2)
+            $k = New-Text ([string]$row.K) 'DimBrush' 12.5
+            $value = if ($null -eq $row.V -or [string]$row.V -eq '') { '—' } else { [string]$row.V }
+            $v = New-Text $value 'TextBrush' 13 -Mono:([bool]$row.Mono)
+            [System.Windows.Controls.Grid]::SetColumn($v, 1)
+            [void]$grid.Children.Add($k); [void]$grid.Children.Add($v)
+            [void]$stack.Children.Add($grid)
+            continue
+        }
+        $line = New-Text ([string]$row) 'TextBrush' 13
+        $line.Margin = '0,1,0,2'
+        [void]$stack.Children.Add($line)
+    }
+    $border.Child = $stack
+    return $border
+}
+
+# Две колонки карточек разной высоты; карточка уходит в более короткую колонку.
+function New-CardColumns($Cards) {
+    $grid = New-Object System.Windows.Controls.Grid
+    foreach ($i in 0..2) {
+        $col = New-Object System.Windows.Controls.ColumnDefinition
+        $col.Width = if ($i -eq 1) { '10' } else { '*' }
+        [void]$grid.ColumnDefinitions.Add($col)
+    }
+    $left = New-Object System.Windows.Controls.StackPanel
+    $right = New-Object System.Windows.Controls.StackPanel
+    [System.Windows.Controls.Grid]::SetColumn($right, 2)
+    [void]$grid.Children.Add($left); [void]$grid.Children.Add($right)
+    $weights = @(0, 0)
+    foreach ($card in @($Cards)) {
+        $weight = 2 + @($card.Child.Children).Count
+        $target = if ($weights[0] -le $weights[1]) { 0 } else { 1 }
+        $weights[$target] += $weight
+        if ($target -eq 0) { [void]$left.Children.Add($card) } else { [void]$right.Children.Add($card) }
+    }
+    return $grid
+}
+
+function New-Chip([string]$Text, [string]$Tone) {
+    $style = $ToneStyles[$Tone]
+    $chip = New-Object System.Windows.Controls.Border
+    $chip.Background = Get-Brush $style[0]
+    $chip.CornerRadius = 4
+    $chip.Padding = '8,2,8,3'
+    $chip.Margin = '0,0,6,6'
+    $chip.Child = New-Text $Text $style[1] 12
+    return $chip
+}
+
+# Журнал окна: ошибки пишутся всегда, строка состояния — при CAMOUFOX_GUI_LOG=1.
+$GuiLogPath = Join-Path $env:LOCALAPPDATA 'Camoufox\gui.log'
+function Write-GuiLog([string]$Text) {
+    try {
+        [void][IO.Directory]::CreateDirectory((Split-Path $GuiLogPath))
+        $info = Get-Item -LiteralPath $GuiLogPath -ErrorAction SilentlyContinue
+        if ($info -and $info.Length -gt 1MB) { Move-Item -LiteralPath $GuiLogPath -Destination "$GuiLogPath.old" -Force }
+        [IO.File]::AppendAllText($GuiLogPath, ('{0:yyyy-MM-dd HH:mm:ss} {1}{2}' -f (Get-Date), $Text, "`r`n"), [Text.Encoding]::UTF8)
+    } catch { }
+}
+
+function Set-Status([string]$Text, [string]$Tone = '') {
+    $brush = switch ($Tone) { 'ok' { 'OkBrush' } 'warn' { 'WarnBrush' } 'err' { 'ErrBrush' } default { 'DimBrush' } }
+    $script:Ui.StatusText.Text = $Text
+    $script:Ui.StatusText.Foreground = Get-Brush $brush
+    $script:Ui.StatusText.ToolTip = $Text
+    if ($env:CAMOUFOX_GUI_LOG -eq '1') { Write-GuiLog "status[$Tone] $Text" }
+}
+
+# Ошибка в обработчике события не должна ронять окно.
+function Invoke-Safe([scriptblock]$Action) {
+    try { & $Action }
+    catch {
+        Write-GuiLog ("ERROR " + $_.Exception.Message + ' ' + ($_.InvocationInfo.PositionMessage -replace '\s+', ' '))
+        Set-Status ('Ошибка: ' + $_.Exception.Message) 'err'
+    }
+}
+
+function Format-Value($Value) {
+    if ($null -eq $Value) { return '—' }
+    if ($Value -is [bool]) { if ($Value) { return 'true' } else { return 'false' } }
+    if ($Value -is [System.Collections.IDictionary]) { return "объект ($($Value.Count) ключей)" }
+    if ($Value -is [array]) { return "массив ($($Value.Count))" }
+    return [string]$Value
+}
+
+function Format-Size([long]$Bytes) {
+    if ($Bytes -ge 1MB) { return '{0:N1} МБ' -f ($Bytes / 1MB) }
+    return '{0:N1} КБ' -f ($Bytes / 1KB)
+}
+
+# ---- данные -----------------------------------------------------------
+
+function Get-IdentitiesSignature {
+    $files = @(Get-ChildItem $ProfilesDir -Filter *.json -File -ErrorAction SilentlyContinue)
+    return (@($files | ForEach-Object { '{0}|{1}|{2}' -f $_.Name, $_.LastWriteTimeUtc.Ticks, $_.Length }) -join ';')
+}
+
+# $true, если у какой-то личности изменилось «запущена / не запущена».
+function Update-Running {
+    $changed = $false
+    foreach ($s in $script:Summaries) {
+        $running = Test-BrowserProfileInUse $s.BrowserDataDir
+        $process = $script:Starting[$s.Name]
+        if ($process) {
+            if ($running -or $process.HasExited -or ([DateTime]::Now - $process.StartTime).TotalSeconds -gt 30) {
+                $script:Starting.Remove($s.Name)
+            } else {
+                $running = $true
+            }
+        }
+        if ([bool]$script:Running[$s.Name] -ne $running) { $changed = $true }
+        $script:Running[$s.Name] = $running
+    }
+    return $changed
+}
+
+function Update-List([string]$SelectName) {
+    $ui = $script:Ui
+    if (-not $SelectName -and $ui.IdList.SelectedItem) { $SelectName = $ui.IdList.SelectedItem.Name }
+    # Несохранённую правку не теряем: уйти с личности можно только через вопрос,
+    # а сама она всегда остаётся в списке, даже если не проходит фильтры.
+    $dirty = Test-EditorDirty
+    if ($dirty -and $SelectName -and $SelectName -cne $script:EditorName) {
+        Confirm-LeaveEditor
+        if (-not $script:LeaveOk) { $SelectName = $script:EditorName }
+        $dirty = Test-EditorDirty
+    }
+    $query = $ui.SearchBox.Text.Trim()
+    $favorites = $script:Favorites
+    $ordered = @($script:Summaries | Sort-Object @{ Expression = { -not ($favorites -ccontains $_.Name) } }, Name)
+    $items = New-Object System.Collections.ArrayList
+    foreach ($s in $ordered) {
+        $favorite = $favorites -ccontains $s.Name
+        $keep = $dirty -and $s.Name -ceq $script:EditorName
+        if (-not $keep) {
+            if ($ui.OnlyFavorites.IsChecked -and -not $favorite) { continue }
+            if ($ui.OnlyIssues.IsChecked -and $s.State -eq 'ok') { continue }
+            if ($query) {
+                $haystack = @($s.Name, $s.LangList, $s.TimeZone, $s.OS, $s.GPU) -join ' '
+                if ($haystack.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+            }
+        }
+        $style = $StateStyles[$s.State]
+        if (-not $style) { $style = $StateStyles['empty'] }
+        $sub = @()
+        if (-not $s.Readable) { $sub = @($s.Problem) }
+        else {
+            if ($s.LangTag -ne '—') { $sub += $s.LangTag }
+            if ($s.TimeZone -ne '—') { $sub += $s.TimeZone }
+            if ($s.OS -ne 'хост') { $sub += $s.OS }
+        }
+        $visibility = if ($script:Running[$s.Name]) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+        [void]$items.Add([pscustomobject]@{
+            Name = $s.Name; Sub = ($sub -join ' · '); StateText = $s.StateText
+            PillBg = (Get-Brush $style[0]); PillFg = (Get-Brush $style[1]); RunningVis = $visibility
+            StarGlyph = $(if ($favorite) { [string][char]0xE735 } else { [string][char]0xE734 })
+            StarBrush = (Get-Brush $(if ($favorite) { 'WarnBrush' } else { 'MutedBrush' }))
+            Summary = $s
+        })
+    }
+
+    $script:Updating = $true
+    try {
+        $ui.IdList.ItemsSource = $items
+        $index = 0
+        for ($i = 0; $i -lt $items.Count; $i++) { if ($items[$i].Name -eq $SelectName) { $index = $i; break } }
+        $ui.IdList.SelectedIndex = if ($items.Count) { $index } else { -1 }
+        if ($items.Count) { $ui.IdList.ScrollIntoView($items[$index]) }
+    } finally { $script:Updating = $false }
+
+    $total = @($script:Summaries).Count
+    $ui.CountText.Text = if ($items.Count -eq $total) { "личностей: $total" } else { "показано $($items.Count) из $total" }
+    Show-Selected
+}
+
+function Import-Summaries([string]$SelectName) {
+    $script:Summaries = @(Get-ProfileSummaries)
+    $script:Favorites = @(Get-Favorites)
+    $script:Signature = Get-IdentitiesSignature
+    [void](Update-Running)
+    Update-List $SelectName
+}
+
+# ---- карточка личности ------------------------------------------------
+
+function Show-Selected {
+    $ui = $script:Ui
+    $item = $ui.IdList.SelectedItem
+    $script:Rendered = @{}
+    if (-not $item) {
+        $script:Current = $null
+        $ui.DetailsPane.Visibility = 'Collapsed'
+        $ui.EmptyText.Visibility = 'Visible'
+        $ui.EmptyText.Text = if (@($script:Summaries).Count) { 'Ничего не найдено.' }
+                             else { "В папке identities\ нет личностей (*.json).`nНовую личность из пресета делает раздел «Новая личность», но ему нужна база." }
+        return
+    }
+    $s = $item.Summary
+    $script:Current = $s
+    $ui.DetailsPane.Visibility = 'Visible'
+    $ui.EmptyText.Visibility = 'Collapsed'
+
+    $style = $StateStyles[$s.State]
+    if (-not $style) { $style = $StateStyles['empty'] }
+    $ui.DetName.Text = $s.Name
+    $ui.DetPill.Background = Get-Brush $style[0]
+    $ui.DetPillText.Foreground = Get-Brush $style[1]
+    $ui.DetPillText.Text = if ($s.Readable) { "$($s.StateText) · $($s.Groups)/8" } else { $s.StateText }
+    $running = [bool]$script:Running[$s.Name]
+    $ui.DetRunning.Text = if ($running) { '● браузер запущен' } else { '' }
+    $favorite = $script:Favorites -ccontains $s.Name
+    $ui.BtnFavoriteGlyph.Text = if ($favorite) { [string][char]0xE735 } else { [string][char]0xE734 }
+    $ui.BtnFavoriteGlyph.Foreground = Get-Brush $(if ($favorite) { 'WarnBrush' } else { 'DimBrush' })
+    $ui.BtnFavorite.ToolTip = if ($favorite) { 'Убрать из избранного' } else { 'В избранное: такие личности стоят в списке первыми' }
+
+    if ($s.Errors.Count) {
+        $ui.BtnLaunch.IsEnabled = $false
+        $ui.BtnLaunchText.Text = 'Запустить'
+        $ui.BtnLaunch.ToolTip = 'В личности ошибки — см. вкладку «Проверка»'
+    } elseif ($running) {
+        $ui.BtnLaunch.IsEnabled = $false
+        $ui.BtnLaunchText.Text = 'Запущена'
+        $ui.BtnLaunch.ToolTip = 'Браузер с этим профилем уже открыт'
+    } else {
+        $ui.BtnLaunch.IsEnabled = $true
+        $ui.BtnLaunchText.Text = 'Запустить'
+        $ui.BtnLaunch.ToolTip = 'Запустить браузер с этой личностью (Enter, двойной клик)'
+    }
+
+    $ui.TabCheck.Header = if ($s.Errors.Count) { "Проверка · $($s.Errors.Count) ош." }
+                          elseif ($s.WarnCount -or $s.Missing.Count) { "Проверка · $($s.WarnCount + $s.Missing.Count)" }
+                          else { 'Проверка' }
+    Show-Overview $s
+    Show-Check $s
+    Show-CurrentTab
+}
+
+function Show-Overview($s) {
+    $panel = $script:Ui.OverviewPanel
+    $panel.Children.Clear()
+    $path = Get-IdentityPath $s.Name
+
+    $files = @()
+    $file = Get-Item -LiteralPath $path -ErrorAction SilentlyContinue
+    $files += @{ K = 'Личность'; V = "identities\$($s.Name).json" }
+    if ($file) { $files += @{ K = 'Изменена'; V = ('{0} · {1}' -f $s.Changed, (Format-Size $file.Length)) } }
+    if ($s.BrowserDataDir) {
+        $exists = Test-Path -LiteralPath $s.BrowserDataDir
+        $files += @{ K = 'Профиль браузера'; V = $s.BrowserDataDir }
+        if (-not $exists) { $files += @{ K = ''; V = 'ещё не создан: появится при первом запуске' } }
+    } elseif ($s.BrowserProfileArgs.Count) {
+        $files += @{ K = 'Профиль браузера'; V = ('зарегистрированный: ' + ($s.BrowserProfileArgs -join ' ')) }
+    }
+    $shortcuts = @(Get-IdentityShortcuts $s.Name)
+    $files += @{ K = 'Ярлык'; V = $(if ($shortcuts.Count) { 'на рабочем столе: ' + (($shortcuts | ForEach-Object { [IO.Path]::GetFileNameWithoutExtension($_.Path) }) -join ', ') } else { 'нет (меню ⋯ → «Ярлык на рабочем столе»)' }) }
+    $buttons = New-Object System.Windows.Controls.WrapPanel
+    $buttons.Margin = '0,8,0,0'
+    $dir = $s.BrowserDataDir
+    $openDir = New-Button 'Папка профиля' ([string][char]0xE8B7) { param($d) Start-Process explorer.exe -ArgumentList ('"' + $d + '"') } $dir
+    $openDir.Margin = '0,0,8,0'
+    $openDir.IsEnabled = [bool]($dir -and (Test-Path -LiteralPath $dir))
+    $openDir.ToolTip = if ($openDir.IsEnabled) { $dir } else { 'Профиль браузера ещё не создан' }
+    $showFile = New-Button 'Файл личности' ([string][char]0xE8A5) { param($p) Start-Process explorer.exe -ArgumentList ('/select,"' + $p + '"') } $path
+    $showFile.ToolTip = $path
+    [void]$buttons.Children.Add($openDir); [void]$buttons.Children.Add($showFile)
+    $files += $buttons
+    $filesCard = New-Card 'Файлы' $files
+
+    if (-not $s.Readable) {
+        [void]$panel.Children.Add((New-Card 'Личность не читается' @($s.Errors) 'err'))
+        [void]$panel.Children.Add($filesCard)
+        return
+    }
+    $c = $s.Config
+    $p = $s.Prefs
+
+    # Полнота: 8 групп, которые видит страница.
+    $chips = New-Object System.Windows.Controls.WrapPanel
+    foreach ($group in $CompletenessGroups.Keys) {
+        $missing = $s.Missing -contains $group
+        $mark = if ($missing) { '✕ ' } else { '✓ ' }
+        $tone = if ($missing) { 'warn' } else { 'ok' }
+        [void]$chips.Children.Add((New-Chip ($mark + $group) $tone))
+    }
+    $complete = New-Text ("Полнота $($s.Groups)/8") 'DimBrush' 12
+    $complete.Margin = '0,0,0,6'
+    [void]$panel.Children.Add($complete)
+    $chips.Margin = '0,0,0,6'
+    [void]$panel.Children.Add($chips)
+
+    $cards = @()
+    $cards += New-ProxyCard $s
+
+    $system = @()
+    if ($s.OS -eq 'хост') {
+        $build = if ($BuildMajor) { "Firefox $BuildMajor" } else { 'Firefox' }
+        $system += @{ K = 'ОС'; V = 'Windows, как у сборки' }
+        $system += @{ K = 'Браузер'; V = "$build · UA и platform не подменяются" }
+    } else {
+        $system += @{ K = 'ОС'; V = $s.OS }
+        $system += @{ K = 'Браузер'; V = $s.Browser }
+        $system += @{ K = 'platform'; V = $c['navigator.platform'] }
+        $system += @{ K = 'User-Agent'; V = $c['navigator.userAgent'] }
+    }
+    if ($s.Generated) {
+        $g = $s.Generated
+        $system += @{ K = 'Создана'; V = ('{0} · {1}{2} · {3}' -f $g['by'], $g['source'], $(if ($g['country']) { ", $($g['country'])" } else { '' }), $g['date']) }
+    }
+    $cards += New-Card 'Система' $system
+
+    $hardware = @()
+    if ($c['screen.width'] -and $c['screen.height']) { $hardware += @{ K = 'Экран'; V = ('{0} × {1}' -f $c['screen.width'], $c['screen.height']) } }
+    else { $hardware += @{ K = 'Экран'; V = 'как у хоста' } }
+    if ($c['screen.availWidth'] -and $c['screen.availHeight']) { $hardware += @{ K = 'Доступно'; V = ('{0} × {1}' -f $c['screen.availWidth'], $c['screen.availHeight']) } }
+    if ($c['screen.colorDepth']) { $hardware += @{ K = 'Цвет'; V = "$($c['screen.colorDepth']) бит" } }
+    $cores = $c['navigator.hardwareConcurrency']
+    $hardware += @{ K = 'Процессор'; V = $(if ($cores -is [int] -and $cores -gt 0) { Get-CoresText $cores } else { 'как у хоста' }) }
+    if ($c.Contains('navigator.maxTouchPoints')) { $hardware += @{ K = 'Касания'; V = [string]$c['navigator.maxTouchPoints'] } }
+    $cards += New-Card 'Экран и железо' $hardware
+
+    $language = @()
+    $language += @{ K = 'Языки'; V = $s.LangList }
+    if ($c['navigator.language']) { $language += @{ K = 'navigator'; V = $c['navigator.language'] } }
+    if ($c['headers.Accept-Language']) { $language += @{ K = 'Accept-Language'; V = $c['headers.Accept-Language'] } }
+    if ($p['intl.locale.requested']) { $language += @{ K = 'Интерфейс'; V = $p['intl.locale.requested'] } }
+    $cards += New-Card 'Язык' $language
+
+    $geo = @()
+    $geo += @{ K = 'Часовой пояс'; V = $s.TimeZone }
+    $lat = $c['geolocation:latitude']; $lon = $c['geolocation:longitude']
+    if ($null -ne $lat -and $null -ne $lon) { $geo += @{ K = 'Координаты'; V = "$lat, $lon" } }
+    else { $geo += @{ K = 'Координаты'; V = 'не заданы' } }
+    $accuracy = $c['geolocation:accuracy']
+    if (Test-Number $accuracy) {
+        $text = if ($accuracy -ge 1000) { '± {0:0.#} км' -f ($accuracy / 1000) } else { "± $accuracy м" }
+        $geo += @{ K = 'Точность'; V = $text }
+    }
+    $cards += New-Card 'Часовой пояс и гео' $geo
+
+    $gpu = @()
+    $renderer = [string]$c['webGl:renderer']; $vendor = [string]$c['webGl:vendor']
+    if ($renderer -or $vendor) {
+        if ($vendor) { $gpu += @{ K = 'Производитель'; V = $vendor } }
+        if ($renderer) { $gpu += @{ K = 'Видеокарта'; V = $renderer } }
+    } else { $gpu += @{ K = 'Видеокарта'; V = 'как у хоста, не подменяется' } }
+    $mode = switch ($s.WebGlMode) { 'таблицы' { 'строки и таблицы лимитов' } 'строки' { 'только vendor/renderer' } default { 'нет' } }
+    $gpu += @{ K = 'Подмена WebGL'; V = $mode }
+    foreach ($prefix in 'webGl', 'webGl2') {
+        $ext = @($c["${prefix}:supportedExtensions"] | Where-Object { $_ }).Count
+        $par = if ($c["${prefix}:parameters"]) { $c["${prefix}:parameters"].Count } else { 0 }
+        $pre = if ($c["${prefix}:shaderPrecisionFormats"]) { $c["${prefix}:shaderPrecisionFormats"].Count } else { 0 }
+        if ($ext -or $par -or $pre) {
+            $label = if ($prefix -eq 'webGl') { 'WebGL1' } else { 'WebGL2' }
+            $gpu += @{ K = $label; V = "$ext расш. · $par пар. · $pre precision" }
+        }
+    }
+    $gpu += @{ K = 'WebGL2'; V = $(if ($s.WebGL2 -eq 'нет') { 'выключен' } else { 'включён' }) }
+    $cards += New-Card 'GPU и WebGL' $gpu
+
+    $voices = @($c['voices'] | Where-Object { $_ })
+    $voiceRows = @()
+    if ($voices.Count) {
+        foreach ($voice in ($voices | Select-Object -First 6)) {
+            $default = if ($voice['isDefault']) { ' · по умолчанию' } else { '' }
+            $voiceRows += "$($voice['name'])$default"
+        }
+        if ($voices.Count -gt 6) { $voiceRows += "и ещё $($voices.Count - 6)" }
+    } else { $voiceRows += 'не заданы: голоса хоста' }
+    $cards += New-Card "Голоса · $($voices.Count)" $voiceRows
+
+    $prefRows = @(foreach ($key in $p.Keys) { @{ NoLabel = $true; V = "$key = $(Format-Value $p[$key])"; Mono = $true } })
+    $cards += New-Card "Prefs · $($p.Count) (с общими значениями лаунчера)" $prefRows
+    $cards += $filesCard
+
+    [void]$panel.Children.Add((New-CardColumns $cards))
+}
+
+function Show-Check($s) {
+    $panel = $script:Ui.CheckPanel
+    $panel.Children.Clear()
+
+    $tone = if ($s.Errors.Count) { 'err' } elseif ($s.StrictOk) { 'ok' } else { 'warn' }
+    $title = if ($s.Errors.Count) { 'Есть ошибки: личность не запустится' }
+             elseif ($s.StrictOk) { 'Всё в порядке' }
+             else { 'Запустится, но есть что поправить' }
+    $rows = @("Ошибок: $($s.Errors.Count) · замечаний: $($s.WarnCount) · полнота $($s.Groups)/8")
+    $rows += if ($s.StrictOk) { 'Строгая проверка (-Strict) пройдена.' } else { 'Строгая проверка (-Strict) не пройдена.' }
+    [void]$panel.Children.Add((New-Card $title $rows $tone))
+
+    if (-not $Properties) {
+        [void]$panel.Children.Add((New-Card 'Схема ключей не проверена' @("properties.json не найден рядом с движком ($ExePath): имена и типы ключей config не сверялись.") 'warn'))
+    }
+    foreach ($e in $s.Errors) { [void]$panel.Children.Add((New-Card 'Ошибка' @($e) 'err')) }
+    if ($s.Missing.Count) {
+        [void]$panel.Children.Add((New-Card 'Не заполнено' @(
+            @{ K = 'Группы'; V = ($s.Missing -join ', ') },
+            @{ K = 'Ключи'; V = ($s.MissingFields -join ', '); Mono = $true }) 'warn'))
+    }
+    foreach ($f in $s.Findings) {
+        [void]$panel.Children.Add((New-Card $f.Key @(
+            @{ K = 'Значение'; V = $f.Actual; Mono = $true },
+            @{ K = 'Что не так'; V = $f.Reason },
+            @{ K = 'Что сделать'; V = $f.Suggestion }) 'warn'))
+    }
+    # Warnings = замечания по схеме (Findings) + замечания по WebGL.
+    foreach ($w in @($s.Warnings | Select-Object -Skip @($s.Findings).Count)) {
+        [void]$panel.Children.Add((New-Card 'Замечание' @($w) 'warn'))
+    }
+}
+
+function Show-CurrentTab {
+    $s = $script:Current
+    if (-not $s) { return }
+    $index = $script:Ui.Tabs.SelectedIndex
+    if ($script:Rendered[$index]) { return }
+    $script:Rendered[$index] = $true
+    if ($index -eq 2) { Show-Json $s }
+    elseif ($index -eq 3) { Show-Merged $s }
+}
+
+# ---- редактор JSON ----------------------------------------------------
+
+function Read-IdentityText([string]$Name) {
+    $path = Get-IdentityPath $Name
+    if (-not (Test-Path -LiteralPath $path)) { return $null }
+    return [IO.File]::ReadAllText($path, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+}
+
+function Test-EditorDirty {
+    return [bool]($script:EditorName -and $script:Ui.JsonText.Text -cne $script:EditorOriginal)
+}
+
+function Update-EditorState {
+    $ui = $script:Ui
+    $dirty = Test-EditorDirty
+    $ui.TabJson.Header = if ($dirty) { 'JSON ●' } else { 'JSON' }
+    $ui.BtnSave.IsEnabled = $dirty
+    $ui.BtnRevert.IsEnabled = $dirty
+    if ($script:EditorName) {
+        $info = "identities\$($script:EditorName).json"
+        $ui.JsonInfo.Text = if ($dirty) { "$info · изменено, не сохранено (Ctrl+S)" } else { "$info · сохранено" }
+        $ui.JsonInfo.Foreground = Get-Brush $(if ($dirty) { 'WarnBrush' } else { 'DimBrush' })
+    }
+}
+
+function Set-EditorText([string]$Name, [string]$Text) {
+    $script:EditorLoading = $true
+    try {
+        $script:EditorName = $Name
+        $script:EditorOriginal = $Text
+        $script:Ui.JsonText.Text = $Text
+    } finally { $script:EditorLoading = $false }
+    Update-EditorState
+    Invoke-EditorCheck
+}
+
+function Show-Json($s) {
+    $disk = Read-IdentityText $s.Name
+    if ($null -eq $disk) { $disk = '' }
+    if ($script:EditorName -ceq $s.Name) {
+        # Своя несохранённая правка — не трогаем. Только что сохранённый текст
+        # отличается от диска лишь концами строк — не перезагружаем, чтобы не сбить курсор.
+        if (Test-EditorDirty) { Update-EditorState; return }
+        if ($disk.Replace("`r`n", "`n") -ceq $script:EditorOriginal.Replace("`r`n", "`n")) { Update-EditorState; return }
+    }
+    Set-EditorText $s.Name $disk
+}
+
+function Show-EditorCheck($Summary) {
+    $ui = $script:Ui
+    $panel = $ui.EditCheckPanel
+    $panel.Children.Clear()
+    $tone = if ($Summary.Errors.Count) { 'err' } elseif ($Summary.StrictOk) { 'ok' } else { 'warn' }
+    $ui.EditCheck.Background = Get-Brush $ToneStyles[$tone][0]
+    $head = if ($Summary.Errors.Count) { "Ошибок: $($Summary.Errors.Count) — сохранить нельзя" }
+            elseif ($Summary.StrictOk) { 'Проверка пройдена: ошибок и замечаний нет, полнота 8/8' }
+            else { "Сохранить можно · замечаний: $($Summary.WarnCount) · полнота $($Summary.Groups)/8" }
+    [void]$panel.Children.Add((New-Text $head $ToneStyles[$tone][1] 12.5 -Bold))
+    $lines = @()
+    foreach ($e in $Summary.Errors) { $lines += @{ T = $e; B = 'ErrBrush' } }
+    if ($Summary.Missing.Count) { $lines += @{ T = "не заполнено: $($Summary.Missing -join ', ')"; B = 'WarnBrush' } }
+    foreach ($w in $Summary.Warnings) { $lines += @{ T = $w; B = 'TextBrush' } }
+    foreach ($line in $lines) {
+        $text = New-Text ('· ' + $line.T) $line.B 12.5
+        $text.Margin = '0,3,0,0'
+        [void]$panel.Children.Add($text)
+    }
+}
+
+function Invoke-EditorCheck {
+    $script:CheckTimer.Stop()
+    if (-not $script:EditorName) { return }
+    Show-EditorCheck (Test-IdentityText $script:EditorName $script:Ui.JsonText.Text)
+}
+
+# Итог — в $script:LastSaveOk (возвращаемое значение функции в PowerShell
+# легко засорить посторонним выводом).
+function Save-Editor([switch]$NoReload) {
+    $script:LastSaveOk = $false
+    $ui = $script:Ui
+    $name = $script:EditorName
+    if (-not $name) { return }
+    $disk = Read-IdentityText $name
+    if ($null -ne $disk -and $disk.Replace("`r`n", "`n") -cne $script:EditorOriginal.Replace("`r`n", "`n")) {
+        $answer = Show-Dialog -Title "Файл «$name» изменился на диске" `
+            -Message 'После того как вы открыли личность в редакторе, файл поменяли снаружи. Перезаписать его вашим текстом?' `
+            -Buttons @('Перезаписать', 'Отмена') -Danger
+        if ($answer.Index -ne 0) { return }
+    }
+    $result = Save-IdentityText $name $ui.JsonText.Text
+    Show-EditorCheck $result.Summary
+    if (-not $result.Saved) {
+        Set-Status ("«$name» не сохранена: " + $result.Summary.Errors[0]) 'err'
+        $ui.NavIdentities.IsChecked = $true
+        $ui.Tabs.SelectedIndex = 2
+        return
+    }
+    $script:EditorOriginal = $ui.JsonText.Text
+    Update-EditorState
+    $note = if ($result.Summary.WarnCount) { " · замечаний: $($result.Summary.WarnCount)" } else { '' }
+    Set-Status "Сохранено: identities\$name.json$note" $(if ($result.Summary.WarnCount) { 'warn' } else { 'ok' })
+    $script:LastSaveOk = $true
+    if (-not $NoReload) { Import-Summaries $name }
+}
+
+function Undo-Editor {
+    if (-not (Test-EditorDirty)) { return }
+    $answer = Show-Dialog -Title "Отменить правку «$($script:EditorName)»?" -Message 'Текст вернётся к версии из файла, несохранённые изменения пропадут.' -Buttons @('Отменить правку', 'Оставить')
+    if ($answer.Index -ne 0) { return }
+    $disk = Read-IdentityText $script:EditorName
+    Set-EditorText $script:EditorName $(if ($null -eq $disk) { '' } else { $disk })
+    Set-Status 'Правка отменена'
+}
+
+function Format-Editor {
+    $box = $script:Ui.JsonText
+    try { [void](ConvertFrom-Json $box.Text) }
+    catch { Set-Status ('Не отформатировано: текст не JSON. ' + $_.Exception.Message) 'err'; return }
+    $formatted = (Format-JsonText $box.Text) + "`n"
+    if ($formatted -ceq $box.Text) { return }
+    # Через выделение, а не .Text: так правку можно отменить Ctrl+Z.
+    $box.SelectAll()
+    $box.SelectedText = $formatted
+    $box.CaretIndex = 0
+}
+
+function Restore-EditorSelection {
+    $list = $script:Ui.IdList
+    $script:Updating = $true
+    try {
+        foreach ($item in $list.Items) {
+            if ($item.Name -ceq $script:EditorName) {
+                $list.SelectedItem = $item
+                $container = $list.ItemContainerGenerator.ContainerFromItem($item)
+                if ($container) { [void]$container.Focus() }
+                break
+            }
+        }
+    } finally { $script:Updating = $false }
+}
+
+# Перед уходом с несохранённой правки: сохранить, выбросить или остаться.
+# Итог — в $script:LeaveOk: $true — можно уходить.
+function Confirm-LeaveEditor {
+    $script:LeaveOk = $true
+    if (-not (Test-EditorDirty)) { return }
+    $name = $script:EditorName
+    if ($env:CAMOUFOX_GUI_LOG -eq '1') { Write-GuiLog ('ask-save ' + ((Get-PSCallStack | Select-Object -Skip 1 -First 4 | ForEach-Object { $_.Command }) -join ' < ')) }
+    $answer = Show-Dialog -Title "Сохранить изменения в «$name»?" -Message 'В редакторе JSON есть несохранённая правка.' -Buttons @('Сохранить', 'Не сохранять', 'Отмена')
+    switch ($answer.Index) {
+        0 {
+            Save-Editor -NoReload
+            $script:LeaveOk = $script:LastSaveOk
+        }
+        1 {
+            $script:EditorName = $null
+            $script:EditorOriginal = ''
+            Update-EditorState
+        }
+        default { $script:LeaveOk = $false }
+    }
+}
+
+function Show-Merged($s) {
+    $ui = $script:Ui
+    if ($s.Errors.Count) {
+        $ui.MergedInfo.Text = 'В личности ошибки: итоговый конфиг не собирается. См. вкладку «Проверка».'
+        $ui.MergedText.Text = ''
+        return
+    }
+    $plan = Get-LaunchPlan (Get-IdentityPath $s.Name)
+    $chunks = [math]::Ceiling($plan.ConfigJson.Length / $ChunkSize)
+    $profileArgs = if ($plan.Summary.BrowserProfileArgs.Count) { $plan.Summary.BrowserProfileArgs -join ' ' } else { '—' }
+    $ui.MergedInfo.Text = ("То, что уйдёт в браузер (как -DryRun). config: {0} ключей, {1} символов → CAMOU_CONFIG_1..{2} · prefs: {3} · аргументы: {4}" -f
+        $plan.Config.Count, $plan.ConfigJson.Length, $chunks, $plan.Prefs.Count, $profileArgs)
+    $prefsJson = $plan.Prefs | ConvertTo-Json -Depth 100 -Compress
+    $ui.MergedText.Text = Format-JsonText ('{"config":' + $plan.ConfigJson + ',"prefs":' + $prefsJson + '}')
+}
+
+# ---- действия ---------------------------------------------------------
+
+function Start-CurrentIdentity {
+    $s = $script:Current
+    if (-not $s) { return }
+    $name = $s.Name
+    if ($script:Running[$name]) { Set-Status "'$name' уже запущена" 'warn'; return }
+    $path = Get-IdentityPath $name
+    if (-not (Test-Path -LiteralPath $path)) { Import-Summaries; Set-Status "Файл личности '$name' пропал с диска" 'err'; return }
+
+    $script:WarnLog.Clear()
+    $plan = Get-LaunchPlan $path
+    if ($plan.Summary.Errors.Count) {
+        Set-Status ("'$name' не запущена: " + $plan.Summary.Errors[0]) 'err'
+        $script:Ui.Tabs.SelectedIndex = 1
+        return
+    }
+    $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
+    try {
+        $launch = Start-IdentityBrowser $plan @()
+    } catch {
+        Set-Status ("'$name' не запущена: " + $_.Exception.Message) 'err'
+        [void][System.Windows.MessageBox]::Show($_.Exception.Message, "Camoufox: $name", 'OK', 'Error')
+        return
+    } finally { $script:Window.ClearValue([System.Windows.FrameworkElement]::CursorProperty) }
+
+    $script:Starting[$name] = $launch.Process
+    $message = "Запущена '$name', PID $($launch.Process.Id)"
+    $tone = 'ok'
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $name) {
+        $message += ' · запущена версия с диска, правка в редакторе не сохранена'
+        $tone = 'warn'
+    }
+    if ($script:WarnLog.Count) {
+        $message += " · предупреждения: " + ($script:WarnLog -join '; ')
+        $tone = 'warn'
+    }
+    Set-Status $message $tone
+    [void](Update-Running)
+    Update-List $name
+}
+
+# ---- диалоги ----------------------------------------------------------
+
+# Тёмный модальный диалог. Первая кнопка — основная (Enter), последняя — отмена (Esc).
+# -WithInput -InputText — поле ввода с начальным текстом; -Validate { param($text, $context) } возвращает
+# текст ошибки, '' (нельзя, но молча) или $null (можно). Итог: @{ Index; Text }, Index -1 — закрыли.
+function Show-Dialog {
+    param(
+        [string]$Title, [string]$Message, [string[]]$Buttons = @('OK', 'Отмена'),
+        [string]$InputText, [switch]$WithInput, [scriptblock]$Validate, $Context, [switch]$Danger
+    )
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent" SizeToContent="Height" Width="480"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" ResizeMode="NoResize"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+  <Border x:Name="DFrame" Background="#1E2126" BorderBrush="#3A404A" BorderThickness="1" CornerRadius="10" Padding="22,18,22,18" Margin="14">
+    <Border.Effect><DropShadowEffect BlurRadius="20" ShadowDepth="0" Opacity="0.55"/></Border.Effect>
+    <StackPanel>
+      <TextBlock x:Name="DTitle" FontSize="16" FontWeight="SemiBold" Foreground="#E7E9EC" TextWrapping="Wrap"/>
+      <TextBlock x:Name="DMessage" Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#B4BCC6" LineHeight="19"/>
+      <TextBox x:Name="DInput" Margin="0,14,0,0" Visibility="Collapsed"/>
+      <TextBlock x:Name="DError" Foreground="#FF6F6F" FontSize="12" Margin="2,6,0,0" TextWrapping="Wrap"/>
+      <StackPanel x:Name="DButtons" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0"/>
+    </StackPanel>
+  </Border>
+</Window>
+'@
+    $dialog = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $script:Dlg = @{
+        Window = $dialog; Choice = -1; Validate = $Validate; Context = $Context
+        Input = $dialog.FindName('DInput'); Error = $dialog.FindName('DError'); Primary = $null
+    }
+    $dialog.FindName('DTitle').Text = $Title
+    $messageBox = $dialog.FindName('DMessage')
+    $messageBox.Text = $Message
+    if (-not $Message) { $messageBox.Visibility = 'Collapsed' }
+    $dialog.FindName('DFrame').Add_MouseLeftButtonDown({ try { $script:Dlg.Window.DragMove() } catch { } })
+
+    $panel = $dialog.FindName('DButtons')
+    for ($i = 0; $i -lt $Buttons.Count; $i++) {
+        $button = New-Object System.Windows.Controls.Button
+        $button.Style = $script:Window.FindResource($(if ($i -eq 0) { 'BtnPrimary' } else { 'Btn' }))
+        if ($i -eq 0 -and $Danger) {
+            $button.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(0xD9, 0x48, 0x4D))
+            $button.BorderBrush = $button.Background
+        }
+        $button.Content = $Buttons[$i]
+        $button.Margin = '8,0,0,0'
+        $button.MinWidth = 96
+        $button.Tag = $i
+        if ($i -eq 0) { $button.IsDefault = $true; $script:Dlg.Primary = $button }
+        if ($i -eq $Buttons.Count - 1 -and $Buttons.Count -gt 1) { $button.IsCancel = $true }
+        $button.Add_Click({
+            $index = [int]$this.Tag
+            if ($index -eq 0 -and -not $script:Dlg.Primary.IsEnabled) { return }
+            $script:Dlg.Choice = $index
+            $script:Dlg.Window.Close()
+        })
+        [void]$panel.Children.Add($button)
+    }
+
+    if ($WithInput) {
+        $box = $script:Dlg.Input
+        $box.Style = $script:Window.FindResource('Field')
+        $box.Visibility = 'Visible'
+        $box.Text = $InputText
+        $box.Add_TextChanged({ Update-DialogValidation })
+        $dialog.Add_ContentRendered({ [void]$script:Dlg.Input.Focus(); $script:Dlg.Input.SelectAll() })
+        Update-DialogValidation
+    }
+    if ($script:Window.IsLoaded) { $dialog.Owner = $script:Window } else { $dialog.WindowStartupLocation = 'CenterScreen' }
+    [void]$dialog.ShowDialog()
+    $result = [pscustomobject]@{ Index = $script:Dlg.Choice; Text = $script:Dlg.Input.Text }
+    $script:Dlg = $null
+    return $result
+}
+
+function Update-DialogValidation {
+    $dlg = $script:Dlg
+    if (-not $dlg.Validate) { return }
+    $message = & $dlg.Validate $dlg.Input.Text $dlg.Context
+    $dlg.Error.Text = [string]$message
+    $dlg.Primary.IsEnabled = ($null -eq $message)
+}
+
+# ---- меню действий ----------------------------------------------------
+
+function New-MenuItem([string]$Header, [int]$Glyph, [scriptblock]$Action, [string]$Gesture, [switch]$Danger, [bool]$Enabled = $true) {
+    $item = New-Object System.Windows.Controls.MenuItem
+    $item.Style = $script:Window.FindResource('MenuItemDark')
+    $item.Header = $Header
+    $icon = New-Object System.Windows.Controls.TextBlock
+    $icon.Text = [string][char]$Glyph
+    $icon.FontFamily = $script:Window.FindResource('IconFont')
+    $icon.FontSize = 13
+    $item.Icon = $icon
+    if ($Gesture) { $item.InputGestureText = $Gesture }
+    if ($Danger) { $item.Foreground = Get-Brush 'ErrBrush' }
+    $item.IsEnabled = $Enabled
+    $item.Tag = $Action
+    # Не $action: имена переменных без учёта регистра, и внутри Invoke-Safe
+    # оно совпало бы с его параметром $Action — блок вызывал бы сам себя.
+    $item.Add_Click({ $menuAction = $this.Tag; Invoke-Safe { & $menuAction } })
+    return $item
+}
+
+function New-MenuSeparator {
+    $separator = New-Object System.Windows.Controls.Separator
+    $separator.Style = $script:Window.FindResource('SeparatorDark')
+    return $separator
+}
+
+function Show-ActionsMenu($Target, [switch]$AtMouse) {
+    $s = $script:Current
+    if (-not $s) { return }
+    $running = [bool]$script:Running[$s.Name]
+    $favorite = $script:Favorites -ccontains $s.Name
+    $hasShortcut = @(Get-IdentityShortcuts $s.Name).Count -gt 0
+    $dir = $s.BrowserDataDir
+
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('MenuDark')
+    $items = @(
+        (New-MenuItem 'Запустить' 0xE768 { Start-CurrentIdentity } 'Enter' -Enabled:(-not $running -and -not $s.Errors.Count))
+        (New-MenuSeparator)
+        (New-MenuItem $(if ($favorite) { 'Убрать из избранного' } else { 'В избранное' }) $(if ($favorite) { 0xE735 } else { 0xE734 }) { Switch-Favorite $script:Current.Name })
+        (New-MenuItem 'Переименовать…' 0xE8AC { Rename-CurrentIdentity } 'F2')
+        (New-MenuItem 'Новая личность на основе этой…' 0xE710 { Open-Generator $script:Current.Name '' '' } 'Ctrl+N' -Enabled:([bool]$s.Readable))
+        (New-MenuItem 'Железо в свои пресеты…' 0xE7F4 { Add-PresetFromIdentity $script:Current.Name } -Enabled:([bool]$s.Readable))
+        (New-MenuItem $(if ($hasShortcut) { 'Пересоздать ярлык на рабочем столе' } else { 'Ярлык на рабочем столе' }) 0xE71B { New-CurrentShortcut })
+    )
+    if ($hasShortcut) { $items += New-MenuItem 'Убрать ярлык с рабочего стола' 0xE894 { Remove-CurrentShortcut } }
+    $items += @(
+        (New-MenuSeparator)
+        (New-MenuItem 'Папка профиля браузера' 0xE8B7 { Start-Process explorer.exe -ArgumentList ('"' + $script:Current.BrowserDataDir + '"') } -Enabled:([bool]($dir -and (Test-Path -LiteralPath $dir))))
+        (New-MenuItem 'Показать файл личности' 0xE8A5 { Start-Process explorer.exe -ArgumentList ('/select,"' + (Get-IdentityPath $script:Current.Name) + '"') })
+        (New-MenuItem 'Папка удалённых' 0xE74D { Open-Trash })
+        (New-MenuSeparator)
+        (New-MenuItem 'Удалить…' 0xE74D { Remove-CurrentIdentity } 'Del' -Danger -Enabled:(-not $running))
+    )
+    foreach ($item in $items) { [void]$menu.Items.Add($item) }
+    $menu.PlacementTarget = $Target
+    $menu.Placement = if ($AtMouse) { 'MousePoint' } else { 'Bottom' }
+    $menu.IsOpen = $true
+}
+
+# ---- действия с личностью ---------------------------------------------
+
+function Switch-Favorite([string]$Name) {
+    $on = -not ($script:Favorites -ccontains $Name)
+    Set-Favorite $Name $on
+    $script:Favorites = @(Get-Favorites)
+    Update-List
+    Set-Status $(if ($on) { "«$Name» в избранном" } else { "«$Name» убрана из избранного" })
+}
+
+function Rename-CurrentIdentity {
+    $s = $script:Current
+    if (-not $s) { return }
+    $name = $s.Name
+    if ($script:Running[$name]) { Set-Status "Закройте браузер с «$name», потом переименуйте" 'warn'; return }
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $name) {
+        Confirm-LeaveEditor
+        if (-not $script:LeaveOk) { return }
+    }
+    $browser = Get-IdentityBrowserDir $name
+    $what = if ($browser.Owned -and $browser.Path -and (Test-Path -LiteralPath $browser.Path)) { 'Файл личности и профиль браузера переименуются вместе' } else { 'Файл личности переименуется' }
+    $answer = Show-Dialog -Title "Переименовать «$name»" -Message "$what; избранное, ярлыки и «последняя личность» обновятся." `
+        -Buttons @('Переименовать', 'Отмена') -WithInput -InputText $name -Context $name -Validate {
+            param($text, $old)
+            $value = $text.Trim()
+            if (-not $value -or $value -ceq $old) { return '' }
+            if (!(Test-ProfileName $value)) { return 'Можно буквы, цифры, пробел, точку, «+», «-» и «_»; без пробела и точки в начале и в конце.' }
+            if ($value -ine $old -and (Test-Path -LiteralPath (Get-IdentityPath $value))) { return "Личность «$value» уже есть." }
+            return $null
+        }
+    if ($answer.Index -ne 0) { return }
+    $newName = $answer.Text.Trim()
+    $result = Rename-Identity $name $newName
+    if ($script:EditorName -ceq $name) { $script:EditorName = $null; $script:EditorOriginal = '' }
+    Import-Summaries $newName
+    $note = $result.Note
+    if ($result.Shortcuts) { $note += ", ярлыков обновлено: $($result.Shortcuts)" }
+    Set-Status "Переименована: «$name» → «$newName» · $note" 'ok'
+}
+
+function Get-FolderSize([string]$Path) {
+    try {
+        $sum = (Get-ChildItem -LiteralPath $Path -Recurse -File -Force -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum
+        return [long]$sum
+    } catch { return 0 }
+}
+
+function Remove-CurrentIdentity {
+    $s = $script:Current
+    if (-not $s) { return }
+    $name = $s.Name
+    if ($script:Running[$name]) { Set-Status "Закройте браузер с «$name», потом удаляйте" 'warn'; return }
+    $browser = Get-IdentityBrowserDir $name
+    $lines = @("Файл identities\$name.json")
+    if ($browser.Owned -and $browser.Path -and (Test-Path -LiteralPath $browser.Path)) {
+        $lines += "и профиль браузера: куки, история, пароли, закладки, кэш ($(Format-Size (Get-FolderSize $browser.Path)))"
+    }
+    $message = ($lines -join ' ') + " переедут в папку удалённых:`n$TrashRoot`nВернуть можно оттуда вручную."
+    $shortcuts = @(Get-IdentityShortcuts $name).Count
+    if ($shortcuts) { $message += "`nЯрлыки на рабочем столе ($shortcuts) будут удалены." }
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $name) { $message += "`nНесохранённая правка в редакторе пропадёт." }
+    $answer = Show-Dialog -Title "Удалить «$name»?" -Message $message -Buttons @('Удалить', 'Отмена') -Danger
+    if ($answer.Index -ne 0) { return }
+    $result = Remove-Identity $name
+    if ($script:EditorName -ceq $name) { $script:EditorName = $null; $script:EditorOriginal = '' }
+    Import-Summaries
+    Set-Status "«$name» удалена → $($result.Trash)" 'ok'
+}
+
+function New-CurrentShortcut {
+    $s = $script:Current
+    if (-not $s) { return }
+    foreach ($old in @(Get-IdentityShortcuts $s.Name)) { Remove-Item -LiteralPath $old.Path -Force }
+    $path = New-IdentityShortcut $s.Name
+    Show-Overview $s
+    Set-Status "Ярлык на рабочем столе: $path" 'ok'
+}
+
+function Remove-CurrentShortcut {
+    $s = $script:Current
+    if (-not $s) { return }
+    $count = Remove-IdentityShortcuts $s.Name
+    Show-Overview $s
+    Set-Status "Ярлыков убрано: $count"
+}
+
+# При старте: собрать Camoufox.exe (если его нет или исходник новее), привести
+# ярлыки к нему и к иконке по умолчанию, показать кнопку ярлыка окна.
+function Initialize-Launcher {
+    $notes = @()
+    $hadExe = Test-LauncherExe
+    try {
+        [void](Update-LauncherExe)
+        if (-not $hadExe -and (Test-LauncherExe)) { $notes += 'собран Camoufox.exe: окно и ярлыки запускаются без консоли' }
+    } catch {
+        Write-GuiLog ('ERROR Camoufox.exe: ' + $_.Exception.Message)
+        $notes += 'Camoufox.exe не собран (подробности в gui.log), ярлыки остаются на .cmd'
+    }
+    $fixed = Update-Shortcuts
+    if ($fixed) { $notes += "ярлыков обновлено: $fixed" }
+    if (-not $Exe) {
+        $engineProblem = Get-EngineProblem
+        if ($engineProblem) { $notes += $engineProblem; Write-GuiLog "WARN $engineProblem" }
+    }
+    Update-WindowShortcutButton
+    if ($notes) { Set-Status (($notes -join '; ').Substring(0, 1).ToUpper() + ($notes -join '; ').Substring(1)) }
+}
+
+function Update-WindowShortcutButton {
+    $script:Ui.BtnWindowShortcut.Visibility = if (@(Get-WindowShortcuts).Count) { 'Collapsed' } else { 'Visible' }
+}
+
+function New-CurrentWindowShortcut {
+    try { [void](Update-LauncherExe) } catch { Write-GuiLog ('ERROR Camoufox.exe: ' + $_.Exception.Message) }
+    $path = New-WindowShortcut
+    Update-WindowShortcutButton
+    $how = if (Test-LauncherExe) { 'запуск без консоли' } else { 'через camoufox-gui.cmd: Camoufox.exe не собран' }
+    Set-Status "Ярлык окна на рабочем столе: $path ($how)" 'ok'
+}
+
+function Open-Trash {
+    if (-not (Test-Path -LiteralPath $TrashRoot) -or -not (Get-ChildItem -LiteralPath $TrashRoot -Force)) {
+        Set-Status 'Папка удалённых пуста'
+        return
+    }
+    Start-Process explorer.exe -ArgumentList ('"' + $TrashRoot + '"')
+}
+
+# ---- выпадающие списки ------------------------------------------------
+
+# $Items: @(@{ Text; Tag; Tip }). Выбор сохраняется по Tag; события выбора на время заполнения глушатся.
+function Set-ComboItems($Combo, $Items, $SelectTag) {
+    $prev = $script:GenLoading
+    $script:GenLoading = $true
+    try {
+        $Combo.Items.Clear()
+        $index = 0; $i = 0
+        foreach ($it in @($Items)) {
+            $ci = New-Object System.Windows.Controls.ComboBoxItem
+            $ci.Content = [string]$it.Text
+            $ci.Tag = [string]$it.Tag
+            if ($it.Tip) { $ci.ToolTip = [string]$it.Tip }
+            [void]$Combo.Items.Add($ci)
+            if ([string]$it.Tag -ceq [string]$SelectTag) { $index = $i }
+            $i++
+        }
+        $Combo.SelectedIndex = if ($Combo.Items.Count) { $index } else { -1 }
+    } finally { $script:GenLoading = $prev }
+}
+
+function Get-ComboTag($Combo) {
+    if ($Combo.SelectedItem) { return [string]$Combo.SelectedItem.Tag }
+    return ''
+}
+
+function Get-VoicesText([int]$Count) {
+    $n = $Count % 100
+    $word = if ($n -ge 11 -and $n -le 14) { 'голосов' } elseif ($n % 10 -eq 1) { 'голос' } elseif ($n % 10 -in 2, 3, 4) { 'голоса' } else { 'голосов' }
+    return "$Count $word"
+}
+
+function Format-PresetLine($Item) {
+    $parts = @($Item.Id, ($Item.Screen -replace 'x', ' × '), "$($Item.Cores) яд.")
+    if ($Item.GpuName) { $parts += $Item.GpuName }
+    if ($Item.Source -eq 'own') { $parts += $(if ($Item.Label) { "свой: $($Item.Label)" } else { 'свой' }) }
+    return ($parts -join ' · ')
+}
+
+# ---- новая личность ---------------------------------------------------
+
+$script:GenLoading  = $false
+$script:GenReady    = $false
+$script:GenNameAuto = ''      # имя, которое окно предложило само (пока его не правили)
+$script:GenResult   = $null
+$script:GenBaseOs   = 'windows'
+$script:GenForced   = ''      # пресет, выбранный в разделе «Пресеты» (может быть вне фильтра и исключённым)
+$script:GenGpuDefaultFor = '' # для какой базы уже выставлена галочка «не подменять GPU»
+
+function Get-GenOsKey {
+    $tag = Get-ComboTag $script:Ui.GenOs
+    if ($tag) { return $tag }
+    return $script:GenBaseOs
+}
+
+function Get-GenFilter {
+    $ui = $script:Ui
+    $cores = Get-ComboTag $ui.GenCores; $screen = Get-ComboTag $ui.GenScreen; $gpu = Get-ComboTag $ui.GenGpu
+    return @{
+        Cores = @(if ($cores) { [int]$cores })
+        Screen = @(if ($screen) { $screen })
+        Gpu = @(if ($gpu) { $gpu })
+    }
+}
+
+function New-GenSeed { return [System.Random]::new().Next(1, 1000000) }
+
+# Список баз: все личности; выбор сохраняется.
+function Update-GenBases([string]$Select) {
+    $ui = $script:Ui
+    if (-not $Select) { $Select = Get-ComboTag $ui.GenBase }
+    if (-not $Select -and $script:Current) { $Select = $script:Current.Name }
+    $items = @(foreach ($s in $script:Summaries) {
+        $note = if ($s.Errors.Count) { ' · с ошибками' } elseif ($s.OS -ne 'хост') { " · $($s.OS)" } else { '' }
+        @{ Text = ("$($s.Name)  ·  $($s.LangTag) · $($s.TimeZone)$note"); Tag = $s.Name }
+    })
+    if (-not $Select -and $items.Count) { $Select = $items[0].Tag }
+    Set-ComboItems $ui.GenBase $items $Select
+    Update-GenBaseOs
+}
+
+function Update-GenBaseOs {
+    $name = Get-ComboTag $script:Ui.GenBase
+    $s = @($script:Summaries | Where-Object { $_.Name -ceq $name }) | Select-Object -First 1
+    $os = $null
+    if ($s -and $s.Readable) { $os = Get-OsKey ([string]$s.Config['navigator.platform']) }
+    $script:GenBaseOs = if ($os) { $os } else { 'windows' }
+    # «Не подменять GPU» по умолчанию — как у базы: база без WebGL-строк (настоящая видеокарта)
+    # даёт личность тоже без них. Ставим только при смене базы, ручной выбор не трогаем.
+    if ($s -and $script:GenGpuDefaultFor -cne $name) {
+        $script:GenGpuDefaultFor = $name
+        $script:Ui.GenNoGpu.IsChecked = -not ($s.Readable -and ($s.Config['webGl:renderer'] -or $s.Config['webGl:vendor']))
+    }
+    $selected = Get-ComboTag $script:Ui.GenOs
+    $items = @(
+        @{ Text = "как у базы ($($script:GenBaseOs))"; Tag = '' }
+        @{ Text = 'windows'; Tag = 'windows' }
+        @{ Text = 'macos'; Tag = 'macos'; Tip = 'Чужая ОС: подменяются UA, platform, oscpu; шрифты и рендеринг останутся от Windows' }
+        @{ Text = 'linux'; Tag = 'linux'; Tip = 'Чужая ОС: подменяются UA, platform, oscpu; шрифты и рендеринг останутся от Windows' }
+    )
+    Set-ComboItems $script:Ui.GenOs $items $selected
+}
+
+# Варианты фильтров — из пресетов выбранной ОС, что участвуют в жребии.
+function Update-GenFilters {
+    $ui = $script:Ui
+    $catalog = @(Get-PresetCatalog (Get-GenOsKey) | Where-Object { -not $_.Excluded })
+    $cores = @(@{ Text = "любые · $($catalog.Count)"; Tag = '' })
+    foreach ($g in ($catalog | Where-Object { $_.Cores } | Group-Object Cores | Sort-Object { [int]$_.Name })) {
+        $cores += @{ Text = "$(Get-CoresText ([int]$g.Name)) · $($g.Count)"; Tag = $g.Name }
+    }
+    Set-ComboItems $ui.GenCores $cores (Get-ComboTag $ui.GenCores)
+    $screens = @(@{ Text = "любой · $($catalog.Count)"; Tag = '' })
+    foreach ($g in ($catalog | Where-Object { $_.Screen } | Group-Object Screen | Sort-Object { $_.Group[0].Width }, { $_.Group[0].Height })) {
+        $screens += @{ Text = "$($g.Name -replace 'x', ' × ') · $($g.Count)"; Tag = $g.Name }
+    }
+    Set-ComboItems $ui.GenScreen $screens (Get-ComboTag $ui.GenScreen)
+    $gpus = @(@{ Text = "любая · $($catalog.Count)"; Tag = '' })
+    $byGpu = $catalog | Where-Object { $_.Gpu } | Group-Object Gpu
+    foreach ($key in $GpuVendorNames.Keys) {
+        $g = @($byGpu | Where-Object { $_.Name -eq $key }) | Select-Object -First 1
+        if ($g) { $gpus += @{ Text = "$($GpuVendorNames[$key]) · $($g.Count)"; Tag = $key } }
+    }
+    Set-ComboItems $ui.GenGpu $gpus (Get-ComboTag $ui.GenGpu)
+    Update-GenPresets
+}
+
+function Update-GenPresets {
+    $ui = $script:Ui
+    $os = Get-GenOsKey
+    $pool = @(Get-PresetPool $os (Get-GenFilter))
+    $items = @(@{ Text = "случайный из подходящих · $($pool.Count)"; Tag = '' })
+    foreach ($p in $pool) { $items += @{ Text = (Format-PresetLine $p); Tag = $p.Id; Tip = $p.Renderer } }
+    $forced = $script:GenForced
+    if ($forced -and -not ($pool | Where-Object { $_.Id -eq $forced })) {
+        $p = @(Get-PresetCatalog $os | Where-Object { $_.Id -eq $forced }) | Select-Object -First 1
+        if ($p) {
+            $why = if ($p.Excluded) { 'исключён из жребия' } else { 'вне фильтра' }
+            $items += @{ Text = ((Format-PresetLine $p) + " · $why"); Tag = $p.Id }
+        }
+    }
+    $select = Get-ComboTag $ui.GenPreset
+    if ($forced) { $select = $forced }
+    Set-ComboItems $ui.GenPreset $items $select
+    $total = @(Get-PresetCatalog $os).Count
+    $excluded = @(Get-PresetCatalog $os | Where-Object { $_.Excluded }).Count
+    $note = if ($excluded) { ", исключено $excluded" } else { '' }
+    $ui.GenPoolText.Text = if (Get-ComboTag $ui.GenPreset) { "Выбран конкретный пресет: seed не участвует. Пресетов $os всего $total$note." }
+                           else { "Жребий среди $($pool.Count) из $total пресетов $os$note." }
+    # Блок WebGL базы (строки и таблицы лимитов) переносится как есть, если ОС не меняется.
+    $baseName = Get-ComboTag $ui.GenBase
+    $base = @($script:Summaries | Where-Object { $_.Name -ceq $baseName }) | Select-Object -First 1
+    $osTag = Get-ComboTag $ui.GenOs
+    if ($base -and $base.Readable -and ($base.Config['webGl:renderer'] -or $base.Config['webGl:vendor']) -and (-not $osTag -or $osTag -eq $script:GenBaseOs)) {
+        $ui.GenPoolText.Text += " У «$baseName» свой WebGL-блок: видеокарта останется из базы, фильтр «Видеокарта» на неё не влияет."
+    }
+    $ui.GenSeed.IsEnabled = -not [bool](Get-ComboTag $ui.GenPreset)
+    $ui.GenSeedNew.IsEnabled = $ui.GenSeed.IsEnabled
+}
+
+function Get-GenSuggestedName([string]$Base) {
+    if (-not $Base) { return '' }
+    $stem = $Base -replace '-\d+$', ''
+    for ($i = 2; $i -lt 1000; $i++) {
+        $candidate = "$stem-$i"
+        if (-not (Test-Path -LiteralPath (Get-IdentityPath $candidate))) { return $candidate }
+    }
+    return ''
+}
+
+function Update-GenName {
+    $ui = $script:Ui
+    if ($ui.GenName.Text -ceq $script:GenNameAuto) {
+        $suggested = Get-GenSuggestedName (Get-ComboTag $ui.GenBase)
+        $script:GenNameAuto = $suggested
+        $prev = $script:GenLoading; $script:GenLoading = $true
+        try { $ui.GenName.Text = $suggested } finally { $script:GenLoading = $prev }
+    }
+}
+
+# $null — имя годится, иначе текст ошибки.
+function Test-GenName([string]$Name) {
+    if (-not $Name) { return 'Введите имя новой личности.' }
+    if (!(Test-ProfileName $Name)) { return 'Можно буквы, цифры, пробел, точку, «+», «-» и «_»; без пробела и точки в начале и в конце.' }
+    if (Test-Path -LiteralPath (Get-IdentityPath $Name)) { return "Личность «$Name» уже есть." }
+    return $null
+}
+
+function Initialize-Generator([string]$Base, [string]$Os, [string]$PresetId) {
+    $ui = $script:Ui
+    $script:GenForced = $PresetId
+    Update-GenBases $Base
+    if ($PresetId) {
+        # Пресет из раздела «Пресеты»: фильтры сбрасываем, ОС — пресета.
+        Set-ComboItems $ui.GenCores @(@{ Text = 'любые'; Tag = '' }) ''
+        Set-ComboItems $ui.GenScreen @(@{ Text = 'любой'; Tag = '' }) ''
+        Set-ComboItems $ui.GenGpu @(@{ Text = 'любая'; Tag = '' }) ''
+        $ui.GenOs.SelectedIndex = 0
+        if ($Os -and $Os -ne $script:GenBaseOs) {
+            foreach ($ci in $ui.GenOs.Items) { if ($ci.Tag -eq $Os) { $prev = $script:GenLoading; $script:GenLoading = $true; try { $ui.GenOs.SelectedItem = $ci } finally { $script:GenLoading = $prev } } }
+        }
+    }
+    if (-not $ui.GenSeed.Text) {
+        $prev = $script:GenLoading; $script:GenLoading = $true
+        try { $ui.GenSeed.Text = [string](New-GenSeed) } finally { $script:GenLoading = $prev }
+    }
+    Update-GenFilters
+    Update-GenName
+    $script:GenReady = $true
+    Update-GenPreview
+}
+
+function Request-GenPreview {
+    if ($script:GenLoading) { return }
+    $script:GenTimer.Stop()
+    $script:GenTimer.Start()
+}
+
+function New-ChangeRow([string]$Key, [string]$Text, [string]$Brush = 'TextBrush') {
+    $grid = New-Object System.Windows.Controls.Grid
+    $grid.Margin = '0,1,0,2'
+    $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = '220'
+    $c2 = New-Object System.Windows.Controls.ColumnDefinition
+    [void]$grid.ColumnDefinitions.Add($c1); [void]$grid.ColumnDefinitions.Add($c2)
+    $k = New-Text $Key 'DimBrush' 12 -Mono
+    $v = New-Text $Text $Brush 12.5
+    [System.Windows.Controls.Grid]::SetColumn($v, 1)
+    [void]$grid.Children.Add($k); [void]$grid.Children.Add($v)
+    return $grid
+}
+
+function Format-Short([string]$Key, $Value) {
+    if ($null -eq $Value) { return '—' }
+    if ($Key -like 'voices*') { return (Get-VoicesText @($Value).Count) }
+    if ($Value -is [System.Collections.IDictionary]) { return "объект, $($Value.Count) ключей" }
+    if ($Value -is [System.Collections.IList]) { return "массив, $(@($Value).Count)" }
+    if ($Value -is [bool]) { if ($Value) { return 'true' } else { return 'false' } }
+    $text = [string]$Value
+    if ($text.Length -gt 64) { $text = $text.Substring(0, 61) + '…' }
+    return $text
+}
+
+function Show-GenPreview($Built) {
+    $ui = $script:Ui
+    $panel = $ui.GenPreviewPanel
+    $panel.Children.Clear()
+    if ($Built.Errors.Count) {
+        [void]$panel.Children.Add((New-Card 'Личность не собирается' @($Built.Errors) 'err'))
+        $ui.GenJson.Text = ''
+        return
+    }
+    $item = $Built.Item
+    $p = $item.Preset
+    $noGpu = [bool]$ui.GenNoGpu.IsChecked
+    $config = $Built.Document['config']
+
+    $rows = @()
+    $rows += @{ K = 'Источник'; V = $(if ($item.Source -eq 'own') { 'свой пресет' + $(if ($item.Label) { ": $($item.Label)" } else { '' }) } else { 'пресеты Camoufox' }) }
+    $rows += @{ K = 'ОС'; V = $Built.OsKey }
+    $rows += @{ K = 'Экран'; V = ('{0} × {1}' -f $p.screen.width, $p.screen.height) }
+    if ($p.screen.availWidth) { $rows += @{ K = 'Доступно'; V = ('{0} × {1}' -f $p.screen.availWidth, $p.screen.availHeight) } }
+    if ($item.Cores) { $rows += @{ K = 'Процессор'; V = (Get-CoresText $item.Cores) } }
+    $gpuText = if ($noGpu) {
+        if ($config['webGl:renderer']) { 'не подменяется: WebGL из базы' } else { 'не подменяется: настоящая видеокарта' }
+    } elseif ($config['webGl:renderer'] -and $config['webGl:renderer'] -ne $p.webgl.unmaskedRenderer) {
+        "из базы (у базы свой WebGL-блок): $(Get-GpuShortName ([string]$config['webGl:renderer']))"
+    } elseif ($item.GpuName) { "$($item.GpuName) · $($GpuVendorNames[$item.Gpu])" } else { 'не задана' }
+    $rows += @{ K = 'Видеокарта'; V = $gpuText }
+    $voices = @($p.speechVoices | Where-Object { $_ })
+    $voiceText = if ($Built.OsKey -ne 'windows') { 'голоса не подменяются для ' + $Built.OsKey }
+                 elseif ($voices.Count) { (Get-VoicesText $voices.Count) + ': ' + ((@($voices | Select-Object -First 3) | ForEach-Object { ($_ -split ':')[0] }) -join ', ') + $(if ($voices.Count -gt 3) { '…' } else { '' }) }
+                 else { 'нет: голоса хоста' }
+    $rows += @{ K = 'Голоса'; V = $voiceText }
+    $title = if ($Built.Pool -gt 1) { "Пресет $($item.Id) · выпал из $($Built.Pool)" } else { "Пресет $($item.Id)" }
+    [void]$panel.Children.Add((New-Card $title $rows))
+
+    # Что меняется относительно базы.
+    $base = $null
+    try { $base = Read-ProfileDocument (Get-IdentityPath (Get-ComboTag $ui.GenBase)) } catch { }
+    $old = if ($base -and $base['config'] -is [System.Collections.IDictionary]) { $base['config'] } else { [ordered]@{} }
+    $changes = @(); $same = 0
+    foreach ($key in $config.Keys) {
+        if (-not $old.Contains($key)) { $changes += New-ChangeRow $key ('+ ' + (Format-Short $key $config[$key])) 'OkBrush'; continue }
+        if ((ConvertTo-CanonicalText $old[$key]) -ceq (ConvertTo-CanonicalText $config[$key])) { $same++; continue }
+        $from = Format-Short $key $old[$key]; $to = Format-Short $key $config[$key]
+        if ($from -ceq $to) { $to = "другие, $to" }
+        $changes += New-ChangeRow $key ($from + '  →  ' + $to)
+    }
+    foreach ($key in $old.Keys) {
+        if (-not $config.Contains($key)) { $changes += New-ChangeRow $key ('убран: ' + (Format-Short $key $old[$key])) 'WarnBrush' }
+    }
+    $prefs = if ($Built.Document['prefs']) { $Built.Document['prefs'].Count } else { 0 }
+    $baseName = Get-ComboTag $ui.GenBase
+    $changes += New-Text "Без изменений из «$baseName»: $same ключей config, prefs: $prefs." 'DimBrush' 12
+    if (@($changes).Count -eq 1) { $changes = @((New-Text 'Железо совпадает с базой: ключи config не меняются.' 'DimBrush' 12.5)) + $changes }
+    [void]$panel.Children.Add((New-Card "Что изменится относительно «$baseName»" $changes))
+
+    $notes = @($Built.Warnings) + @($Built.Problems.Warnings)
+    if ($notes.Count) { [void]$panel.Children.Add((New-Card "Замечания · $($notes.Count)" @($notes | ForEach-Object { "· $_" }) 'warn')) }
+    else { [void]$panel.Children.Add((New-Card 'Проверка пройдена' @('Ошибок и замечаний нет.') 'ok')) }
+    $ui.GenJson.Text = ConvertTo-IdentityText $Built.Document
+}
+
+function Update-GenPreview {
+    $script:GenTimer.Stop()
+    if (-not $script:GenReady) { return }
+    $ui = $script:Ui
+    $seedText = $ui.GenSeed.Text.Trim()
+    $seed = 0
+    $presetId = Get-ComboTag $ui.GenPreset
+    $seedError = $null
+    if (-not $presetId -and (-not [int]::TryParse($seedText, [ref]$seed) -or $seed -lt 1)) {
+        $seedError = 'Seed — целое число от 1 до 2147483647.'
+    }
+    if ($seedError) {
+        $built = [pscustomobject]@{ Errors = @($seedError); Warnings = @(); Item = $null; Document = $null; Problems = $null; Pool = 0; OsKey = $null }
+    } else {
+        $osTag = Get-ComboTag $ui.GenOs
+        $built = New-CloneDocument -FromName (Get-ComboTag $ui.GenBase) -OsOverride $osTag -Seed $seed -Filter (Get-GenFilter) `
+            -PresetId $presetId -NoGpu:([bool]$ui.GenNoGpu.IsChecked)
+    }
+    $script:GenResult = $built
+    Show-GenPreview $built
+    Update-GenCreateState
+}
+
+function Update-GenCreateState {
+    $ui = $script:Ui
+    $nameError = Test-GenName $ui.GenName.Text.Trim()
+    $ui.GenNameError.Text = if ($nameError -and $ui.GenName.Text) { $nameError } else { '' }
+    if ($script:GenMode -eq 'camou') {
+        $form = Test-CamouForm
+        $ui.GenProxyError.Text = [string]$form.Proxy
+        $ui.GenCountryError.Text = if ($form.Country -and ($ui.GenCountry.Text -or $ui.GenProxy.Text)) { [string]$form.Country } else { '' }
+        $busy = Test-TaskRunning 'generate'
+        $ready = Test-RuntimeReady
+        $ok = $ready -and -not $busy -and -not $nameError -and -not $form.Proxy -and -not $form.Country
+        $ui.GenCreate.IsEnabled = [bool]$ok
+        $ui.GenCreateHint.Text = if (-not $ready) { 'Сначала установите генератор (справа).' }
+            elseif ($busy) { 'Рисую…' }
+            elseif ($nameError) { $nameError }
+            elseif ($form.Proxy) { 'Проверьте адрес прокси.' }
+            elseif ($form.Country) { $form.Country }
+            else { "Запишется identities\$($ui.GenName.Text.Trim()).json" }
+        $ui.GenCreateHint.Foreground = Get-Brush $(if ($ok -or $busy) { 'DimBrush' } else { 'WarnBrush' })
+        return
+    }
+    $built = $script:GenResult
+    $ok = $built -and -not $built.Errors.Count -and -not $nameError
+    $ui.GenCreate.IsEnabled = [bool]$ok
+    $ui.GenCreateHint.Text = if (-not $built) { '' }
+        elseif ($built.Errors.Count) { 'Исправьте ошибки в предпросмотре.' }
+        elseif ($nameError) { $nameError }
+        else { "Запишется identities\$($ui.GenName.Text.Trim()).json" }
+    $ui.GenCreateHint.Foreground = Get-Brush $(if ($ok) { 'DimBrush' } else { 'WarnBrush' })
+}
+
+function Invoke-GenCreate {
+    $ui = $script:Ui
+    if ($script:GenMode -eq 'camou') {
+        Update-GenCreateState
+        if ($ui.GenCreate.IsEnabled) { Start-CamouGenerate }
+        return
+    }
+    Update-GenPreview
+    if (-not $ui.GenCreate.IsEnabled) { return }
+    $name = $ui.GenName.Text.Trim()
+    $base = Get-ComboTag $ui.GenBase
+    $presetId = Get-ComboTag $ui.GenPreset
+    $seed = 0
+    if (-not $presetId) { $seed = [int]$ui.GenSeed.Text.Trim() }
+    $result = New-CloneProfile -FromName $base -NewName $name -OsOverride (Get-ComboTag $ui.GenOs) -Seed $seed `
+        -Filter (Get-GenFilter) -PresetId $presetId -NoGpu:([bool]$ui.GenNoGpu.IsChecked)
+    if ($result.Errors.Count) { Set-Status ("«$name» не создана: " + $result.Errors[0]) 'err'; return }
+
+    $script:GenForced = ''
+    $script:GenNameAuto = $ui.GenName.Text
+    $prev = $script:GenLoading; $script:GenLoading = $true
+    try { $ui.GenSeed.Text = [string](New-GenSeed) } finally { $script:GenLoading = $prev }
+    $ui.NavIdentities.IsChecked = $true
+    Import-Summaries $name
+    $note = if ($result.Warnings.Count) { " · замечаний: $($result.Warnings.Count)" } else { '' }
+    $how = if ($presetId) { "пресет $($result.PresetId)" } else { "пресет $($result.PresetId), seed $seed" }
+    Set-Status "Создана «$name»: база «$base», ОС $($result.OsKey), $how$note" $(if ($result.Warnings.Count) { 'warn' } else { 'ok' })
+}
+
+function Open-Generator([string]$Base, [string]$Os, [string]$PresetId) {
+    $ui = $script:Ui
+    if (-not $Base -and $script:Current) { $Base = $script:Current.Name }
+    $script:GenOpening = $true
+    try { $ui.NavGenerate.IsChecked = $true } finally { $script:GenOpening = $false }
+    Initialize-Generator $Base $Os $PresetId
+    [void]$ui.GenName.Focus()
+    $ui.GenName.SelectAll()
+}
+
+# ---- пресеты железа ---------------------------------------------------
+
+$script:PresetStamp = ''
+$script:PresetLoading = $false
+
+function Get-PresetsStamp { return (Get-FileStamp $PresetsFile) + ';' + (Get-FileStamp $MyPresetsFile) }
+
+function Update-PresetList([string]$SelectKey) {
+    $ui = $script:Ui
+    if (-not $SelectKey -and $ui.PresetList.SelectedItem) { $SelectKey = $ui.PresetList.SelectedItem.Key }
+    $os = Get-ComboTag $ui.PresetOs
+    $all = @(Get-PresetCatalog $os)
+    $query = $ui.PresetSearch.Text.Trim()
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($p in $all) {
+        if ($ui.PresetOnlyOwn.IsChecked -and $p.Source -ne 'own') { continue }
+        if ($ui.PresetOnlyExcluded.IsChecked -and -not $p.Excluded) { continue }
+        $gpuText = if ($p.Label) { "$($p.Label) · $($p.GpuName)" } elseif ($p.GpuName) { $p.GpuName } else { '—' }
+        if ($query) {
+            $haystack = @($p.Id, $p.Screen, ($p.Screen -replace 'x', ' × '), "$($p.Cores)", $p.GpuName, $p.Label, $GpuVendorNames[$p.Gpu], $p.Renderer) -join ' '
+            if ($haystack.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        }
+        [void]$rows.Add([pscustomobject]@{
+            Key = "$($p.Os)/$($p.Source)/$($p.Index)"; Id = $p.Id
+            Screen = ($p.Screen -replace 'x', ' × '); Cores = $(if ($p.Cores) { [string]$p.Cores } else { '—' })
+            GpuText = $gpuText; Renderer = $(if ($p.Renderer) { $p.Renderer } else { $null })
+            Voices = $(if ($p.Voices) { [string]$p.Voices } else { '—' })
+            InPool = (-not $p.Excluded); RowOpacity = $(if ($p.Excluded) { 0.5 } else { 1.0 })
+            SourceVis = $(if ($p.Source -eq 'own') { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed })
+            SourceBg = (Get-Brush 'AccentBgBrush')
+            Item = $p
+        })
+    }
+    $script:PresetLoading = $true
+    try {
+        $ui.PresetList.ItemsSource = $rows
+        $index = 0
+        for ($i = 0; $i -lt $rows.Count; $i++) { if ($rows[$i].Key -eq $SelectKey) { $index = $i; break } }
+        $ui.PresetList.SelectedIndex = if ($rows.Count) { $index } else { -1 }
+        if ($rows.Count) { $ui.PresetList.ScrollIntoView($rows[$index]) }
+    } finally { $script:PresetLoading = $false }
+    $inPool = @($all | Where-Object { -not $_.Excluded }).Count
+    $own = @($all | Where-Object { $_.Source -eq 'own' }).Count
+    $shown = if ($rows.Count -ne $all.Count) { "показано $($rows.Count) · " } else { '' }
+    $ui.PresetCount.Text = "${shown}$os`: всего $($all.Count), в жребии $inPool, исключено $($all.Count - $inPool), своих $own"
+    $script:PresetStamp = Get-PresetsStamp
+    Show-PresetDetail
+}
+
+function Show-PresetDetail {
+    $ui = $script:Ui
+    $panel = $ui.PresetDetail
+    $panel.Children.Clear()
+    $row = $ui.PresetList.SelectedItem
+    if (-not $row) {
+        [void]$panel.Children.Add((New-Text 'Ничего не найдено.' 'DimBrush' 13))
+        return
+    }
+    $item = $row.Item
+    $p = $item.Preset
+
+    $head = New-Object System.Windows.Controls.WrapPanel
+    $head.Margin = '0,0,0,10'
+    $title = New-Text "Пресет $($item.Id)" 'TextBrush' 17 -Bold
+    $title.Margin = '0,0,10,4'
+    $title.TextWrapping = 'NoWrap'
+    [void]$head.Children.Add($title)
+    [void]$head.Children.Add((New-Chip $(if ($item.Source -eq 'own') { 'свой' } else { 'Camoufox' }) ''))
+    [void]$head.Children.Add((New-Chip $(if ($item.Excluded) { 'исключён из жребия' } else { 'в жребии' }) $(if ($item.Excluded) { 'warn' } else { 'ok' })))
+    [void]$panel.Children.Add($head)
+
+    $buttons = New-Object System.Windows.Controls.WrapPanel
+    $buttons.Margin = '0,0,0,8'
+    $use = New-Button 'Новая личность с ним' ([string][char]0xE710) { param($i) Open-Generator '' $i.Os $i.Id } $item 'BtnPrimary'
+    $use.Name = 'BtnPresetUse'
+    $use.Margin = '0,0,8,8'
+    $toggle = New-Button $(if ($item.Excluded) { 'Вернуть в жребий' } else { 'Исключить из жребия' }) $(if ($item.Excluded) { [string][char]0xE73E } else { [string][char]0xE894 }) { param($i) Switch-PresetExcluded $i } $item
+    $toggle.Name = 'BtnPresetToggle'
+    $toggle.Margin = '0,0,8,8'
+    [void]$buttons.Children.Add($use); [void]$buttons.Children.Add($toggle)
+    $copy = New-Button 'Копия в свои…' ([string][char]0xE8C8) { param($i) Copy-PresetToOwn $i } $item
+    $copy.Name = 'BtnPresetCopy'
+    $copy.Margin = '0,0,8,8'
+    [void]$buttons.Children.Add($copy)
+    if ($item.Source -eq 'own') {
+        $edit = New-Button 'Изменить…' ([string][char]0xE70F) { param($i) Edit-OwnPreset $i } $item
+        $edit.Name = 'BtnPresetEdit'
+        $edit.Margin = '0,0,8,8'
+        $delete = New-Button 'Удалить…' ([string][char]0xE74D) { param($i) Remove-OwnPreset $i } $item
+        $delete.Name = 'BtnPresetDelete'
+        $delete.Margin = '0,0,8,8'
+        $delete.Foreground = Get-Brush 'ErrBrush'
+        [void]$buttons.Children.Add($edit); [void]$buttons.Children.Add($delete)
+    }
+    [void]$panel.Children.Add($buttons)
+
+    $rows = @()
+    if ($item.Label) { $rows += @{ K = 'Название'; V = $item.Label } }
+    $rows += @{ K = 'Экран'; V = ('{0} × {1}' -f $p.screen.width, $p.screen.height) }
+    if ($p.screen.availWidth) { $rows += @{ K = 'Доступно'; V = ('{0} × {1}' -f $p.screen.availWidth, $p.screen.availHeight) } }
+    if ($p.screen.colorDepth) { $rows += @{ K = 'Цвет'; V = "$($p.screen.colorDepth) бит" } }
+    if ($item.Cores) { $rows += @{ K = 'Процессор'; V = (Get-CoresText $item.Cores) } }
+    if ($null -ne $p.navigator.maxTouchPoints) { $rows += @{ K = 'Касания'; V = [string]$p.navigator.maxTouchPoints } }
+    if ($item.Gpu) { $rows += @{ K = 'Видеокарта'; V = "$($GpuVendorNames[$item.Gpu]) · $($item.GpuName)" } }
+    if ($p.webgl.unmaskedVendor) { $rows += @{ K = 'WebGL vendor'; V = [string]$p.webgl.unmaskedVendor; Mono = $true } }
+    if ($p.webgl.unmaskedRenderer) { $rows += @{ K = 'WebGL renderer'; V = [string]$p.webgl.unmaskedRenderer; Mono = $true } }
+    if ($item.Os -ne 'windows') {
+        $rows += @{ K = 'platform'; V = [string]$p.navigator.platform }
+        $rows += @{ K = 'User-Agent'; V = [string]$p.navigator.userAgent }
+    }
+    [void]$panel.Children.Add((New-Card "Железо · $($item.Os)" $rows))
+
+    $voices = @($p.speechVoices | Where-Object { $_ })
+    $voiceRows = if ($voices.Count) { @($voices | Select-Object -First 8 | ForEach-Object { ($_ -split ':')[0] }) } else { @('нет: у личности будут голоса хоста') }
+    if ($voices.Count -gt 8) { $voiceRows += "и ещё $($voices.Count - 8)" }
+    [void]$panel.Children.Add((New-Card "Голоса · $($voices.Count)" $voiceRows))
+
+    $code = New-Object System.Windows.Controls.TextBox
+    $code.Style = $script:Window.FindResource('Code')
+    $code.Text = Format-PresetText $p
+    $code.MaxHeight = 260
+    [void]$panel.Children.Add((New-Card 'JSON' @($code)))
+}
+
+function Switch-PresetExcluded($Item, [object]$On) {
+    $exclude = if ($null -eq $On) { -not $Item.Excluded } else { [bool]$On }
+    if ($exclude -eq $Item.Excluded) { return }
+    Set-PresetExcluded $Item.Id $exclude
+    $key = if ($script:Ui.PresetList.SelectedItem) { $script:Ui.PresetList.SelectedItem.Key } else { '' }
+    Update-PresetList $key
+    if ($script:GenReady) { Update-GenFilters; Request-GenPreview }
+    $left = @(Get-PresetPool $Item.Os $null).Count
+    $text = if ($exclude) { "Пресет $($Item.Id) исключён из жребия · в жребии $($Item.Os): $left" } else { "Пресет $($Item.Id) снова в жребии · в жребии $($Item.Os): $left" }
+    Set-Status $text $(if ($left -eq 0) { 'warn' } else { 'ok' })
+}
+
+function Copy-PresetToOwn($Item) {
+    $data = [ordered]@{ label = "копия $($Item.Id)" }
+    foreach ($k in 'navigator', 'screen', 'webgl', 'speechVoices') { if ($null -ne $Item.Preset.$k) { $data[$k] = $Item.Preset.$k } }
+    $text = (Format-JsonText ($data | ConvertTo-Json -Depth 20 -Compress)) + "`n"
+    $answer = Show-PresetEditor -Title "Свой пресет на основе $($Item.Id)" -Os $Item.Os -Text $text `
+        -Hint 'Поменяйте железо (экран, ядра, видеокарту): копия один в один не сохранится — такой пресет уже есть.'
+    if ($answer) { Save-NewPreset $answer }
+}
+
+function Add-OwnPreset {
+    $os = Get-ComboTag $script:Ui.PresetOs
+    if (-not $os) { $os = 'windows' }
+    $template = @'
+{
+  "label": "мой ноутбук",
+  "navigator": {
+    "hardwareConcurrency": 8,
+    "maxTouchPoints": 0
+  },
+  "screen": {
+    "width": 1920,
+    "height": 1080,
+    "colorDepth": 24,
+    "availWidth": 1920,
+    "availHeight": 1032
+  },
+  "webgl": {
+    "unmaskedVendor": "Google Inc. (Intel)",
+    "unmaskedRenderer": "ANGLE (Intel, Intel(R) UHD Graphics 620 Direct3D11 vs_5_0 ps_5_0), or similar"
+  },
+  "speechVoices": [
+    "Microsoft David - English (United States):en-US:local",
+    "Microsoft Zira - English (United States):en-US:local"
+  ]
+}
+'@
+    $answer = Show-PresetEditor -Title 'Свой пресет' -Os $os -Text ($template.Replace("`r`n", "`n")) -AllowOs `
+        -Hint 'Формат как в fingerprint-presets.json. Для macOS и Linux нужны navigator.userAgent и navigator.platform.'
+    if ($answer) { Save-NewPreset $answer }
+}
+
+function Add-PresetFromIdentity([string]$Name) {
+    $made = New-PresetFromIdentity $Name
+    $answer = Show-PresetEditor -Title "Железо «$Name» в свои пресеты" -Os $made.Os -Text $made.Text -AllowOs `
+        -Hint 'Экран, ядра, WebGL-строки и голоса личности. Таблицы WebGL-лимитов в пресет не входят.'
+    if ($answer) { Save-NewPreset $answer }
+}
+
+function Save-NewPreset($Answer) {
+    $check = Add-MyPreset $Answer.Os $Answer.Text
+    if ($check.Errors.Count) { Set-Status ('Пресет не сохранён: ' + $check.Errors[0]) 'err'; return }
+    Show-PresetsPage $Answer.Os ("$($Answer.Os)/own/" + (@(Get-PresetCatalog $Answer.Os | Where-Object { $_.Source -eq 'own' }).Count - 1))
+    if ($script:GenReady) { Update-GenFilters; Request-GenPreview }
+    Set-Status "Свой пресет $($check.Id) ($($Answer.Os)) сохранён в presets\my-presets.json" 'ok'
+}
+
+function Edit-OwnPreset($Item) {
+    $answer = Show-PresetEditor -Title "Свой пресет $($Item.Id)" -Os $Item.Os -Text (Format-PresetText $Item.Preset) -SelfId $Item.Id
+    if (-not $answer) { return }
+    $check = Update-MyPreset $Item.Id $answer.Text
+    if ($check.Errors.Count) { Set-Status ('Пресет не сохранён: ' + $check.Errors[0]) 'err'; return }
+    Update-PresetList "$($Item.Os)/own/$($Item.Index)"
+    if ($script:GenReady) { Update-GenFilters; Request-GenPreview }
+    $note = if ($check.Id -ne $Item.Id) { " · новый id $($check.Id)" } else { '' }
+    Set-Status "Пресет сохранён$note" 'ok'
+}
+
+function Remove-OwnPreset($Item) {
+    $answer = Show-Dialog -Title "Удалить свой пресет $($Item.Id)?" -Danger -Buttons @('Удалить', 'Отмена') `
+        -Message "$(Format-PresetLine $Item)`nУже созданные из него личности не изменятся."
+    if ($answer.Index -ne 0) { return }
+    Remove-MyPreset $Item.Id
+    Update-PresetList
+    if ($script:GenReady) { Update-GenFilters; Request-GenPreview }
+    Set-Status "Пресет $($Item.Id) удалён" 'ok'
+}
+
+function Show-IdentityPicker($Target) {
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('MenuDark')
+    foreach ($s in $script:Summaries) {
+        if (-not $s.Readable) { continue }
+        $name = $s.Name
+        $item = New-MenuItem "$name  ·  $($s.Screen)" 0xE77B ([scriptblock]::Create("Add-PresetFromIdentity '$($name -replace "'", "''")'"))
+        [void]$menu.Items.Add($item)
+    }
+    if (-not $menu.Items.Count) { Set-Status 'Нет личностей, из которых можно взять железо' 'warn'; return }
+    $menu.PlacementTarget = $Target
+    $menu.Placement = 'Bottom'
+    $menu.IsOpen = $true
+}
+
+function Show-PresetsPage([string]$Os, [string]$SelectKey) {
+    $ui = $script:Ui
+    if ($Os) {
+        foreach ($ci in $ui.PresetOs.Items) {
+            if ($ci.Tag -eq $Os) { $script:PresetLoading = $true; try { $ui.PresetOs.SelectedItem = $ci } finally { $script:PresetLoading = $false } }
+        }
+    }
+    $ui.PresetSearch.Text = ''
+    $ui.PresetOnlyExcluded.IsChecked = $false
+    if ($SelectKey -like '*/own/*') { } else { $ui.PresetOnlyOwn.IsChecked = $false }
+    $ui.NavPresets.IsChecked = $true
+    Update-PresetList $SelectKey
+}
+
+# Редактор своего пресета. Итог: @{ Os; Text } или $null.
+function Show-PresetEditor {
+    param([string]$Title, [string]$Os, [string]$Text, [string]$SelfId, [switch]$AllowOs, [string]$Hint)
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent" Width="720" Height="640"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" ResizeMode="NoResize"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+  <Border x:Name="PFrame" Background="#1E2126" BorderBrush="#3A404A" BorderThickness="1" CornerRadius="10" Padding="22,18,22,18" Margin="14">
+    <Border.Effect><DropShadowEffect BlurRadius="20" ShadowDepth="0" Opacity="0.55"/></Border.Effect>
+    <DockPanel>
+      <Grid DockPanel.Dock="Top">
+        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <TextBlock x:Name="PTitle" FontSize="16" FontWeight="SemiBold" Foreground="#E7E9EC" TextWrapping="Wrap" VerticalAlignment="Center"/>
+        <StackPanel x:Name="POsPanel" Grid.Column="1" Orientation="Horizontal" VerticalAlignment="Center">
+          <TextBlock Text="ОС" Foreground="#9AA3AF" VerticalAlignment="Center" Margin="0,0,8,0"/>
+          <ComboBox x:Name="POs" Width="120"/>
+        </StackPanel>
+      </Grid>
+      <TextBlock x:Name="PHint" DockPanel.Dock="Top" Margin="0,8,0,10" TextWrapping="Wrap" Foreground="#B4BCC6"/>
+      <StackPanel x:Name="PButtons" DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0"/>
+      <Border x:Name="PCheck" DockPanel.Dock="Bottom" CornerRadius="8" Padding="12,9" Margin="0,10,0,0">
+        <ScrollViewer MaxHeight="110" VerticalScrollBarVisibility="Auto"><StackPanel x:Name="PCheckPanel"/></ScrollViewer>
+      </Border>
+      <TextBox x:Name="PText" AcceptsReturn="True" AcceptsTab="True"/>
+    </DockPanel>
+  </Border>
+</Window>
+'@
+    $dialog = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    # Тёмные полосы прокрутки и выпадающий список — из ресурсов главного окна.
+    foreach ($key in [System.Windows.Controls.Primitives.ScrollBar], [System.Windows.Controls.ComboBox], [System.Windows.Controls.ComboBoxItem], [System.Windows.SystemColors]::ControlBrushKey) {
+        $dialog.Resources[$key] = $script:Window.FindResource($key)
+    }
+    $script:Dlg = @{
+        Window = $dialog; Choice = -1; Text = $dialog.FindName('PText'); Os = $dialog.FindName('POs'); SelfId = $SelfId
+        Check = $dialog.FindName('PCheck'); CheckPanel = $dialog.FindName('PCheckPanel'); Primary = $null; Valid = $false
+    }
+    $dialog.FindName('PTitle').Text = $Title
+    $hintBox = $dialog.FindName('PHint')
+    $hintBox.Text = $Hint
+    if (-not $Hint) { $hintBox.Visibility = 'Collapsed' }
+    $dialog.FindName('PFrame').Add_MouseLeftButtonDown({ param($sender, $e) if ($e.OriginalSource -is [System.Windows.Controls.Border]) { try { $script:Dlg.Window.DragMove() } catch { } } })
+
+    $combo = $script:Dlg.Os
+    $combo.Style = $script:Window.FindResource([System.Windows.Controls.ComboBox])
+    $combo.ItemContainerStyle = $script:Window.FindResource([System.Windows.Controls.ComboBoxItem])
+    Set-ComboItems $combo @($PresetOsKeys | ForEach-Object { @{ Text = $_; Tag = $_ } }) $Os
+    $combo.IsEnabled = [bool]$AllowOs
+    $combo.Add_SelectionChanged({ Update-PresetEditorCheck })
+
+    $box = $script:Dlg.Text
+    $box.Style = $script:Window.FindResource('Code')
+    $box.IsReadOnly = $false
+    $box.Text = $Text
+    $box.Add_TextChanged({ Update-PresetEditorCheck })
+
+    $panel = $dialog.FindName('PButtons')
+    $labels = @('Сохранить', 'Отмена')
+    for ($i = 0; $i -lt $labels.Count; $i++) {
+        $button = New-Object System.Windows.Controls.Button
+        $button.Style = $script:Window.FindResource($(if ($i -eq 0) { 'BtnPrimary' } else { 'Btn' }))
+        $button.Content = $labels[$i]
+        $button.Margin = '8,0,0,0'
+        $button.MinWidth = 96
+        $button.Tag = $i
+        if ($i -eq 0) { $script:Dlg.Primary = $button } else { $button.IsCancel = $true }
+        $button.Add_Click({
+            $index = [int]$this.Tag
+            if ($index -eq 0 -and -not $script:Dlg.Valid) { return }
+            $script:Dlg.Choice = $index
+            $script:Dlg.Window.Close()
+        })
+        [void]$panel.Children.Add($button)
+    }
+    $dialog.Add_PreviewKeyDown({
+        param($sender, $e)
+        if ($e.Key -eq 'S' -and [System.Windows.Input.Keyboard]::Modifiers -eq 'Control') {
+            $e.Handled = $true
+            if ($script:Dlg.Valid) { $script:Dlg.Choice = 0; $script:Dlg.Window.Close() }
+        }
+    })
+    $dialog.Add_ContentRendered({ [void]$script:Dlg.Text.Focus() })
+    Update-PresetEditorCheck
+    $dialog.Owner = $script:Window
+    [void]$dialog.ShowDialog()
+    $result = if ($script:Dlg.Choice -eq 0) { [pscustomobject]@{ Os = (Get-ComboTag $script:Dlg.Os); Text = $script:Dlg.Text.Text } } else { $null }
+    $script:Dlg = $null
+    return $result
+}
+
+function Update-PresetEditorCheck {
+    $dlg = $script:Dlg
+    if (-not $dlg -or -not $dlg.CheckPanel) { return }
+    $check = Test-PresetText (Get-ComboTag $dlg.Os) $dlg.Text.Text $dlg.SelfId
+    $dlg.Valid = -not $check.Errors.Count
+    $dlg.Primary.IsEnabled = $dlg.Valid
+    $panel = $dlg.CheckPanel
+    $panel.Children.Clear()
+    $tone = if ($check.Errors.Count) { 'err' } elseif ($check.Warnings.Count) { 'warn' } else { 'ok' }
+    $dlg.Check.Background = Get-Brush $ToneStyles[$tone][0]
+    $head = if ($check.Errors.Count) { "Ошибок: $($check.Errors.Count) — сохранить нельзя" } else { "Пресет корректен · id $($check.Id)" }
+    [void]$panel.Children.Add((New-Text $head $ToneStyles[$tone][1] 12.5 -Bold))
+    foreach ($line in @($check.Errors) + @($check.Warnings)) {
+        $t = New-Text ('· ' + $line) 'TextBrush' 12.5
+        $t.Margin = '0,3,0,0'
+        [void]$panel.Children.Add($t)
+    }
+}
+
+function Invoke-ValidateAll {
+    $ui = $script:Ui
+    $strict = [bool]$ui.StrictBox.IsChecked
+    $selected = if ($ui.IdList.SelectedItem) { $ui.IdList.SelectedItem.Name } else { $null }
+    $script:Summaries = @(Get-ProfileSummaries)
+    $script:Signature = Get-IdentitiesSignature
+    [void](Update-Running)
+    Update-List $selected
+
+    $panel = $ui.ValidatePanel
+    $panel.Children.Clear()
+    if (-not $Properties) {
+        [void]$panel.Children.Add((New-Card 'Схема ключей не проверена' @("properties.json не найден (нет camoufox.exe рядом): ключи личностей не проверялись.") 'warn'))
+    }
+    $failed = 0; $clean = 0; $warned = 0; $broken = 0
+    foreach ($s in $script:Summaries) {
+        $ok = if ($strict) { $s.StrictOk } else { $s.Errors.Count -eq 0 }
+        if (-not $ok) { $failed++ }
+        if ($s.Errors.Count) { $broken++ } elseif ($s.StrictOk) { $clean++ } else { $warned++ }
+        $tone = if ($s.Errors.Count) { 'err' } elseif ($s.StrictOk) { 'ok' } else { 'warn' }
+        $label = if ($s.Errors.Count) { 'FAIL' } elseif ($ok) { 'OK' } else { 'FAIL (Strict)' }
+        $style = $ToneStyles[$tone]
+
+        $head = New-Object System.Windows.Controls.DockPanel
+        $head.Margin = '0,0,0,4'
+        $name = $s.Name
+        $open = New-Button 'Открыть' '' { param($n) Open-Identity $n } $name 'BtnGhost'
+        [System.Windows.Controls.DockPanel]::SetDock($open, 'Right')
+        [void]$head.Children.Add($open)
+        $title = New-Text ("$label   $name · полнота $($s.Groups)/8") $style[1] 13.5 -Bold
+        $title.VerticalAlignment = 'Center'
+        [void]$head.Children.Add($title)
+
+        $rows = @($head)
+        foreach ($e in $s.Errors) { $rows += "– $e" }
+        if ($s.Missing.Count) {
+            $rows += "$($s.StateText): нет: $($s.Missing -join ', ')"
+            $rows += "заполнить: $($s.MissingFields -join ', ')"
+        }
+        foreach ($w in $s.Warnings) { $rows += "! $w" }
+        [void]$panel.Children.Add((New-Card '' $rows $tone))
+    }
+    $total = @($script:Summaries).Count
+    $mode = if ($strict) { 'строго' } else { 'обычная' }
+    $ui.ValidateSummary.Text = "Проверено: $total ($mode) · без замечаний: $clean · с замечаниями: $warned · с ошибками: $broken"
+    $ui.ValidateSummary.Foreground = Get-Brush $(if ($failed) { 'WarnBrush' } else { 'OkBrush' })
+    if ($broken) { $ui.ValidateSummary.Foreground = Get-Brush 'ErrBrush' }
+    $result = if ($failed) { "не прошли: $failed" } else { 'все прошли' }
+    Set-Status "Проверка ($mode): $result" $(if ($failed) { 'warn' } else { 'ok' })
+    $script:Validated = $true
+}
+
+function Open-Identity([string]$Name) {
+    $script:Ui.NavIdentities.IsChecked = $true
+    $script:Ui.SearchBox.Text = ''
+    $script:Ui.OnlyIssues.IsChecked = $false
+    Update-List $Name
+}
+
+function Show-Page([string]$Name) {
+    $ui = $script:Ui
+    $ui.PageIdentities.Visibility = if ($Name -eq 'identities') { 'Visible' } else { 'Collapsed' }
+    $ui.PageGenerate.Visibility = if ($Name -eq 'generate') { 'Visible' } else { 'Collapsed' }
+    $ui.PagePresets.Visibility = if ($Name -eq 'presets') { 'Visible' } else { 'Collapsed' }
+    $ui.PageValidate.Visibility = if ($Name -eq 'validate') { 'Visible' } else { 'Collapsed' }
+    $ui.PageEngine.Visibility = if ($Name -eq 'engine') { 'Visible' } else { 'Collapsed' }
+    if ($Name -eq 'validate' -and -not $script:Validated) { Invoke-ValidateAll }
+    if ($Name -eq 'engine') { Show-EnginePage }
+    if ($Name -eq 'generate' -and $script:GenMode -eq 'camou') { Show-CamouPanel }
+    # Open-Generator сам заполнит форму нужной базой и пресетом.
+    if ($Name -eq 'generate' -and -not $script:GenOpening) {
+        if ($script:GenReady) { Update-GenBases; Update-GenFilters; Update-GenName; Update-GenPreview }
+        else { Initialize-Generator '' '' '' }
+    }
+    if ($Name -eq 'presets' -and $script:PresetStamp -ne (Get-PresetsStamp)) { Update-PresetList }
+}
+
+function Invoke-Tick {
+    # Пока открыт диалог (вложенный цикл сообщений), список не трогаем: иначе
+    # таймер перечитает его поверх вопроса «Сохранить изменения?» и задаст второй.
+    if ($script:Dlg) { return }
+    $signature = Get-IdentitiesSignature
+    if ($signature -ne $script:Signature) {
+        $dirty = Test-EditorDirty
+        Import-Summaries
+        if ($script:Validated -and $script:Ui.PageValidate.Visibility -eq 'Visible') { Invoke-ValidateAll }
+        else { $script:Validated = $false }
+        if ($dirty) { Set-Status 'Файлы личностей изменились на диске; ваша правка в редакторе не сохранена' 'warn' }
+        else { Set-Status 'Личности перечитаны с диска' }
+        if ($script:GenReady -and $script:Ui.PageGenerate.Visibility -eq 'Visible') { Update-GenBases; Update-GenName; Request-GenPreview }
+        return
+    }
+    if ($script:PresetStamp -and $script:PresetStamp -ne (Get-PresetsStamp)) {
+        if ($script:Ui.PagePresets.Visibility -eq 'Visible') { Update-PresetList } else { $script:PresetStamp = '' }
+        if ($script:GenReady) { Update-GenFilters; Request-GenPreview }
+    }
+    if (Update-Running) { Update-List }
+}
+
+# ---- фоновые задачи ---------------------------------------------------
+#
+# Долгое (проверка прокси, генерация, загрузка движка, установка генератора)
+# идёт в скрытом процессе camoufox-task.ps1; окно раз в 0,4 с смотрит его
+# журнал и итог. По завершении вызывается функция $OnDone ($итог, $контекст).
+
+$script:Tasks = [ordered]@{}
+$TaskDir = Join-Path $env:LOCALAPPDATA 'Camoufox\tmp\tasks'
+
+function Start-BackgroundTask([string]$Key, [string]$Kind, $Request, [string]$OnDone, $Context) {
+    if ($script:Tasks.Contains($Key)) { return $false }
+    [void][IO.Directory]::CreateDirectory($TaskDir)
+    $id = '{0:yyyyMMdd-HHmmss}-{1}' -f (Get-Date), [guid]::NewGuid().ToString('N').Substring(0, 6)
+    $base = Join-Path $TaskDir $id
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    [IO.File]::WriteAllText("$base.req.json", (ConvertTo-Json -InputObject $Request -Depth 30 -Compress), $utf8)
+    [IO.File]::WriteAllText("$base.log", '', $utf8)
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = 'powershell.exe'
+    $psi.Arguments = ('-NoProfile -ExecutionPolicy Bypass -File "{0}" -Kind {1} -Request "{2}.req.json" -Result "{2}.res.json" -Log "{2}.log"' -f
+        (Join-Path $PSScriptRoot 'camoufox-task.ps1'), $Kind, $base)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $proc = [Diagnostics.Process]::Start($psi)
+    $script:Tasks[$Key] = @{ Key = $Key; Kind = $Kind; Base = $base; Proc = $proc; OnDone = $OnDone; Context = $Context; Started = Get-Date; Last = '' }
+    Update-TaskIndicators
+    return $true
+}
+
+function Test-TaskRunning([string]$Key) { return $script:Tasks.Contains($Key) }
+
+function Get-TaskLastLine([string]$Key) {
+    $t = $script:Tasks[$Key]
+    if (-not $t) { return '' }
+    return $t.Last
+}
+
+function Stop-BackgroundTask([string]$Key) {
+    $t = $script:Tasks[$Key]
+    if (-not $t) { return }
+    # Вместе с дочерними процессами (powershell -> curl).
+    try { & taskkill.exe /T /F /PID $t.Proc.Id 2>$null | Out-Null } catch { }
+}
+
+function Update-BackgroundTasks {
+    if (-not $script:Tasks.Count) { return }
+    $changed = $false
+    foreach ($key in @($script:Tasks.Keys)) {
+        $t = $script:Tasks[$key]
+        try {
+            $lines = [IO.File]::ReadAllLines("$($t.Base).log", [Text.Encoding]::UTF8)
+            $last = @($lines | Where-Object { $_.Trim() })
+            if ($last.Count -and $last[-1] -ne $t.Last) { $t.Last = $last[-1]; $changed = $true }
+        } catch { }
+        if (-not $t.Proc.HasExited) { continue }
+        $script:Tasks.Remove($key)
+        $result = $null
+        try { $result = ConvertTo-DeepHashtable (ConvertFrom-Json ([IO.File]::ReadAllText("$($t.Base).res.json", [Text.Encoding]::UTF8))) }
+        catch { $result = @{ ok = $false; error = $(if ($t.Last) { "прервано: $($t.Last)" } else { 'задача прервана' }) } }
+        $result['log'] = "$($t.Base).log"
+        foreach ($ext in '.req.json', '.res.json') { Remove-Item -LiteralPath "$($t.Base)$ext" -Force -ErrorAction SilentlyContinue }
+        if ($t.OnDone) { Invoke-Safe { & $t.OnDone $result $t.Context } }
+        $changed = $true
+    }
+    if ($changed) { Update-TaskIndicators }
+}
+
+# Что показать, пока задачи идут: карточки разделов перерисовываются.
+function Update-TaskIndicators {
+    $ui = $script:Ui
+    $engineBusy = @($script:Tasks.Keys | Where-Object { $_ -like 'engine*' -or $_ -eq 'runtime' }).Count
+    $ui.NavEngineText.Text = if ($engineBusy) { 'Движок · идёт…' } else { 'Движок' }
+    if ($ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
+    if ($ui.PageGenerate.Visibility -eq 'Visible' -and $script:GenMode -eq 'camou') { Show-CamouPanel; Update-GenCreateState }
+    if ($ui.PageIdentities.Visibility -eq 'Visible' -and $script:Current -and $ui.Tabs.SelectedIndex -eq 0) {
+        $name = $script:Current.Name
+        if ($script:Tasks.Contains("proxy:$name") -or $script:ProxyResults.Contains($name)) { Show-Overview $script:Current }
+    }
+}
+
+# Подробный журнал задачи — в Блокноте.
+function Open-TaskLog([string]$Path) { if ($Path -and (Test-Path -LiteralPath $Path)) { Start-Process notepad.exe -ArgumentList ('"' + $Path + '"') } }
+
+# ---- прокси личности --------------------------------------------------
+
+$script:ProxyResults = @{}   # имя -> итог последней проверки в этом окне
+
+function New-ProxyCard($s) {
+    $name = $s.Name
+    $rows = @()
+    $tone = ''
+    $buttons = New-Object System.Windows.Controls.WrapPanel
+    $buttons.Margin = '0,8,0,0'
+    if ($s.Proxy) {
+        $rows += @{ K = 'Адрес'; V = $s.ProxyText; Mono = $true }
+        $rows += @{ K = 'Логин'; V = $(if ($s.Proxy.Username) { 'есть, передаёт расширение лаунчера' } else { 'без логина' }) }
+        $check = $s.ProxyCheck
+        if ($check) { $rows += @{ K = 'Проверен'; V = ('{0} · выход {1}{2}' -f $check['checked'], $check['ip'], $(if ($check['country']) { ", $($check['country'])" } else { '' })) } }
+        else { $rows += @{ K = 'Проверен'; V = 'ещё нет' } }
+        $webrtc = if ($s.Config['webrtc:ipv4']) { $s.Config['webrtc:ipv4'] } elseif ($s.Config['webrtc:ipv6']) { $s.Config['webrtc:ipv6'] } else { $null }
+        $rows += @{ K = 'WebRTC'; V = $(if ($webrtc) { "включён, адрес $webrtc" } else { 'включён, адрес не задан — проверьте прокси' }) }
+        if (-not $webrtc) { $tone = 'warn' }
+        $running = Test-TaskRunning "proxy:$name"
+        $btn = New-Button $(if ($running) { 'Проверяю…' } else { 'Проверить прокси' }) ([string][char]0xE9D9) { param($n) Start-ProxyCheck $n } $name 'BtnPrimary'
+        $btn.IsEnabled = -not $running
+        $btn.ToolTip = 'Адрес выхода через прокси, страна, пояс и координаты по базе GeoIP'
+        $btn.Margin = '0,0,8,0'
+        [void]$buttons.Children.Add($btn)
+        $edit = New-Button 'Изменить…' ([string][char]0xE70F) { param($n) Edit-IdentityProxy $n } $name
+        $edit.Margin = '0,0,8,0'
+        [void]$buttons.Children.Add($edit)
+        [void]$buttons.Children.Add((New-Button 'Убрать' ([string][char]0xE711) { param($n) Remove-IdentityProxyUi $n } $name 'BtnGhost'))
+    } else {
+        $rows += 'Нет: браузер ходит напрямую (или через VPN машины). WebRTC выключен.'
+        [void]$buttons.Children.Add((New-Button 'Задать прокси…' ([string][char]0xE710) { param($n) Edit-IdentityProxy $n } $name))
+    }
+    $rows += $buttons
+
+    $r = $script:ProxyResults[$name]
+    if ($r) {
+        $rows += New-Text ' ' 'DimBrush' 4
+        if (-not $r['ok']) {
+            $rows += New-Text ('Проверка не прошла: ' + $r['error']) 'ErrBrush' 12.5
+            $tone = 'err'
+        } else {
+            $d = $r['data']
+            $rows += @{ K = 'Выход'; V = ('{0} · {1} мс' -f $d['Ip'], $d['Ms']); Mono = $true }
+            if ($d['Geo']) {
+                $g = $d['Geo']
+                $rows += @{ K = 'Страна, пояс'; V = ('{0} · {1}' -f $g['country'], $g['timezone']) }
+                $rows += @{ K = 'Координаты'; V = ('{0}, {1}' -f $g['latitude'], $g['longitude']) }
+            } elseif ($d['GeoError']) { $rows += @{ K = 'GeoIP'; V = $d['GeoError'] } }
+            $diff = @($d['Diff'] | Where-Object { $_ })
+            if ($diff.Count) {
+                $rows += New-Text 'С личностью не сходится:' 'WarnBrush' 12.5
+                foreach ($line in $diff) { $rows += @{ NoLabel = $true; V = "· $line"; Mono = $true } }
+                $apply = New-Button 'Вписать в личность' ([string][char]0xE74E) { param($n) Start-ProxyApply $n } $name 'BtnPrimary'
+                $apply.ToolTip = 'Пояс, координаты и WebRTC-адрес — по выходу прокси. Язык не меняется.'
+                $apply.Margin = '0,6,0,0'
+                $apply.HorizontalAlignment = 'Left'
+                $rows += $apply
+                if ($tone -ne 'err') { $tone = 'warn' }
+            } else {
+                $rows += New-Text 'Пояс, координаты и WebRTC совпадают с выходом прокси.' 'OkBrush' 12.5
+            }
+        }
+    }
+    return New-Card 'Прокси' $rows $tone
+}
+
+function Start-ProxyCheck([string]$Name) {
+    $script:ProxyResults.Remove($Name)
+    if (Start-BackgroundTask "proxy:$Name" 'proxy-check' @{ name = $Name } 'Complete-ProxyCheck' $Name) {
+        Set-Status "Проверяю прокси «$Name»…"
+        if ($script:Current -and $script:Current.Name -eq $Name) { Show-Overview $script:Current }
+    }
+}
+
+function Complete-ProxyCheck($Result, $Name) {
+    $script:ProxyResults[$Name] = $Result
+    if ($Result['ok']) {
+        $d = $Result['data']
+        $diff = @($d['Diff'] | Where-Object { $_ }).Count
+        Set-Status ("Прокси «$Name»: выход $($d['Ip']), $($d['Ms']) мс" + $(if ($diff) { " · не сходится с личностью: $diff" } else { ' · всё совпадает' })) $(if ($diff) { 'warn' } else { 'ok' })
+    } else { Set-Status "Прокси «$Name» не прошёл проверку: $($Result['error'])" 'err' }
+}
+
+function Start-ProxyApply([string]$Name) {
+    $r = $script:ProxyResults[$Name]
+    if (-not $r -or -not $r['ok']) { return }
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
+    $saved = Set-IdentityFromProxyCheck $Name ([pscustomobject]@{ Ip = $r['data']['Ip']; IPv6 = [bool]$r['data']['IPv6']; Geo = $r['data']['Geo'] })
+    if (-not $saved.Saved) { Set-Status ('Не записано: ' + ($saved.Summary.Errors -join '; ')) 'err'; return }
+    $script:ProxyResults.Remove($Name)
+    Import-Summaries $Name
+    Set-Status "«$Name»: пояс, координаты и WebRTC взяты по выходу прокси" 'ok'
+}
+
+function Edit-IdentityProxy([string]$Name) {
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
+    $s = Get-ProfileSummary (Get-IdentityPath $Name)
+    $current = ''
+    if ($s.Proxy) {
+        $current = '{0}://' -f $s.Proxy.Scheme
+        if ($s.Proxy.Username) { $current += [uri]::EscapeDataString($s.Proxy.Username) + ':' + [uri]::EscapeDataString($s.Proxy.Password) + '@' }
+        $current += $(if ($s.Proxy.Host -match ':') { "[$($s.Proxy.Host)]" } else { $s.Proxy.Host }) + ":$($s.Proxy.Port)"
+    }
+    $answer = Show-Dialog -Title "Прокси «$Name»" -WithInput -InputText $current -Buttons @('Сохранить', 'Отмена') `
+        -Message 'socks5://логин:пароль@хост:порт или http://логин:пароль@хост:порт. Без логина — просто socks5://хост:порт. После сохранения проверьте прокси: пояс и WebRTC возьмутся по его выходу.' `
+        -Validate { param($text) if (-not $text.Trim()) { return '' }; try { [void](ConvertTo-ProxySpec $text.Trim()); return $null } catch { return $_.Exception.Message } }
+    if ($answer.Index -ne 0) { return }
+    $saved = Set-IdentityProxy $Name $answer.Text
+    if (-not $saved.Saved) { Set-Status ('Не записано: ' + ($saved.Summary.Errors -join '; ')) 'err'; return }
+    $script:ProxyResults.Remove($Name)
+    Import-Summaries $Name
+    Set-Status "«$Name»: прокси сохранён — проверьте его кнопкой «Проверить прокси»" 'ok'
+}
+
+function Remove-IdentityProxyUi([string]$Name) {
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
+    $answer = Show-Dialog -Title "Убрать прокси у «$Name»?" -Buttons @('Убрать', 'Отмена') -Danger `
+        -Message 'Браузер этой личности пойдёт напрямую (или через VPN машины), WebRTC выключится. Пояс, координаты и webrtc:ipv4 в личности останутся — поправьте их сами, если нужно.'
+    if ($answer.Index -ne 0) { return }
+    $saved = Set-IdentityProxy $Name ''
+    if (-not $saved.Saved) { Set-Status ('Не записано: ' + ($saved.Summary.Errors -join '; ')) 'err'; return }
+    $script:ProxyResults.Remove($Name)
+    Import-Summaries $Name
+    Set-Status "«$Name»: прокси убран" 'ok'
+}
+
+# ---- новая личность через camoucore -----------------------------------
+
+$script:GenMode = 'preset'
+$script:CamouLast = $null   # итог последней генерации
+
+function Set-GenMode([string]$Mode) {
+    $ui = $script:Ui
+    $script:GenMode = $Mode
+    $camou = $Mode -eq 'camou'
+    $ui.GenCamouFields.Visibility = if ($camou) { 'Visible' } else { 'Collapsed' }
+    $ui.GenPresetFields.Visibility = if ($camou) { 'Collapsed' } else { 'Visible' }
+    $ui.GenCamouScroll.Visibility = if ($camou) { 'Visible' } else { 'Collapsed' }
+    $ui.GenTabs.Visibility = if ($camou) { 'Collapsed' } else { 'Visible' }
+    $ui.GenModeHint.Text = if ($camou) {
+        'fpgen рисует типичного пользователя страны выхода прокси (железо, экран, языки), camoucore достраивает согласованную личность. Пояс, координаты и WebRTC — по адресу выхода.'
+    } else { 'Язык, часовой пояс, гео и prefs берутся из базы, железо — экран, ядра, GPU, голоса — из пресета.' }
+    $prev = $script:GenLoading; $script:GenLoading = $true
+    try { $ui.GenModeCamou.IsChecked = $camou; $ui.GenModePreset.IsChecked = -not $camou } finally { $script:GenLoading = $prev }
+    if ($camou) { Show-CamouPanel }
+    Update-GenCreateState
+}
+
+# Ошибки формы camoucore: @{ Proxy; Country }; $null в поле — годится.
+function Test-CamouForm {
+    $ui = $script:Ui
+    $res = @{ Proxy = $null; Country = $null }
+    $text = $ui.GenProxy.Text.Trim()
+    if ($text) { try { [void](ConvertTo-ProxySpec $text) } catch { $res.Proxy = $_.Exception.Message } }
+    $c = $ui.GenCountry.Text.Trim()
+    if ($c -and $c -notmatch '^[A-Za-z]{2}$') { $res.Country = 'Две латинские буквы кода страны: ID, KZ, DE…' }
+    if (-not $text -and -not $c) { $res.Country = 'Без прокси укажите страну — для кого рисовать.' }
+    return $res
+}
+
+function Show-CamouPanel {
+    $ui = $script:Ui
+    $panel = $ui.GenCamouPanel
+    $panel.Children.Clear()
+    if (-not (Test-RuntimeReady)) {
+        $rows = @('Генератор — портативный Python с camoucore в runtime\ проекта (~250 МБ на диске, качается один раз, общий для VM и хоста).')
+        $running = Test-TaskRunning 'runtime'
+        if ($running) { $rows += New-Text ('Ставлю… ' + (Get-TaskLastLine 'runtime')) 'DimBrush' 12 }
+        $b = New-Button $(if ($running) { 'Ставится…' } else { 'Установить генератор' }) ([string][char]0xE896) { Start-RuntimeInstall } $null 'BtnPrimary'
+        $b.IsEnabled = -not $running; $b.HorizontalAlignment = 'Left'; $b.Margin = '0,8,0,0'
+        $rows += $b
+        [void]$panel.Children.Add((New-Card 'Генератор не установлен' $rows 'warn'))
+    }
+    if (Test-TaskRunning 'generate') {
+        $t = $script:Tasks['generate']
+        $sec = [int]((Get-Date) - $t.Started).TotalSeconds
+        [void]$panel.Children.Add((New-Card "Рисую «$($t.Context)» · $sec с" @((Get-TaskLastLine 'generate'), 'Обычно 20–60 секунд: camoucore один раз открывает движок без подмены, чтобы узнать, на какой видеокарте он рисует.')))
+    }
+    $last = $script:CamouLast
+    if ($last) {
+        if (-not $last['ok']) {
+            $rows = @($last['error'])
+            $log = New-Button 'Журнал' ([string][char]0xE8A5) { param($p) Open-TaskLog $p } $last['log'] 'BtnGhost'
+            $log.HorizontalAlignment = 'Left'
+            $rows += $log
+            [void]$panel.Children.Add((New-Card 'Не получилось' $rows 'err'))
+        } else {
+            $d = $last['data']
+            $rows = @()
+            $rows += @{ K = 'Личность'; V = "identities\$($d['name']).json" }
+            if ($d['ip']) { $rows += @{ K = 'Выход прокси'; V = "$($d['ip']) · $($d['country'])" } }
+            elseif ($d['country']) { $rows += @{ K = 'Страна'; V = $d['country'] } }
+            $rows += @{ K = 'Система'; V = $d['os'] }
+            $rows += @{ K = 'Экран'; V = $d['screen'] }
+            $rows += @{ K = 'Видеокарта'; V = $d['gpu'] }
+            $rows += @{ K = 'Языки'; V = $d['langs'] }
+            $rows += @{ K = 'Пояс'; V = $d['tz'] }
+            $open = New-Button 'Открыть личность' ([string][char]0xE8A7) { param($n) Open-Identity $n } $d['name'] 'BtnPrimary'
+            $open.HorizontalAlignment = 'Left'; $open.Margin = '0,8,0,0'
+            $rows += $open
+            $tone = if (@($d['errors']).Count) { 'err' } else { 'ok' }
+            [void]$panel.Children.Add((New-Card $(if ($d['saved']) { 'Создана' } else { 'Не записана: есть ошибки' }) $rows $tone))
+            $notes = @(@($d['errors']) + @($d['warnings']) + @($d['problems']) | Where-Object { $_ })
+            if ($notes.Count) { [void]$panel.Children.Add((New-Card "Замечания · $($notes.Count)" @($notes | ForEach-Object { "· $_" }) 'warn')) }
+        }
+    }
+    $how = @(
+        '1. Через прокси узнаётся адрес выхода, по базе GeoIP — страна, пояс и координаты.',
+        '2. fpgen (модель реального трафика Scrapfly) рисует пользователя Firefox этой страны на выбранной ОС: экран, ядра, языки.',
+        '3. camoucore достраивает остальное: WebGL под экран и видеокарту, шрифты, голоса, устройства, правила согласованности.',
+        '4. Личность записывается в identities\ вместе с прокси; запускается обычным образом.',
+        'Видеокарта: на машине той же ОС camoucore заявляет настоящую (на чём рисует движок); если она другая или программная, как в VM, canvas отдаёт шум, как в LibreWolf. Личность лучше создавать на той машине, где она будет жить.'
+    )
+    [void]$panel.Children.Add((New-Card 'Как рисуется личность' $how))
+}
+
+function Start-CamouGenerate {
+    $ui = $script:Ui
+    $name = $ui.GenName.Text.Trim()
+    $proxy = $ui.GenProxy.Text.Trim()
+    $req = [ordered]@{
+        name = $name; os = (Get-ComboTag $ui.GenCamouOs)
+        proxy = $(if ($proxy) { $proxy } else { $null })
+        country = $ui.GenCountry.Text.Trim().ToUpper(); preset = $false
+    }
+    $script:CamouLast = $null
+    if (Start-BackgroundTask 'generate' 'generate' $req 'Complete-CamouGenerate' $name) {
+        Set-Status "Рисую личность «$name»…"
+        Show-CamouPanel; Update-GenCreateState
+    }
+}
+
+function Complete-CamouGenerate($Result, $Name) {
+    $script:CamouLast = $Result
+    if ($Result['ok'] -and $Result['data']['saved']) {
+        Import-Summaries
+        $script:Ui.GenProxy.Text = ''
+        $script:Ui.GenCountry.Text = ''
+        $next = Get-GenSuggestedName $Name
+        $prev = $script:GenLoading; $script:GenLoading = $true
+        try { $script:Ui.GenName.Text = $next } finally { $script:GenLoading = $prev }
+        $script:GenNameAuto = $next
+        Set-Status "Создана «$Name»: $($Result['data']['os']), $($Result['data']['screen']), $($Result['data']['langs']), $($Result['data']['tz'])" 'ok'
+    } elseif ($Result['ok']) {
+        Set-Status "«$Name» не записана: есть ошибки" 'err'
+    } else { Set-Status "«$Name» не создана: $($Result['error'])" 'err' }
+    if ($script:Ui.PageGenerate.Visibility -eq 'Visible') { Show-CamouPanel; Update-GenCreateState }
+}
+
+function Start-RuntimeInstall {
+    if (Start-BackgroundTask 'runtime' 'runtime' @{ args = @() } 'Complete-RuntimeInstall' $null) {
+        Set-Status 'Ставлю генератор (портативный Python с camoucore)…'
+    }
+}
+
+function Complete-RuntimeInstall($Result, $Context) {
+    if ($Result['ok']) { Set-Status 'Генератор установлен' 'ok' }
+    else { Set-Status "Генератор не установлен: $($Result['error'])" 'err' }
+    if ($script:Ui.PageGenerate.Visibility -eq 'Visible') { Show-CamouPanel; Update-GenCreateState }
+    if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
+}
+
+# ---- движок ------------------------------------------------------------
+
+$script:Releases = $null       # релизы с GitHub (после «Релизы на GitHub»)
+$script:ReleasesError = $null
+
+function Get-EngineArchiveDir { Join-Path $EngineRoot 'archive' }
+
+function Get-ArchivePartSize([string]$Version) {
+    $part = Get-ChildItem (Get-EngineArchiveDir) -Filter "camoufox-$Version-win.*.zip.part" -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($part) { return $part.Length }
+    return 0
+}
+
+function Show-EnginePage {
+    $ui = $script:Ui
+    $panel = $ui.EnginePanel
+    $panel.Children.Clear()
+    $inv = @(Get-EngineInventory)
+    $busyEngine = @($script:Tasks.Keys | Where-Object { $_ -like 'engine*' })
+
+    # Установленные версии.
+    $installed = @($inv | Where-Object { $_.Installed })
+    $cards = @()
+    if (-not $installed.Count) { $cards += New-Card 'Движок не установлен' @('Нажмите «Релизы на GitHub» и поставьте последнюю версию.') 'warn' }
+    foreach ($e in $installed) {
+        $rows = @()
+        $rows += @{ K = 'Папка'; V = "engine\$($e.Version)" }
+        $rows += @{ K = 'Правки'; V = $(if ($e.Overrides) { 'наложены' } else { 'не наложены' }) }
+        $rows += @{ K = 'Архив'; V = $(if ($e.Zip) { '{0} ({1})' -f $e.Zip.Name, (Format-Size $e.Zip.Length) } else { 'нет — скачайте «Только в архив», чтобы была копия' }) }
+        $wrap = New-Object System.Windows.Controls.WrapPanel
+        $wrap.Margin = '0,8,0,0'
+        if (-not $e.Active) {
+            $b = New-Button 'Сделать основным' ([string][char]0xE73E) { param($v) Set-ActiveEngineUi $v } $e.Version 'BtnPrimary'
+            $b.Margin = '0,0,8,0'; [void]$wrap.Children.Add($b)
+        }
+        $apply = New-Button 'Наложить правки' ([string][char]0xE90F) { param($v) Start-EngineTask "engine-apply:$v" @('-Apply', '-Engine', $v) "Правки на $v" } $e.Version
+        $apply.Margin = '0,0,8,0'; $apply.IsEnabled = -not $busyEngine.Count
+        $apply.ToolTip = 'Заново собрать camoufox.cfg и policies.json из стоковых и engine-overrides\'
+        [void]$wrap.Children.Add($apply)
+        if (-not $e.Active) {
+            $del = New-Button 'Удалить' ([string][char]0xE74D) { param($v) Remove-EngineUi $v } $e.Version 'BtnGhost'
+            $del.IsEnabled = -not $busyEngine.Count
+            [void]$wrap.Children.Add($del)
+        }
+        $rows += $wrap
+        $title = if ($e.Active) { "Camoufox $($e.Version) · основной" } else { "Camoufox $($e.Version)" }
+        $cards += New-Card $title $rows $(if ($e.Active) { 'ok' } elseif (-not $e.Overrides) { 'warn' } else { '' })
+    }
+    $head = New-Text 'Установлено' 'TextBrush' 13.5 -Bold
+    $head.Margin = '0,0,0,8'
+    [void]$panel.Children.Add($head)
+    [void]$panel.Children.Add((New-CardColumns $cards))
+
+    # Только в архиве.
+    $archived = @($inv | Where-Object { -not $_.Installed })
+    if ($archived.Count) {
+        $rows = @()
+        foreach ($a in $archived) {
+            $g = New-Object System.Windows.Controls.DockPanel
+            $g.Margin = '0,2,0,4'
+            $b = New-Button 'Поставить из архива' ([string][char]0xE896) { param($z) Start-EngineTask "engine-install" @('-ZipPath', $z) 'Установка из архива' } $a.Zip.FullName
+            $b.IsEnabled = -not $busyEngine.Count
+            [System.Windows.Controls.DockPanel]::SetDock($b, 'Right')
+            [void]$g.Children.Add($b)
+            [void]$g.Children.Add((New-Text ('{0} · {1}' -f $a.Version, (Format-Size $a.Zip.Length)) 'TextBrush' 13))
+            $rows += $g
+        }
+        [void]$panel.Children.Add((New-Card 'В архиве, не установлены' $rows))
+    }
+
+    # Идущая задача движка.
+    foreach ($k in $busyEngine) {
+        $t = $script:Tasks[$k]
+        $rows = @()
+        $line = Get-TaskLastLine $k
+        if ($t.Context -and $t.Context.Size) {
+            $done = Get-ArchivePartSize $t.Context.Version
+            if ($done -gt 0) { $rows += ('Скачано {0:N0} из {1:N0} МБ ({2:P0})' -f ($done / 1MB), ($t.Context.Size / 1MB), ($done / $t.Context.Size)) }
+        }
+        if ($line) { $rows += New-Text $line 'DimBrush' 12 }
+        $stop = New-Button 'Остановить' ([string][char]0xE71A) { param($key) Stop-BackgroundTask $key } $k
+        $stop.HorizontalAlignment = 'Left'; $stop.Margin = '0,8,0,0'
+        $stop.ToolTip = 'Скачанное не пропадёт: в следующий раз curl докачает с места остановки'
+        $rows += $stop
+        $title = if ($t.Context -and $t.Context.Title) { $t.Context.Title } else { 'Идёт' }
+        [void]$panel.Children.Add((New-Card "$title · $([int]((Get-Date) - $t.Started).TotalMinutes) мин" $rows 'warn'))
+    }
+
+    # Релизы на GitHub.
+    $head2 = New-Text 'Релизы на GitHub' 'TextBrush' 13.5 -Bold
+    $head2.Margin = '0,10,0,8'
+    [void]$panel.Children.Add($head2)
+    if (Test-TaskRunning 'releases') { [void]$panel.Children.Add((New-Card '' @('Спрашиваю GitHub…'))) }
+    elseif ($script:ReleasesError) { [void]$panel.Children.Add((New-Card 'GitHub не ответил' @($script:ReleasesError) 'err')) }
+    elseif (-not $script:Releases) { [void]$panel.Children.Add((New-Card '' @('Нажмите «Релизы на GitHub» вверху.'))) }
+    else {
+        $rows = @()
+        foreach ($r in @($script:Releases | Select-Object -First 12)) {
+            $v = $r['version']
+            $have = $inv | Where-Object { $_.Version -eq $v } | Select-Object -First 1
+            $part = Get-ArchivePartSize $v
+            $state = if ($have -and $have.Installed) { 'стоит' } elseif ($have) { 'в архиве' } elseif ($part) { 'начат: {0:P0}' -f ($part / [double]$r['size']) } else { '' }
+            $g = New-Object System.Windows.Controls.DockPanel
+            $g.Margin = '0,2,0,4'
+            $btns = New-Object System.Windows.Controls.StackPanel
+            $btns.Orientation = 'Horizontal'
+            [System.Windows.Controls.DockPanel]::SetDock($btns, 'Right')
+            $ctx = @{ Version = $v; Size = [long]$r['size'] }
+            if (-not ($have -and $have.Installed)) {
+                $b1 = New-Button $(if ($have) { 'Поставить' } else { 'Скачать и поставить' }) ([string][char]0xE896) { param($c) Start-EngineTask 'engine-install' @('-Version', $c.Version) "Установка $($c.Version)" $c } $ctx
+                $b1.IsEnabled = -not $busyEngine.Count; $b1.Margin = '0,0,6,0'
+                [void]$btns.Children.Add($b1)
+            }
+            if (-not $have) {
+                $b2 = New-Button 'Только в архив' ([string][char]0xE8B7) { param($c) Start-EngineTask 'engine-archive' @('-Version', $c.Version, '-ArchiveOnly') "В архив $($c.Version)" $c } $ctx 'BtnGhost'
+                $b2.IsEnabled = -not $busyEngine.Count
+                $b2.ToolTip = 'Скачать и проверить SHA256, но не ставить: резервная копия'
+                [void]$btns.Children.Add($b2)
+            }
+            [void]$g.Children.Add($btns)
+            $text = '{0}   {1:yyyy-MM-dd}   {2:N0} МБ{3}{4}' -f $v, [datetime]$r['published'], ([long]$r['size'] / 1MB), $(if ($r['pre']) { '   пререлиз' } else { '' }), $(if ($state) { "   · $state" } else { '' })
+            $t = New-Text $text $(if ($state -eq 'стоит') { 'DimBrush' } else { 'TextBrush' }) 13 -Mono
+            $t.VerticalAlignment = 'Center'
+            [void]$g.Children.Add($t)
+            $rows += $g
+        }
+        [void]$panel.Children.Add((New-Card '' $rows))
+    }
+
+    # Генератор.
+    $head3 = New-Text 'Генератор личностей (camoucore)' 'TextBrush' 13.5 -Bold
+    $head3.Margin = '0,10,0,8'
+    [void]$panel.Children.Add($head3)
+    $rows = @()
+    if (Test-RuntimeReady) {
+        $stamp = Join-Path $Root 'runtime\runtime.json'
+        $info = $null
+        try { $info = Get-Content $stamp -Raw -Encoding UTF8 | ConvertFrom-Json } catch { }
+        $rows += @{ K = 'Python'; V = $(if ($info) { $info.python } else { 'есть' }) }
+        $rows += @{ K = 'camoucore'; V = $(if ($info) { $info.camoucore } else { Get-RuntimeCamoucoreVersion }) }
+        $rows += @{ K = 'Папка'; V = (Join-Path $Root 'runtime') }
+    } else { $rows += 'Не установлен: нужен для «Новая личность → По прокси» и «Проверить прокси» (страна, пояс).' }
+    $running = Test-TaskRunning 'runtime'
+    if ($running) { $rows += New-Text (Get-TaskLastLine 'runtime') 'DimBrush' 12 }
+    $b = New-Button $(if ($running) { 'Ставится…' } elseif (Test-RuntimeReady) { 'Проверить и достроить' } else { 'Установить' }) ([string][char]0xE896) { Start-RuntimeInstall } $null
+    $b.IsEnabled = -not $running; $b.HorizontalAlignment = 'Left'; $b.Margin = '0,8,0,0'
+    $rows += $b
+    [void]$panel.Children.Add((New-Card '' $rows $(if (Test-RuntimeReady) { '' } else { 'warn' })))
+}
+
+function Start-EngineTask([string]$Key, [string[]]$Arguments, [string]$Title, $Context) {
+    if (@($script:Tasks.Keys | Where-Object { $_ -like 'engine*' }).Count) { Set-Status 'С движком уже идёт работа' 'warn'; return }
+    $ctx = if ($Context) { $Context.Clone() } else { @{} }
+    $ctx.Title = $Title
+    if (Start-BackgroundTask $Key 'engine' @{ args = $Arguments } 'Complete-EngineTask' $ctx) { Set-Status "$Title…"; Show-EnginePage }
+}
+
+function Complete-EngineTask($Result, $Context) {
+    if ($Result['ok']) { Set-Status "$($Context.Title): готово" 'ok' }
+    else {
+        Set-Status "$($Context.Title): $($Result['error'])" 'err'
+        $script:EngineLastLog = $Result['log']
+    }
+    Update-EngineState
+    if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
+}
+
+# Движок поменялся (поставлен, переключён): перечитать exe, схему и личности.
+function Update-EngineState {
+    Initialize-CamoufoxEngine $Exe
+    $ui = $script:Ui
+    $version = Get-EngineVersion
+    if (Test-Path -LiteralPath $ExePath -PathType Leaf) {
+        $ui.EngineText.Text = if ($version) { "движок $version" } else { 'движок найден' }
+        $ui.EngineText.Foreground = Get-Brush 'DimBrush'
+    } else {
+        $ui.EngineText.Text = 'движок не найден'
+        $ui.EngineText.Foreground = Get-Brush 'ErrBrush'
+    }
+    $ui.EngineText.ToolTip = $ExePath
+    $problem = Get-EngineProblem
+    if ($problem) { $ui.EngineText.Text += ' · правки!'; $ui.EngineText.Foreground = Get-Brush 'WarnBrush'; $ui.EngineText.ToolTip = $problem }
+    Import-Summaries $(if ($script:Current) { $script:Current.Name } else { '' })
+}
+
+function Set-ActiveEngineUi([string]$Version) {
+    if ($Exe) { Set-Status 'Окно открыто с ключом -Exe: основной движок не меняется' 'warn'; return }
+    Set-ActiveEngine $Version
+    Update-EngineState
+    Show-EnginePage
+    Set-Status "Основной движок: $Version. Уже открытые браузеры работают на прежнем до перезапуска" 'ok'
+}
+
+function Remove-EngineUi([string]$Version) {
+    $dir = Join-Path $EngineRoot $Version
+    $zip = @(Get-EngineInventory | Where-Object { $_.Version -eq $Version -and $_.Zip })
+    $note = if ($zip.Count) { 'Архив в engine\archive\ останется — поставить заново можно без интернета.' } else { 'Архива этой версии нет: вернуть можно только скачав заново.' }
+    $answer = Show-Dialog -Title "Удалить Camoufox $Version?" -Buttons @('Удалить', 'Отмена') -Danger `
+        -Message "Папка engine\$Version будет удалена насовсем (не в корзину). Профили браузеров и личности не трогаются. $note"
+    if ($answer.Index -ne 0) { return }
+    try { Remove-Item -LiteralPath $dir -Recurse -Force } catch { Set-Status "Не удалено: $($_.Exception.Message) (браузер с этой версией открыт?)" 'err'; return }
+    Show-EnginePage
+    Set-Status "Camoufox $Version удалён" 'ok'
+}
+
+function Start-ReleasesFetch {
+    $script:ReleasesError = $null
+    if (Start-BackgroundTask 'releases' 'releases' @{} 'Complete-ReleasesFetch' $null) { Show-EnginePage }
+}
+
+function Complete-ReleasesFetch($Result, $Context) {
+    if ($Result['ok']) { $script:Releases = @($Result['data']); Set-Status "Релизов на GitHub: $(@($Result['data']).Count)" }
+    else { $script:ReleasesError = $Result['error']; Set-Status "GitHub: $($Result['error'])" 'err' }
+    if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
+}
+
+function Save-WindowPng([string]$Path) {
+    $element = $script:Ui.RootBorder
+    $bitmap = New-Object System.Windows.Media.Imaging.RenderTargetBitmap(
+        [int]$element.ActualWidth, [int]$element.ActualHeight, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32)
+    $bitmap.Render($element)
+    $encoder = New-Object System.Windows.Media.Imaging.PngBitmapEncoder
+    $encoder.Frames.Add([System.Windows.Media.Imaging.BitmapFrame]::Create($bitmap))
+    $stream = [IO.File]::Create($Path)
+    try { $encoder.Save($stream) } finally { $stream.Dispose() }
+}
+
+# ---- окно -------------------------------------------------------------
+
+try {
+    Initialize-CamoufoxEngine $Exe
+
+    $xaml = [IO.File]::ReadAllText((Join-Path $PSScriptRoot 'gui\main.xaml'), [Text.Encoding]::UTF8)
+    $script:Window = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $script:Ui = @{}
+    foreach ($match in [regex]::Matches($xaml, '\bx:Name="(\w+)"')) {
+        $element = $script:Window.FindName($match.Groups[1].Value)
+        if ($element) { $script:Ui[$match.Groups[1].Value] = $element }
+    }
+    $ui = $script:Ui
+    $window = $script:Window
+
+    # Иконка (launcher\gui\camoufox.ico, все размеры; без неё — из движка) и шапка:
+    # версия движка, схема, режим отрисовки.
+    $iconSet = $false
+    if (Test-Path -LiteralPath $LauncherIcon -PathType Leaf) {
+        try {
+            $decoder = New-Object System.Windows.Media.Imaging.IconBitmapDecoder((New-Object Uri $LauncherIcon),
+                [System.Windows.Media.Imaging.BitmapCreateOptions]::None, [System.Windows.Media.Imaging.BitmapCacheOption]::OnLoad)
+            $window.Icon = $decoder.Frames[0]
+            $small = @($decoder.Frames | Where-Object { $_.PixelWidth -ge 32 } | Sort-Object PixelWidth)
+            $ui.AppIcon.Source = if ($small.Count) { $small[0] } else { $decoder.Frames[0] }
+            $iconSet = $true
+        } catch { }
+    }
+    if (Test-Path -LiteralPath $ExePath -PathType Leaf) {
+        if (-not $iconSet) {
+            try {
+                $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($ExePath)
+                $source = [System.Windows.Interop.Imaging]::CreateBitmapSourceFromHIcon($icon.Handle,
+                    [System.Windows.Int32Rect]::Empty, [System.Windows.Media.Imaging.BitmapSizeOptions]::FromEmptyOptions())
+                $window.Icon = $source
+                $ui.AppIcon.Source = $source
+            } catch { }
+        }
+        $version = Get-EngineVersion
+        $ui.EngineText.Text = if ($version) { "движок $version" } else { 'движок найден' }
+        $ui.EngineText.ToolTip = $ExePath
+    } else {
+        $ui.EngineText.Text = 'движок не найден'
+        $ui.EngineText.Foreground = Get-Brush 'ErrBrush'
+        $ui.EngineText.ToolTip = "Нет $ExePath. Положите релиз в engine\<версия>\ или укажите путь в engine\current.txt."
+    }
+    $right = @(if ($Properties) { 'схема ключей: есть' } else { 'схема ключей: нет' })
+    if ($vmGpu) { $right += 'VM: отрисовка на GPU' }
+    $ui.StatusRight.Text = $right -join ' · '
+    $ui.FooterText.Text = $Root
+    Set-Status 'Готово'
+
+    # Рамка окна: свои кнопки, при развороте окно выходит за экран на ширину рамки.
+    $ui.BtnMin.Add_Click({ $script:Window.WindowState = 'Minimized' })
+    $ui.BtnMax.Add_Click({
+        $script:Window.WindowState = if ($script:Window.WindowState -eq 'Maximized') { 'Normal' } else { 'Maximized' }
+    })
+    $ui.BtnClose.Add_Click({ $script:Window.Close() })
+    $window.Add_StateChanged({
+        $max = $script:Window.WindowState -eq 'Maximized'
+        $script:Ui.RootBorder.BorderThickness = if ($max) { '0' } else { '1' }
+        $script:Ui.RootBorder.Margin = if ($max) { '7' } else { '0' }
+        $script:Ui.BtnMax.Content = if ($max) { [string][char]0xE923 } else { [string][char]0xE922 }
+        $script:Ui.BtnMax.ToolTip = if ($max) { 'Восстановить' } else { 'Развернуть' }
+    })
+
+    $ui.NavIdentities.Add_Checked({ Invoke-Safe { Show-Page 'identities' } })
+    $ui.NavValidate.Add_Checked({ Invoke-Safe { Show-Page 'validate' } })
+    $ui.NavGenerate.Add_Checked({ Invoke-Safe { Show-Page 'generate' } })
+    $ui.NavPresets.Add_Checked({ Invoke-Safe { Show-Page 'presets' } })
+    $ui.BtnNew.Add_Click({ Invoke-Safe { Open-Generator '' '' '' } })
+    $ui.BtnWindowShortcut.Add_Click({ Invoke-Safe { New-CurrentWindowShortcut } })
+
+    # Новая личность: любое изменение формы — новый предпросмотр через 0,25 с.
+    $script:GenTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:GenTimer.Interval = [TimeSpan]::FromMilliseconds(250)
+    $script:GenTimer.Add_Tick({ Invoke-Safe { Update-GenPreview } })
+    $ui.GenBase.Add_SelectionChanged({
+        if ($script:GenLoading) { return }
+        Invoke-Safe { Update-GenBaseOs; Update-GenFilters; Update-GenName; Request-GenPreview }
+    })
+    $ui.GenOs.Add_SelectionChanged({
+        if ($script:GenLoading) { return }
+        Invoke-Safe { $script:GenForced = ''; Update-GenFilters; Request-GenPreview }
+    })
+    foreach ($combo in $ui.GenCores, $ui.GenScreen, $ui.GenGpu) {
+        $combo.Add_SelectionChanged({
+            if ($script:GenLoading) { return }
+            Invoke-Safe { Update-GenPresets; Request-GenPreview }
+        })
+    }
+    $ui.GenPreset.Add_SelectionChanged({
+        if ($script:GenLoading) { return }
+        Invoke-Safe {
+            if ((Get-ComboTag $script:Ui.GenPreset) -ne $script:GenForced) { $script:GenForced = '' }
+            Update-GenPresets; Request-GenPreview
+        }
+    })
+    $ui.GenNoGpu.Add_Click({ Invoke-Safe { Request-GenPreview } })
+    $ui.GenSeed.Add_TextChanged({ if (-not $script:GenLoading) { Request-GenPreview } })
+    $ui.GenName.Add_TextChanged({ if (-not $script:GenLoading -and $script:GenReady) { Invoke-Safe { Update-GenCreateState } } })
+    $ui.GenSeedNew.Add_Click({ Invoke-Safe { $script:Ui.GenSeed.Text = [string](New-GenSeed) } })
+    $ui.GenCreate.Add_Click({ Invoke-Safe { Invoke-GenCreate } })
+
+    # Новая личность через camoucore: режим, прокси, ОС, страна.
+    Set-ComboItems $ui.GenCamouOs @(@{ Text = 'Windows'; Tag = 'windows' }, @{ Text = 'macOS'; Tag = 'macos' }, @{ Text = 'Linux'; Tag = 'linux' }) 'windows'
+    $ui.GenCamouOs.ToolTip = 'Личность на другой ОС, чем у машины, отдаёт шум в canvas и рисует текст как хост: лучше та же ОС'
+    $ui.GenModeCamou.Add_Checked({ if (-not $script:GenLoading) { Invoke-Safe { Set-GenMode 'camou' } } })
+    $ui.GenModePreset.Add_Checked({ if (-not $script:GenLoading) { Invoke-Safe { Set-GenMode 'preset' } } })
+    $ui.GenProxy.Add_TextChanged({ if ($script:GenMode -eq 'camou') { Invoke-Safe { Update-GenCreateState } } })
+    $ui.GenCountry.Add_TextChanged({ if ($script:GenMode -eq 'camou') { Invoke-Safe { Update-GenCreateState } } })
+
+    # Движок.
+    $ui.NavEngine.Add_Checked({ Invoke-Safe { Show-Page 'engine' } })
+    $ui.BtnEngineReleases.Add_Click({ Invoke-Safe { Start-ReleasesFetch } })
+    $ui.BtnEngineArchive.Add_Click({ Invoke-Safe {
+        $dir = Get-EngineArchiveDir
+        [void][IO.Directory]::CreateDirectory($dir)
+        Start-Process explorer.exe -ArgumentList ('"' + $dir + '"')
+    } })
+
+    # Фоновые задачи: раз в 0,4 с журнал и итог.
+    $script:TaskTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:TaskTimer.Interval = [TimeSpan]::FromMilliseconds(400)
+    $script:TaskTimer.Add_Tick({ Invoke-Safe { Update-BackgroundTasks } })
+    $script:TaskTimer.Start()
+    # Загрузка движка в архив и проценты: раз в 2 с, пока раздел открыт.
+    $script:EngineTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:EngineTimer.Interval = [TimeSpan]::FromSeconds(2)
+    $script:EngineTimer.Add_Tick({
+        if ($script:Ui.PageEngine.Visibility -eq 'Visible' -and @($script:Tasks.Keys | Where-Object { $_ -like 'engine*' }).Count) { Invoke-Safe { Show-EnginePage } }
+        if ($script:Ui.PageGenerate.Visibility -eq 'Visible' -and (Test-TaskRunning 'generate')) { Invoke-Safe { Show-CamouPanel } }
+    })
+    $script:EngineTimer.Start()
+
+    # Пресеты железа.
+    Set-ComboItems $ui.PresetOs @($PresetOsKeys | ForEach-Object { @{ Text = $_; Tag = $_ } }) 'windows'
+    $ui.PresetOs.Add_SelectionChanged({ if (-not $script:PresetLoading -and -not $script:GenLoading) { Invoke-Safe { Update-PresetList } } })
+    $ui.PresetSearch.Add_TextChanged({
+        $script:Ui.PresetSearchHint.Visibility = if ($script:Ui.PresetSearch.Text) { 'Collapsed' } else { 'Visible' }
+        if (-not $script:PresetLoading) { Invoke-Safe { Update-PresetList } }
+    })
+    $ui.PresetOnlyOwn.Add_Click({ Invoke-Safe { Update-PresetList } })
+    $ui.PresetOnlyExcluded.Add_Click({ Invoke-Safe { Update-PresetList } })
+    $ui.PresetList.Add_SelectionChanged({ if (-not $script:PresetLoading) { Invoke-Safe { Show-PresetDetail } } })
+    $ui.PresetList.Add_MouseDoubleClick({
+        param($sender, $e)
+        $row = $script:Ui.PresetList.SelectedItem
+        if ($row -and $e.OriginalSource -isnot [System.Windows.Controls.Primitives.ScrollBar]) { Invoke-Safe { Open-Generator '' $row.Item.Os $row.Item.Id } }
+    })
+    # Галочка «в жребии» в строке: Checked/Unchecked всплывают до списка. При заполнении
+    # списка привязка тоже их вызывает — тогда состояние уже совпадает и ничего не делается.
+    $poolHandler = [System.Windows.RoutedEventHandler]{
+        param($sender, $e)
+        $box = $e.OriginalSource
+        if ($script:PresetLoading -or $box -isnot [System.Windows.Controls.CheckBox] -or $box.Tag -ne 'pool' -or -not $box.DataContext) { return }
+        $item = $box.DataContext.Item
+        $exclude = -not [bool]$box.IsChecked
+        if ($exclude -ne $item.Excluded) { Invoke-Safe { Switch-PresetExcluded $item $exclude } }
+    }
+    $ui.PresetList.AddHandler([System.Windows.Controls.Primitives.ToggleButton]::CheckedEvent, $poolHandler)
+    $ui.PresetList.AddHandler([System.Windows.Controls.Primitives.ToggleButton]::UncheckedEvent, $poolHandler)
+    $ui.BtnPresetAdd.Add_Click({ Invoke-Safe { Add-OwnPreset } })
+    $ui.BtnPresetFromIdentity.Add_Click({ Invoke-Safe { Show-IdentityPicker $script:Ui.BtnPresetFromIdentity } })
+    $ui.IdList.Add_SelectionChanged({
+        if ($script:Updating -or $script:Prompting) { return }
+        Invoke-Safe {
+            $selected = $script:Ui.IdList.SelectedItem
+            if ((Test-EditorDirty) -and (-not $selected -or $selected.Name -cne $script:EditorName)) {
+                $script:Prompting = $true
+                try { Confirm-LeaveEditor } finally { $script:Prompting = $false }
+                if (-not $script:LeaveOk) {
+                    # Остаёмся на личности с правкой. Возвращаем выбор после того, как
+                    # ListBox закончит обработку стрелки или щелчка: иначе он сам выберет
+                    # строку заново и вопрос появится ещё раз.
+                    $script:Prompting = $true
+                    [void]$script:Window.Dispatcher.BeginInvoke([Action]{
+                        try { Restore-EditorSelection } finally { $script:Prompting = $false }
+                    }, [System.Windows.Threading.DispatcherPriority]::Background)
+                    return
+                }
+            }
+            Show-Selected
+        }
+    })
+    # Звезда в строке списка: переключает избранное, не меняя выбор.
+    $ui.IdList.Add_PreviewMouseLeftButtonDown({
+        param($sender, $e)
+        $source = $e.OriginalSource
+        if ($source -is [System.Windows.Controls.TextBlock] -and $source.Tag -eq 'star' -and $source.DataContext) {
+            $e.Handled = $true
+            $name = $source.DataContext.Name
+            Invoke-Safe { Switch-Favorite $name }
+        }
+    })
+    $ui.IdList.Add_PreviewMouseRightButtonUp({
+        param($sender, $e)
+        $node = $e.OriginalSource
+        try {
+            while ($node -and $node -isnot [System.Windows.Controls.ListBoxItem]) {
+                $node = [System.Windows.Media.VisualTreeHelper]::GetParent($node)
+            }
+        } catch { $node = $null }
+        if ($node) {
+            $e.Handled = $true
+            $node.IsSelected = $true
+            if ($script:Ui.IdList.SelectedItem -eq $node.DataContext) { Invoke-Safe { Show-ActionsMenu $script:Ui.IdList -AtMouse } }
+        }
+    })
+    $ui.BtnFavorite.Add_Click({ Invoke-Safe { if ($script:Current) { Switch-Favorite $script:Current.Name } } })
+    $ui.BtnMore.Add_Click({ Invoke-Safe { Show-ActionsMenu $script:Ui.BtnMore } })
+    $ui.OnlyFavorites.Add_Click({ Invoke-Safe { Update-List } })
+
+    # Редактор JSON: проверка через 0,6 с после последней правки.
+    $script:CheckTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:CheckTimer.Interval = [TimeSpan]::FromMilliseconds(600)
+    $script:CheckTimer.Add_Tick({ Invoke-Safe { Invoke-EditorCheck } })
+    $ui.JsonText.Add_TextChanged({
+        if ($script:EditorLoading) { return }
+        Invoke-Safe { Update-EditorState }
+        $script:CheckTimer.Stop()
+        $script:CheckTimer.Start()
+    })
+    $ui.BtnSave.Add_Click({ Invoke-Safe { Save-Editor } })
+    $ui.BtnRevert.Add_Click({ Invoke-Safe { Undo-Editor } })
+    $ui.BtnFormat.Add_Click({ Invoke-Safe { Format-Editor } })
+    $window.Add_Closing({
+        param($sender, $e)
+        try {
+            if (Test-EditorDirty) {
+                Confirm-LeaveEditor
+                if (-not $script:LeaveOk) { $e.Cancel = $true; return }
+            }
+            # Задачи — отдельные процессы: без окна они доработают сами, но молча.
+            $busy = @($script:Tasks.Values | ForEach-Object { if ($_.Context -is [hashtable] -and $_.Context.Title) { $_.Context.Title } else { $_.Kind } })
+            if ($busy.Count) {
+                $answer = Show-Dialog -Title 'Идёт работа' -Buttons @('Остановить и закрыть', 'Пусть доделает', 'Не закрывать') `
+                    -Message ("Сейчас: $($busy -join ', '). Остановить — скачанное не пропадёт, curl потом докачает. «Пусть доделает» — окно закроется, задача доработает в фоне.")
+                if ($answer.Index -eq 0) { foreach ($k in @($script:Tasks.Keys)) { Stop-BackgroundTask $k } }
+                elseif ($answer.Index -ne 1) { $e.Cancel = $true }
+            }
+        } catch { }
+    })
+    $ui.IdList.Add_MouseDoubleClick({
+        param($sender, $e)
+        # Только двойной клик по строке, а не по полосе прокрутки или пустому месту.
+        $node = $e.OriginalSource
+        try {
+            while ($node -and $node -isnot [System.Windows.Controls.ListBoxItem]) {
+                $node = [System.Windows.Media.VisualTreeHelper]::GetParent($node)
+            }
+        } catch { $node = $null }
+        if ($node) { Invoke-Safe { Start-CurrentIdentity } }
+    })
+    $ui.IdList.Add_KeyDown({
+        param($sender, $e)
+        if ($e.Key -eq 'Return') { $e.Handled = $true; Invoke-Safe { Start-CurrentIdentity } }
+        elseif ($e.Key -eq 'F2') { $e.Handled = $true; Invoke-Safe { Rename-CurrentIdentity } }
+        elseif ($e.Key -eq 'Delete') { $e.Handled = $true; Invoke-Safe { Remove-CurrentIdentity } }
+        elseif ($e.Key -eq 'Apps') { $e.Handled = $true; Invoke-Safe { Show-ActionsMenu $script:Ui.BtnMore } }
+    })
+    $ui.Tabs.Add_SelectionChanged({
+        param($sender, $e)
+        if ($e.OriginalSource -eq $script:Ui.Tabs) { Invoke-Safe { Show-CurrentTab } }
+    })
+    $ui.SearchBox.Add_TextChanged({
+        $script:Ui.SearchHint.Visibility = if ($script:Ui.SearchBox.Text) { 'Collapsed' } else { 'Visible' }
+        Invoke-Safe { Update-List }
+    })
+    $ui.OnlyIssues.Add_Click({ Invoke-Safe { Update-List } })
+    $ui.BtnRefresh.Add_Click({ Invoke-Safe { Import-Summaries; Set-Status 'Личности перечитаны' } })
+    $ui.BtnLaunch.Add_Click({ Invoke-Safe { Start-CurrentIdentity } })
+    $ui.BtnValidate.Add_Click({ Invoke-Safe { Invoke-ValidateAll } })
+    $ui.StrictBox.Add_Click({ Invoke-Safe { Invoke-ValidateAll } })
+    $window.Add_PreviewKeyDown({
+        param($sender, $e)
+        if ($e.Key -eq 'F5') { $e.Handled = $true; Invoke-Safe { Import-Summaries; Set-Status 'Личности перечитаны' } }
+        elseif ($e.Key -eq 'F' -and [System.Windows.Input.Keyboard]::Modifiers -eq 'Control') {
+            $e.Handled = $true
+            if ($script:Ui.PagePresets.Visibility -eq 'Visible') { [void]$script:Ui.PresetSearch.Focus() }
+            else {
+                $script:Ui.NavIdentities.IsChecked = $true
+                [void]$script:Ui.SearchBox.Focus()
+            }
+        }
+        elseif ($e.Key -eq 'N' -and [System.Windows.Input.Keyboard]::Modifiers -eq 'Control') {
+            $e.Handled = $true
+            Invoke-Safe { Open-Generator '' '' '' }
+        }
+        elseif ($e.Key -eq 'F9' -and $script:Ui.PageGenerate.Visibility -eq 'Visible') {
+            $e.Handled = $true
+            if ($script:Ui.GenSeed.IsEnabled) { $script:Ui.GenSeed.Text = [string](New-GenSeed) }
+        }
+        elseif ($e.Key -eq 'Return' -and [System.Windows.Input.Keyboard]::Modifiers -eq 'Control' -and $script:Ui.PageGenerate.Visibility -eq 'Visible') {
+            $e.Handled = $true
+            Invoke-Safe { Invoke-GenCreate }
+        }
+        elseif ($e.Key -eq 'S' -and [System.Windows.Input.Keyboard]::Modifiers -eq 'Control') {
+            $e.Handled = $true
+            if (Test-EditorDirty) { Invoke-Safe { Save-Editor } }
+        }
+    })
+
+    # Раз в 2 секунды: изменились ли файлы личностей и какие браузеры запущены.
+    $script:Timer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:Timer.Interval = [TimeSpan]::FromSeconds(2)
+    $script:Timer.Add_Tick({ Invoke-Safe { Invoke-Tick } })
+
+    $initial = if ($Select) { $Select } else { Get-LastProfile }
+    Import-Summaries $initial
+    $ui.Tabs.SelectedIndex = $Tab
+    if ($Page -eq 'validate') { $ui.NavValidate.IsChecked = $true }
+    elseif ($Page -eq 'generate') { $ui.NavGenerate.IsChecked = $true }
+    elseif ($Page -eq 'presets') { $ui.NavPresets.IsChecked = $true }
+    elseif ($Page -eq 'engine') { $ui.NavEngine.IsChecked = $true }
+    # Новая личность: по прокси, если генератор стоит, иначе из пресета.
+    $mode = if ($StartGenMode) { $StartGenMode } elseif (Test-RuntimeReady) { 'camou' } else { 'preset' }
+    Set-GenMode $mode
+    $problem = Get-EngineProblem
+    if ($problem -and (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+        $ui.EngineText.Text += ' · правки!'; $ui.EngineText.Foreground = Get-Brush 'WarnBrush'; $ui.EngineText.ToolTip = $problem
+    }
+    if (-not $Screenshot) {
+        $window.Add_ContentRendered({
+            [void]$script:Ui.IdList.Focus()
+            $script:Timer.Start()
+            Invoke-Safe { Initialize-Launcher }
+        })
+    } else {
+        $script:ShotPath = [IO.Path]::GetFullPath($Screenshot)
+        $window.Add_ContentRendered({
+            $script:ShotTimer = New-Object System.Windows.Threading.DispatcherTimer
+            $script:ShotTimer.Interval = [TimeSpan]::FromMilliseconds(800)
+            $script:ShotTimer.Add_Tick({
+                $script:ShotTimer.Stop()
+                try { Save-WindowPng $script:ShotPath } finally { $script:Window.Close() }
+            })
+            $script:ShotTimer.Start()
+        })
+    }
+    [void]$window.ShowDialog()
+} catch {
+    $message = $_.Exception.Message
+    if ($_.InvocationInfo) { $message += "`n`n" + $_.InvocationInfo.PositionMessage }
+    if ($Screenshot) { [Console]::Error.WriteLine("ERROR: $message"); exit 1 }
+    Show-FatalError $message
+    exit 1
+}

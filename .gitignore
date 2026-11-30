@@ -1,0 +1,20 @@
+# Движок — релиз Camoufox как есть, большой и не наш
+/engine/*/
+# Указатель на движок у каждой машины свой
+/engine/current.txt
+# Сторонние расширения (распакованные релизы)
+/addons/*/
+# Личности: отпечатки и пароли прокси, только на машине (.gitkeep держит папку)
+/identities/*
+!/identities/.gitkeep
+# Свои пресеты (могут быть сняты со своих машин) и исключённые из жребия
+/presets/my-presets.json
+# Рабочие заметки для следующего чата
+/HANDOFF.md
+# Локальные разрешения Claude Code
+/.claude/settings.local.json
+# Запускатор без консоли, собирается из launcher\stub\Camoufox.cs при старте окна
+/Camoufox.exe
+/Camoufox.exe.old
+# Портативный Python с camoucore и данные генератора (install-runtime.cmd)
+/runtime/

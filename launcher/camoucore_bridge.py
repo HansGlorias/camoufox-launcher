@@ -1,0 +1,221 @@
+"""
+Мост от лаунчера к camoucore (официальному генератору личностей Camoufox).
+
+Запускается портативным Python из runtime\\python (install-runtime.cmd):
+
+    python camoucore_bridge.py <команда>   < запрос.json   > ответ.json
+
+Команды:
+    geo        {"ip": "1.2.3.4"} -> страна, пояс, координаты, язык по базе GeoIP
+    generate   {"exe": путь к camoufox.exe, "os": "windows", "ip": "1.2.3.4" | null,
+                "country": "ID" | null, "locale": "en-US,en" | null,
+                "preset": true | {...} | null}
+               -> {"config": {...}, "prefs": {...}, "warnings": [...], "info": {...}}
+
+Ответ — JSON в stdout (UTF-8). Ошибка — текст в stderr и код 1.
+
+generate — гибрид: fpgen рисует отпечаток «типичного пользователя» страны
+выхода прокси (условие location.country) вместе с его языками, остальное
+(согласованность, WebGL, шрифты, голоса, mediaDevices, seed'ы canvas/audio/
+шрифтов) достраивает launch_options() camoucore, как при своём запуске.
+Пояс, координаты и WebRTC-IP — из GeoIP по IP выхода. Браузер при этом не
+запускается для личности; camoucore лишь один раз открывает движок без
+подмены, чтобы узнать, на какой видеокарте он рисует (как и сам camoucore).
+"""
+
+import json
+import os
+import sys
+import warnings
+from pathlib import Path
+
+RUNTIME = Path(__file__).resolve().parent.parent / 'runtime'
+GEOIP_DIR = RUNTIME / 'data' / 'geoip'
+
+
+def _redirect_geoip() -> None:
+    """База GeoIP — в runtime\\data\\geoip (одна на VM и хост), а не в профиль пользователя."""
+    import camoucore.geolocation as geo
+
+    geo.GEOIP_DIR = GEOIP_DIR
+    geo.MMDB_DIR = GEOIP_DIR / 'mmdb'
+    geo.GEOIP_CONFIG = GEOIP_DIR / 'config.yml'
+
+
+# Предупреждения camoucore, которые для лаунчера значат другое или ничего.
+_WARNING_TEXTS = (
+    # Отпечаток рисует тот же fpgen, только с условием страны.
+    ('Passing your own fingerprint', None),
+    ('Canvas and WebGL readback return random data',
+     'canvas и WebGL отдают шум, как в LibreWolf: личность заявляет другую видеокарту, '
+     'чем та, на которой рисует эта машина (VM, программная отрисовка или другая ОС). '
+     'Сайты видят «Firefox с защитой от отпечатков». На хосте с настоящей видеокартой '
+     'и той же ОС этого не будет.'),
+)
+
+
+def _warning_texts(records) -> list:
+    seen, out = set(), []
+    for r in records:
+        text = f'{r.category.__name__}: {r.message}'
+        for needle, replacement in _WARNING_TEXTS:
+            if needle in str(r.message):
+                text = replacement
+                break
+        if text and text not in seen:
+            seen.add(text)
+            out.append(text)
+    return out
+
+
+def cmd_geo(req: dict) -> dict:
+    _redirect_geoip()
+    from camoucore.geolocation import get_geolocation
+
+    ip = str(req['ip']).strip()
+    g = get_geolocation(ip)
+    loc = g.locale
+    return {
+        'ip': ip,
+        'country': loc.region,
+        'timezone': g.timezone,
+        'latitude': g.latitude,
+        'longitude': g.longitude,
+        'accuracy': g.accuracy,
+        'locale': loc.as_string,
+        'config': g.as_config(),
+    }
+
+
+def _decode_config(env: dict) -> dict:
+    parts = []
+    i = 1
+    while f'CAMOU_CONFIG_{i}' in env:
+        parts.append(env[f'CAMOU_CONFIG_{i}'])
+        i += 1
+    return json.loads(''.join(parts)) if parts else {}
+
+
+def cmd_generate(req: dict) -> dict:
+    _redirect_geoip()
+    from camoucore.camoufox.fingerprints import generate_fingerprint
+    from camoucore.camoufox.utils import launch_options
+
+    exe = req['exe']
+    os_name = req.get('os') or 'windows'
+    ip = req.get('ip') or None
+    country = (req.get('country') or '').upper() or None
+    locale = req.get('locale') or None
+    preset = req.get('preset')
+    info = {'os': os_name, 'country': None, 'source': None, 'locale': None}
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        kwargs = dict(
+            executable_path=exe,
+            os=os_name,
+            headless=False,
+            # Предупреждения camoucore (LeakWarning) не глушим: они идут в отчёт.
+            i_know_what_im_doing=False,
+            # Расширения (uBlock Origin) ставит лаунчер сам, через профиль.
+            exclude_addons=_all_default_addons(),
+        )
+        if ip:
+            kwargs['geoip'] = ip
+        if preset:
+            kwargs['fingerprint_preset'] = preset
+            info['source'] = 'preset'
+        else:
+            fp = None
+            region = None
+            if country:
+                try:
+                    fp = generate_fingerprint(os=os_name, location={'country': country})
+                    info['country'] = country
+                    region = {'languages': fp.get('languages'), 'timeZone': (fp.get('intl') or {}).get('timeZone')}
+                except Exception as exc:  # мало данных по стране для Firefox на этой ОС
+                    region = _region_hint(country)
+                    note = 'языки и пояс — по всем браузерам страны' if region else 'регион не учтён'
+                    warnings.warn(f'fpgen: Firefox на {os_name} в {country} не встречается в данных ({type(exc).__name__}); железо — без страны, {note}')
+            if fp is None:
+                fp = generate_fingerprint(os=os_name)
+            kwargs['fingerprint'] = fp
+            info['source'] = 'fpgen'
+            # Языки типичного пользователя страны: fpgen рисует их вместе с остальным.
+            if not locale and region and region.get('languages'):
+                locale = [str(x) for x in region['languages'] if x]
+            # Без IP выхода пояс берётся у того же пользователя страны.
+            if not ip and region and region.get('timeZone'):
+                kwargs['config'] = {'timezone': str(region['timeZone'])}
+                info['timezone'] = str(region['timeZone'])
+        if locale:
+            kwargs['locale'] = locale
+            info['locale'] = locale if isinstance(locale, str) else ', '.join(locale)
+        opts = launch_options(**kwargs)
+
+    config = _decode_config(opts['env'])
+    config.pop('addons', None)
+    prefs = dict(opts.get('firefox_user_prefs') or {})
+    notes = _warning_texts(caught)
+
+    # Ключи, которых нет в схеме этого движка (properties.json рядом с exe),
+    # браузер всё равно не прочтёт: убираем и говорим об этом.
+    schema = Path(exe).parent / 'properties.json'
+    if schema.exists():
+        known = {e.get('property') for e in json.loads(schema.read_text(encoding='utf-8')) if isinstance(e, dict)}
+        unknown = sorted(k for k in config if k not in known)
+        for k in unknown:
+            config.pop(k)
+        if unknown:
+            notes.append(f'нет в схеме движка, убраны: {", ".join(unknown)}')
+    return {'config': config, 'prefs': prefs, 'warnings': notes, 'info': info}
+
+
+def _region_hint(country: str):
+    """Языки и пояс случайного пользователя страны по всем браузерам fpgen."""
+    from camoucore.fpgen_model import load_fpgen
+
+    try:
+        out = load_fpgen().Generator().generate(location={'country': country}, target=('languages', 'intl.timeZone'))
+    except Exception:
+        return None
+    tz = out.get('intl.timeZone') if 'intl.timeZone' in out else (out.get('intl') or {}).get('timeZone')
+    return {'languages': out.get('languages'), 'timeZone': tz}
+
+
+def _all_default_addons():
+    from camoucore.camoufox.addons import DefaultAddons
+
+    return list(DefaultAddons)
+
+
+COMMANDS = {'geo': cmd_geo, 'generate': cmd_generate}
+
+
+def main() -> int:
+    sys.stdout.reconfigure(encoding='utf-8')
+    sys.stderr.reconfigure(encoding='utf-8')
+    if len(sys.argv) != 2 or sys.argv[1] not in COMMANDS:
+        print(f'команды: {", ".join(COMMANDS)}', file=sys.stderr)
+        return 2
+    # Телеметрию camoucore (счётчики антиботов) не отправляем.
+    os.environ['CAMOUFOX_TELEMETRY'] = '0'
+    os.environ['DO_NOT_TRACK'] = '1'
+    # camoucore печатает сообщения и в stdout; ответ — только наш JSON.
+    real_stdout = sys.stdout
+    sys.stdout = sys.stderr
+    try:
+        req = json.loads(sys.stdin.buffer.read().decode('utf-8-sig') or '{}')
+        result = COMMANDS[sys.argv[1]](req)
+    except Exception as exc:
+        print(f'{type(exc).__name__}: {exc}', file=sys.stderr)
+        return 1
+    finally:
+        sys.stdout = real_stdout
+    real_stdout.write(json.dumps(result, ensure_ascii=False))
+    real_stdout.flush()
+    return 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

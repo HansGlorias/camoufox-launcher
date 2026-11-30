@@ -1,0 +1,54 @@
+{
+  "about": "Наши правки движка в виде списка изменений, а не копии файлов: launcher\\install-engine.ps1 берёт стоковые camoufox.cfg и distribution\\policies.json из релиза (их копии остаются рядом как *.stock) и применяет к ним этот список. Так новая версия движка не требует ручного переноса правок; если строка, которую мы правим, из стокового файла исчезла, скрипт об этом предупредит.",
+  "camoufox.cfg": {
+    "about": "drop: строки defaultPref/pref/lockPref с этими именами комментируются, остаётся значение Firefox по умолчанию. set: дописываются в конец файла (последнее значение побеждает).",
+    "drop": {
+      "devtools.debugger.remote-enabled": "Удалённая отладка: по умолчанию Firefox (выключена, с запросом). Для Playwright включить обратно.",
+      "devtools.debugger.prompt-connection": "То же: запрос на подключение отладчика остаётся.",
+      "browser.sessionstore.max_resumed_crashes": "Восстановление сессии: личность живёт долго, вкладки возвращаются после перезапуска.",
+      "browser.sessionstore.restore_on_demand": "Восстановленные вкладки грузятся, только когда их открываешь.",
+      "browser.sessionstore.restore_tabs_lazily": "То же.",
+      "browser.sessionstore.resume_from_crash": "Вкладки возвращаются и после падения.",
+      "browser.sessionstore.max_tabs_undo": "Закрытые вкладки можно вернуть (Ctrl+Shift+T). На bfcache это не влияло.",
+      "browser.sessionstore.max_windows_undo": "То же для окон.",
+      "browser.sessionstore.privacy_level": "Восстановленные вкладки сохраняют данные форм; страница этого не видит.",
+      "privacy.clearOnShutdown.openWindows": "Окна открываются заново при запуске.",
+      "browser.urlbar.suggest.history": "Подсказки адресной строки из своей истории: только локальные данные профиля, наружу ничего не уходит.",
+      "browser.urlbar.suggest.bookmark": "То же из закладок.",
+      "browser.urlbar.suggest.openpage": "То же из открытых вкладок.",
+      "browser.urlbar.autoFill": "Автодополнение адресов из своей истории.",
+      "browser.bookmarks.max_backups": "Резервные копии закладок долгоживущей личности.",
+      "signon.rememberSignons": "Пароли сохраняются (только в этом профиле, подставляются по клику).",
+      "signon.formlessCapture.enabled": "Пароли запоминаются и на страницах без <form>.",
+      "browser.formfill.enable": "История форм включена.",
+      "browser.cache.memory.enable": "Кэш в памяти: без него каждая картинка, скрипт и шрифт читались с диска; где лежит кэш, страница не видит.",
+      "dom.input_events.security.minNumTicks": "Задержка ввода как в Firefox: нулевая нужна только Juggler для мгновенных синтетических кликов.",
+      "dom.input_events.security.minTimeElapsedInMS": "То же.",
+      "dom.ipc.processPrelaunch.enabled": "Предзапуск процессов: у ручного запуска одна личность на весь браузер, переносить нечего.",
+      "dom.ipc.reportProcessHangs": "Монитор зависаний как в Firefox.",
+      "focusmanager.testmode": "Окно не «всегда в фокусе»: свёрнутое окно с фокусом видно странице (document.hasFocus) и у живых людей не бывает.",
+      "dom.max_script_run_time": "Окно «скрипт не отвечает» через 10 с, зависший скрипт можно остановить.",
+      "services.settings.server": "Remote Settings Firefox: обновления списков (блоклисты, сертификаты), как у обычного Firefox.",
+      "browser.safebrowsing.provider.mozilla.updateURL": "Списки защиты от отслеживания обновляются, как у обычного Firefox.",
+      "browser.safebrowsing.blockedURIs.enabled": "Safe Browsing как в Firefox: защита от фишинга и вредоносных загрузок при ручной работе.",
+      "browser.safebrowsing.downloads.enabled": "То же.",
+      "browser.safebrowsing.malware.enabled": "То же.",
+      "browser.safebrowsing.phishing.enabled": "То же.",
+      "extensions.blocklist.enabled": "Блоклист вредоносных расширений Mozilla."
+    },
+    "set": {
+      "browser.startup.page": {
+        "value": 3,
+        "why": "При запуске восстанавливать прошлую сессию."
+      }
+    }
+  },
+  "policies.json": {
+    "about": "remove: ключи policies из стокового файла, которые убираем. Затем поверх накладывается engine-overrides\\distribution\\policies.json: объекты сливаются, массивы и значения заменяются нашими.",
+    "remove": {
+      "DisableFormHistory": "История форм нужна для ручной работы.",
+      "PasswordManagerEnabled": "Менеджер паролей включён: пароли личности хранятся в её профиле.",
+      "OfferToSaveLogins": "Firefox предлагает сохранить пароль."
+    }
+  }
+}

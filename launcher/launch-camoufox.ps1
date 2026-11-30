@@ -1,0 +1,924 @@
+﻿#Requires -Version 5.1
+<#
+    Запускает Camoufox с сохранённой личностью.
+
+    Структура проекта (корень — папка над launcher\):
+      engine\<версия>\        движок (релиз Camoufox как есть); берётся самая новая версия,
+                              либо путь из engine\current.txt, либо -Exe
+      engine-overrides\       наши правки файлов движка (policies.json, camoufox.cfg)
+      identities\<имя>.json   личности
+      presets\                пресеты железа для -Generate
+      addons\<папка>\         расширения; ставятся в профиль браузера каждой личности
+      %LOCALAPPDATA%\Camoufox\Profiles\<имя>\   профиль браузера: куки, история, пароли, кэш
+
+    В тексте ниже «профиль» = личность. Личность — identities\<имя>.json:
+      {
+        "prefs":  { "webgl.enable-webgl2": true },
+        "config": { "webGl:parameters": { "3379": 16384 } }
+      }
+
+    "prefs" необязателен и уходит в CAMOU_PREFS, "config" — это CAMOU_CONFIG.
+
+    Режимы:
+      (без ключей)        запуск; без -Profile — интерактивное меню
+      -Menu               открыть меню (для launch-camoufox.cmd -Menu)
+      -List               таблица профилей
+      -Info -Profile x    подробности профиля
+      -Validate [-Profile x]  статическая проверка одного или всех профилей
+      -Validate -Strict       код 1 также при неполноте или замечаниях статической проверки
+      -Generate -Profile x -From y  клонировать профиль: личность из y, железо из случайного пресета
+      -Presets [-OS os]   пресеты железа: id, экран, ядра, GPU, участвует ли в жребии
+      -Edit -Profile x    открыть профиль в блокноте, затем проверить
+      -DryRun             напечатать итоговый конфиг и не запускать
+      -Wait               ждать закрытия браузера (код возврата = код браузера)
+      -TimeoutSec <N>     таймаут для -Wait в секундах (0 — без таймаута)
+      -Last               запустить последний использованный профиль
+      -Json               только JSON в stdout; ошибки и предупреждения — в stderr
+
+    Для -Generate:
+      -From <имя>         базовый профиль (регион/язык/GPU/таблицы берутся из него)
+      -OS <windows|macos|linux>  ОС пресета (по умолчанию — ОС базы)
+      -Seed <N>           seed жеребьёвки (0 — случайный)
+      -Cores <N[,N]>      жребий только среди пресетов с таким числом ядер
+      -Screen <ШxВ[,..]>  ... с таким экраном, например 1920x1080
+      -Gpu <vendor[,..]>  ... с такой видеокартой: intel, nvidia, amd, apple, software, other
+      -Preset <id>        конкретный пресет вместо жребия (id из -Presets)
+      -NoGpu              не подменять GPU: WebGL-строки пресета не берутся
+      -Force              перезаписать существующий профиль
+
+    Свои пресеты и исключённые из жребия — presets\my-presets.json (правится в окне, раздел «Пресеты»).
+
+    Аргументы после параметров уходят браузеру:
+      .\launch-camoufox.ps1 -Profile work -- -private-window https://example.com
+
+    camoufox.cmd в корне проекта без аргументов запускает последнюю личность (-Last);
+    меню профилей — .\launch-camoufox.ps1 без аргументов.
+
+    Логика (проверка, генерация, запуск) лежит в camoufox-core.ps1 и общая с окном
+    camoufox-gui.ps1 (camoufox-gui.cmd в корне). Здесь — ключи, текстовый вывод и TUI.
+#>
+[CmdletBinding()]
+param(
+    [string]$Profile,
+    [string]$Exe,
+    [switch]$List,
+    [switch]$Info,
+    [switch]$Validate,
+    [switch]$Strict,
+    [switch]$Generate,
+    [string]$From,
+    [ValidateSet('windows', 'macos', 'linux')][string]$OS,
+    [int]$Seed = 0,
+    [string[]]$Cores,
+    [string[]]$Screen,
+    [string[]]$Gpu,
+    [string]$Preset,
+    [switch]$NoGpu,
+    [switch]$Presets,
+    [switch]$Force,
+    [switch]$Edit,
+    [switch]$Menu,
+    [switch]$DryRun,
+    [switch]$Wait,
+    [int]$TimeoutSec = 0,
+    [switch]$Json,
+    [switch]$Last,
+    [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$BrowserArgs
+)
+
+# Camoufox.exe (ярлыки на рабочем столе) читает вывод без консоли и ждёт UTF-8,
+# иначе русские сообщения об ошибке придут в кодовой странице OEM.
+if ($env:CAMOUFOX_UTF8_OUTPUT) {
+    try { [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false) } catch { }
+}
+
+# Общие функции (проверка, генерация, запуск) — те же, что у окна camoufox-gui.ps1.
+. (Join-Path $PSScriptRoot 'camoufox-core.ps1')
+
+# ---- вид списка: общий для -List и TUI --------------------------------
+
+$script:TuiTheme = @{
+    Border = [ConsoleColor]::DarkGray
+    Title  = [ConsoleColor]::Cyan
+    Muted  = [ConsoleColor]::DarkGray
+    Text   = [ConsoleColor]::Gray
+    SelFg  = [ConsoleColor]::White
+    SelBg  = [ConsoleColor]::DarkCyan
+    Ok     = [ConsoleColor]::Green
+    Warn   = [ConsoleColor]::Yellow
+    Err    = [ConsoleColor]::Red
+    Empty  = [ConsoleColor]::DarkGray
+}
+$script:TuiBaseFg = $null
+$script:TuiBaseBg = $null
+# Ширины колонок списка и x колонки статуса — из одного места, чтобы правка
+# ширины не сдвигала цветной оверлей статуса.
+$script:TuiCol = @{ Name = 19; Lang = 10; Tz = 15; State = 9 }
+# x колонки статуса = левая рамка + ' ' + marker + #2 + имя + язык + пояс + разделители.
+$script:TuiStatusX = 1 + (1 + 1 + 2 + 1 + $script:TuiCol.Name + 1 + $script:TuiCol.Lang + 1 + $script:TuiCol.Tz + 1)
+
+function Format-Cell([string]$Text, [int]$Width, [switch]$Right) {
+    if ($null -eq $Text) { $Text = '' }
+    if ($Text.Length -gt $Width) { $Text = $Text.Substring(0, $Width - 1) + '…' }
+    if ($Right) { return $Text.PadLeft($Width) }
+    return $Text.PadRight($Width)
+}
+
+function Get-StateColor([string]$State) {
+    switch ($State) {
+        'ok'      { return $script:TuiTheme.Ok }
+        'partial' { return $script:TuiTheme.Warn }
+        'warn'    { return $script:TuiTheme.Warn }
+        'err'     { return $script:TuiTheme.Err }
+        default   { return $script:TuiTheme.Empty }
+    }
+}
+
+
+# Строка списка: ' ' + marker + #2 + имя19 + язык10 + пояс15 + статус9 + ' ' = 62.
+function Get-ListHeader {
+    return '  ' + (Format-Cell '#' 2 -Right) + ' ' + (Format-Cell 'ИМЯ' $script:TuiCol.Name) + ' ' +
+        (Format-Cell 'ЯЗЫК' $script:TuiCol.Lang) + ' ' + (Format-Cell 'ПОЯС' $script:TuiCol.Tz) + ' ' +
+        (Format-Cell 'СТАТУС' $script:TuiCol.State) + ' '
+}
+
+function Format-ListRow([int]$Index, [string]$Name, [string]$Lang, [string]$Tz, [string]$StateText, [switch]$Selected) {
+    $marker = if ($Selected) { '>' } else { ' ' }
+    return ' ' + $marker + (Format-Cell ([string]$Index) 2 -Right) + ' ' +
+        (Format-Cell $Name $script:TuiCol.Name) + ' ' + (Format-Cell $Lang $script:TuiCol.Lang) + ' ' +
+        (Format-Cell $Tz $script:TuiCol.Tz) + ' ' + (Format-Cell $StateText $script:TuiCol.State) + ' '
+}
+
+# Строки списка для обоих режимов: рамка, маркер, цвет статуса.
+function Draw-ListRows($List, [int]$Selected, [int]$Offset, [int]$Visible, [int]$Inner) {
+    $theme = $script:TuiTheme
+    $firstRow = 4
+    for ($i = 0; $i -lt $Visible; $i++) {
+        $y = $firstRow + $i
+        $idx = $Offset + $i
+        Write-At 0 $y '│' $theme.Border
+        if ($idx -lt $List.Count) {
+            $row = Format-ListRow ($idx + 1) $List[$idx].Name $List[$idx].LangTag $List[$idx].TimeZone $List[$idx].StateText -Selected:($idx -eq $Selected)
+            $fg = if ($idx -eq $Selected) { $theme.SelFg } else { $theme.Text }
+            $bg = if ($idx -eq $Selected) { $theme.SelBg } else { $null }
+            Write-At 1 $y $row $fg $bg
+            # статус остаётся цветным и на выбранной строке; фон строки сохраняется
+            Write-At $script:TuiStatusX $y (Format-Cell $List[$idx].StateText $script:TuiCol.State) (Get-StateColor $List[$idx].State) $bg
+        } else {
+            Write-At 1 $y (' ' * $Inner) $theme.Text
+        }
+        Write-At (1 + $Inner) $y '│' $theme.Border
+    }
+}
+
+function Show-ProfileTable($Summaries) {
+    $list = @($Summaries)
+    Write-Host ('┌' + ('─' * 62) + '┐')
+    Write-Host ('│' + (Get-ListHeader) + '│')
+    Write-Host ('├' + ('─' * 62) + '┤')
+    for ($i = 0; $i -lt $list.Count; $i++) {
+        $row = Format-ListRow ($i + 1) $list[$i].Name $list[$i].LangTag $list[$i].TimeZone $list[$i].StateText
+        Write-Host ('│' + $row + '│')
+    }
+    Write-Host ('└' + ('─' * 62) + '┘')
+}
+
+# ---- интерактивное меню ------------------------------------------------
+
+function Test-TuiAvailable {
+    if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { return $false }
+    if ($Host.Name -ne 'ConsoleHost') { return $false }
+    try {
+        if ([Console]::WindowWidth -lt 64 -or [Console]::WindowHeight -lt 18) { return $false }
+    } catch { return $false }
+    return $true
+}
+
+function Get-ConsoleSize {
+    try {
+        return [pscustomobject]@{ Width = [Console]::WindowWidth; Height = [Console]::WindowHeight }
+    } catch { return $null }
+}
+
+function Write-At([int]$X, [int]$Y, [string]$Text, $Fg, $Bg) {
+    try { $width = [Console]::WindowWidth; $height = [Console]::WindowHeight } catch { return }
+    if ($Y -lt 0 -or $Y -ge $height -or $X -ge $width) { return }
+    if ($null -eq $Text) { $Text = '' }
+    $max = $width - $X
+    if ($max -le 0) { return }
+    if ($Text.Length -gt $max) { $Text = $Text.Substring(0, $max) }
+    if ($null -eq $Fg) { $Fg = $script:TuiBaseFg }
+    if ($null -eq $Bg) { $Bg = $script:TuiBaseBg }
+    try { [Console]::SetCursorPosition($X, $Y) } catch { return }
+    [Console]::ForegroundColor = $Fg
+    [Console]::BackgroundColor = $Bg
+    [Console]::Write($Text)
+}
+
+function Get-MenuLayout([int]$Width = 0, [int]$Height = 0) {
+    if ($Width -le 0) { $Width = [Console]::WindowWidth }
+    if ($Height -le 0) { $Height = [Console]::WindowHeight }
+    $w = $Width
+    $h = $Height
+    $inner = 62
+    if ($w -ge 100 -and $h -ge 20) {
+        $visible = $h - 7
+        $bottom = 4 + $visible
+        return [pscustomobject]@{
+            Mode = 'wide'; Width = $w; Height = $h; ListInner = $inner
+            Details = [Math]::Max(30, $w - $inner - 3); VisibleRows = $visible
+            ToastY = $bottom + 1; FooterY = $bottom + 2
+        }
+    }
+    $visible = [Math]::Max(1, $h - 10)
+    $bottom = 4 + $visible
+    return [pscustomobject]@{
+        Mode = 'stack'; Width = $w; Height = $h; ListInner = $inner
+        Details = [Math]::Max(20, $w - 2); VisibleRows = $visible
+        ToastY = $bottom + 4; FooterY = $bottom + 5
+    }
+}
+
+function Draw-TooSmall($Size) {
+    $theme = $script:TuiTheme
+    Write-At 0 0 ' CAMOUFOX' $theme.Title
+    Write-At 0 2 ' Окно слишком маленькое для меню.' $theme.Warn
+    Write-At 0 3 (" Нужно не меньше 64x18, сейчас {0}x{1}." -f $Size.Width, $Size.Height) $theme.Text
+    Write-At 0 5 ' Увеличьте окно или нажмите q.' $theme.Muted
+}
+
+# Однострочный ввод внутри фрейма: Enter — коммит, Esc — отмена, Backspace — стереть.
+# $Validate(строка) возвращает $null (ok) или текст ошибки; ошибка рисуется красным inline.
+function Read-Inline([int]$X, [int]$Y, [int]$MaxLen, [string]$Prompt, [scriptblock]$Validate, [string]$Default) {
+    $theme = $script:TuiTheme
+    $buffer = [string]$Default
+    while ($true) {
+        $err = ''
+        if ($Validate) { $err = & $Validate $buffer }
+        $width = 0
+        try { $width = [Console]::WindowWidth } catch { return $null }
+        $field = $Prompt + $buffer
+        Write-At $X $Y (Format-Cell $field ($width - $X)) $theme.Text
+        if ($err) {
+            $errX = $X + $field.Length + 2
+            if ($errX -lt $width) { Write-At $errX $Y (Format-Cell $err ($width - $errX)) $theme.Err }
+        }
+        $key = [Console]::ReadKey($true)
+        switch ($key.Key.ToString()) {
+            'Enter'     { if (-not $err) { return $buffer } }
+            'Escape'    { return $null }
+            'Backspace' { if ($buffer.Length -gt 0) { $buffer = $buffer.Substring(0, $buffer.Length - 1) } }
+            default {
+                $c = $key.KeyChar
+                if ([char]::IsControl($c)) { continue }
+                if ($buffer.Length -lt $MaxLen) { $buffer += $c }
+            }
+        }
+    }
+}
+
+function Get-ProfileDetails($Summary, [int]$Width, [switch]$Compact) {
+    $theme = $script:TuiTheme
+    $lines = @()
+    if (-not $Summary.Config) {
+        $lines += [pscustomobject]@{ Text = (Format-Cell $Summary.Name $Width); Fg = (Get-StateColor $Summary.State) }
+        $lines += [pscustomobject]@{ Text = (Format-Cell ('Ошибка: ' + $Summary.Problem) $Width); Fg = $theme.Err }
+        return $lines
+    }
+
+    $coresValue = $Summary.Config['navigator.hardwareConcurrency']
+    $cores = if ($coresValue -is [int] -and $coresValue -gt 0) { Get-CoresText $coresValue } else { '' }
+
+    if ($Compact) {
+        $l1 = $Summary.Name
+        if ($Summary.OS -ne 'хост') { $l1 += ' · ' + $Summary.OS }
+        if ($Summary.LangTag -ne '—') { $l1 += ' · ' + $Summary.LangTag }
+        if ($Summary.TimeZone -ne '—') { $l1 += ' · ' + $Summary.TimeZone }
+        $l2 = @()
+        if ($Summary.Screen -ne 'хост') { $l2 += $Summary.Screen }
+        if ($cores) { $l2 += $cores }
+        $l2 += 'WebGL ' + $Summary.WebGlMode
+        $l2 += 'ключей ' + $Summary.Keys
+        $l3 = if ($Summary.Errors.Count) { '! ' + $Summary.Errors[0] }
+              elseif ($Summary.Missing.Count) { 'Полнота ' + $Summary.Groups + '/8 · нет: ' + ($Summary.Missing -join ', ') }
+              elseif ($Summary.WarnCount) { '! ' + $Summary.WarnCount + ' замечаний (i — подробно)' }
+              else { 'ok' }
+        $lines += [pscustomobject]@{ Text = (Format-Cell $l1 $Width); Fg = (Get-StateColor $Summary.State) }
+        $lines += [pscustomobject]@{ Text = (Format-Cell ($l2 -join ' · ') $Width); Fg = $theme.Text }
+        $lines += [pscustomobject]@{ Text = (Format-Cell $l3 $Width); Fg = $(if ($Summary.Errors.Count) { $theme.Err } elseif ($Summary.Missing.Count -or $Summary.WarnCount) { $theme.Warn } else { $theme.Ok }) }
+        return $lines
+    }
+
+    $head = $Summary.Name + '  ' + $Summary.StateText
+    $lines += [pscustomobject]@{ Text = (Format-Cell $head $Width); Fg = (Get-StateColor $Summary.State) }
+
+    $osParts = @($Summary.OS)
+    if ($Summary.Browser) { $osParts += $Summary.Browser }
+    $lines += [pscustomobject]@{ Text = (Format-Cell ('ОС      ' + ($osParts -join ' · ')) $Width); Fg = $theme.Text }
+
+    $langs = if ($Summary.LangList -and $Summary.LangList -ne $Summary.LangTag) { $Summary.LangList } else { $Summary.LangTag }
+    $lines += [pscustomobject]@{ Text = (Format-Cell ('Язык    ' + $langs) $Width); Fg = $theme.Text }
+    $lines += [pscustomobject]@{ Text = (Format-Cell ('Пояс    ' + $Summary.TimeZone) $Width); Fg = $theme.Text }
+
+    $hardware = @()
+    if ($Summary.Screen -ne 'хост') { $hardware += $Summary.Screen }
+    if ($cores) { $hardware += $cores }
+    $screenText = if ($hardware.Count) { $hardware -join ' · ' } else { '—' }
+    $lines += [pscustomobject]@{ Text = (Format-Cell ('Экран   ' + $screenText) $Width); Fg = $theme.Text }
+
+    $gpu = [string]$Summary.Config['webGl:renderer']
+    if (-not $gpu) { $gpu = [string]$Summary.Config['webGl:vendor'] }
+    if ($gpu) { $lines += [pscustomobject]@{ Text = (Format-Cell ('GPU     ' + $gpu) $Width); Fg = $theme.Text } }
+
+    $webgl2 = if ($Summary.WebGL2 -eq 'нет') { 'выкл' } else { 'вкл' }
+    $lines += [pscustomobject]@{ Text = (Format-Cell ('WebGL   ' + $Summary.WebGlMode + ' · WebGL2 ' + $webgl2) $Width); Fg = $theme.Text }
+
+    $full = 'Полнота ' + $Summary.Groups + '/8'
+    if ($Summary.Missing.Count) { $full += ' · нет: ' + ($Summary.Missing -join ', ') }
+    $lines += [pscustomobject]@{ Text = (Format-Cell $full $Width); Fg = $(if ($Summary.Missing.Count) { $theme.Warn } else { $theme.Text }) }
+
+    if ($Summary.WarnCount) {
+        $lines += [pscustomobject]@{ Text = (Format-Cell ('! ' + $Summary.Warnings[0]) $Width); Fg = $theme.Warn }
+    }
+    return $lines
+}
+
+function Draw-ProfileMenu($Summaries, [int]$Selected, [int]$Offset, $Layout, [string]$Toast) {
+    $theme = $script:TuiTheme
+    $list = @($Summaries)
+    $w = $Layout.Width
+    $h = $Layout.Height
+    $inner = $Layout.ListInner
+    $visible = $Layout.VisibleRows
+    $firstRow = 4
+    $bottom = $firstRow + $visible
+
+    Write-At 0 0 ' CAMOUFOX · запуск профиля' $theme.Title
+    $countText = "$($list.Count) профилей"
+    if (($countText.Length + 1) -lt $w) { Write-At ($w - $countText.Length) 0 $countText $theme.Muted }
+
+    if ($Layout.Mode -eq 'wide') {
+        $d = $Layout.Details
+        $detailWidth = $d - 2
+        $dx = $inner + 3
+        Write-At 0 1 ('┌' + ('─' * $inner) + '┬' + ('─' * $d) + '┐') $theme.Border
+        Write-At 0 2 ('│' + (Get-ListHeader) + '│') $theme.Border
+        Write-At 0 3 ('├' + ('─' * $inner) + '│') $theme.Border
+
+        $details = @(Get-ProfileDetails $list[$Selected] $detailWidth)
+        for ($i = 0; $i -lt ($bottom - 2); $i++) {
+            $y = 2 + $i
+            if ($i -lt $details.Count) { Write-At $dx $y $details[$i].Text $details[$i].Fg }
+            else { Write-At $dx $y (' ' * $detailWidth) $theme.Text }
+            $tail = $w - 1 - ($dx + $detailWidth)
+            if ($tail -gt 0) { Write-At ($dx + $detailWidth) $y (' ' * $tail) $theme.Text }
+            Write-At ($w - 1) $y '│' $theme.Border
+        }
+
+        Draw-ListRows $list $Selected $Offset $visible $inner
+        Write-At 0 $bottom ('└' + ('─' * $inner) + '┴' + ('─' * $d) + '┘') $theme.Border
+    } else {
+        Write-At 0 1 ('┌' + ('─' * $inner) + '┐') $theme.Border
+        Write-At 0 2 ('│' + (Get-ListHeader) + '│') $theme.Border
+        Write-At 0 3 ('├' + ('─' * $inner) + '┤') $theme.Border
+        Draw-ListRows $list $Selected $Offset $visible $inner
+        Write-At 0 $bottom ('└' + ('─' * $inner) + '┘') $theme.Border
+
+        $details = @(Get-ProfileDetails $list[$Selected] $Layout.Details -Compact)
+        for ($i = 0; $i -lt 3; $i++) {
+            $y = $bottom + 1 + $i
+            if ($i -lt $details.Count) { Write-At 0 $y (' ' + $details[$i].Text) $details[$i].Fg }
+            else { Write-At 0 $y (' ' * ($w - 1)) $theme.Text }
+        }
+    }
+
+    $toastY = $Layout.ToastY
+    if ($toastY -lt $h) {
+        if ($Toast) { Write-At 0 $toastY (Format-Cell $Toast ($w - 1)) $theme.Warn }
+        else { Write-At 0 $toastY (' ' * ($w - 1)) $theme.Text }
+    }
+    $footerY = $Layout.FooterY
+    if ($footerY -lt $h) {
+        Write-At 0 $footerY ' ↑↓/jk выбор · Enter запуск · c клон · i инфо · r обновить · q выход' $theme.Muted
+    }
+}
+
+function Show-ProfileMenu($Summaries) {
+    $list = @($Summaries)
+    if (-not $list.Count) { return $null }
+
+    $selected = -1
+    $last = Get-LastProfile
+    if ($last) {
+        for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i].Name -eq $last) { $selected = $i; break } }
+    }
+    if ($selected -lt 0 -and ($list.Name -contains 'default')) {
+        for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i].Name -eq 'default') { $selected = $i; break } }
+    }
+    if ($selected -lt 0 -and $list.Count) { $selected = 0 }
+
+    $offset = 0
+    $toast = ''
+    $toastDeadline = $null
+    $forceClear = $false
+    $lastWidth = 0
+    $lastHeight = 0
+    $baseFg = [Console]::ForegroundColor
+    $baseBg = [Console]::BackgroundColor
+    $script:TuiBaseFg = $baseFg
+    $script:TuiBaseBg = $baseBg
+    $origVisible = $null
+    try { $origVisible = [Console]::CursorVisible; [Console]::CursorVisible = $false } catch { }
+    try {
+        while ($true) {
+            $size = Get-ConsoleSize
+            if ($null -eq $size) { return $null }
+
+            # Очищаем только при смене размера (или после info/клона):
+            # перерисовка поверх изменившегося кадра оставляет старую рамку, а очистка каждый кадр мерцает.
+            if ($forceClear -or $size.Width -ne $lastWidth -or $size.Height -ne $lastHeight) {
+                try { Clear-Host } catch { return $null }
+                try { [Console]::CursorVisible = $false } catch { }
+                $forceClear = $false
+                $lastWidth = $size.Width
+                $lastHeight = $size.Height
+            }
+
+            $tooSmall = ($size.Width -lt 64 -or $size.Height -lt 18)
+            if ($tooSmall) {
+                Draw-TooSmall $size
+            } else {
+                $layout = Get-MenuLayout $size.Width $size.Height
+                $visible = $layout.VisibleRows
+                if ($selected -lt 0) { $selected = 0 }
+                if ($selected -ge $list.Count) { $selected = $list.Count - 1 }
+                if ($selected -lt $offset) { $offset = $selected }
+                if ($selected -ge $offset + $visible) { $offset = $selected - $visible + 1 }
+                if ($offset -lt 0) { $offset = 0 }
+                Draw-ProfileMenu $list $selected $offset $layout $toast
+            }
+
+            # Ждём клавишу, замечая ресайз и авто-сброс тоста.
+            $redraw = $false
+            while ($true) {
+                $hasKey = $false
+                try { $hasKey = [Console]::KeyAvailable } catch { return $null }
+                if ($hasKey) { break }
+                Start-Sleep -Milliseconds 100
+                $now = Get-ConsoleSize
+                if ($null -eq $now) { return $null }
+                if ($now.Width -ne $size.Width -or $now.Height -ne $size.Height) { $redraw = $true; break }
+                if ($toast -and $null -ne $toastDeadline -and [DateTime]::Now -ge $toastDeadline) {
+                    $toast = ''; $toastDeadline = $null; $redraw = $true; break
+                }
+            }
+            if ($redraw) { continue }
+
+            try { $key = [Console]::ReadKey($true) } catch { return $null }
+            $toast = ''
+            $toastDeadline = $null
+
+            if ($tooSmall) {
+                # В маленьком окне Enter не должен запускать профиль.
+                if ($key.Key.ToString() -eq 'Q' -or $key.Key.ToString() -eq 'Escape') { return $null }
+                continue
+            }
+
+            $layout = Get-MenuLayout $size.Width $size.Height
+            $promptY = $layout.ToastY
+
+            switch ($key.Key.ToString()) {
+                'UpArrow'   { $selected = ($selected - 1 + $list.Count) % $list.Count }
+                'K'         { $selected = ($selected - 1 + $list.Count) % $list.Count }
+                'DownArrow' { $selected = ($selected + 1) % $list.Count }
+                'J'         { $selected = ($selected + 1) % $list.Count }
+                'PageUp'    { $selected = [Math]::Max(0, $selected - $visible) }
+                'PageDown'  { $selected = [Math]::Min($list.Count - 1, $selected + $visible) }
+                'Home'      { $selected = 0 }
+                'End'       { $selected = $list.Count - 1 }
+                'Enter' {
+                    if ($list[$selected].State -eq 'err') { $toast = 'профиль с ошибками: ' + $list[$selected].Problem }
+                    else { return $list[$selected].Name }
+                }
+                'I' {
+                    Clear-Host
+                    Show-ProfileInfo (Join-Path $ProfilesDir ($list[$selected].Name + '.json'))
+                    [void][Console]::ReadKey($true)
+                    $forceClear = $true
+                }
+                'R' {
+                    $fresh = @(Get-ProfileSummaries)
+                    if (-not $fresh.Count) { $toast = 'в каталоге нет профилей' }
+                    else {
+                        $current = $list[$selected].Name
+                        $list = $fresh
+                        $selected = 0
+                        for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i].Name -eq $current) { $selected = $i; break } }
+                        $offset = 0
+                        $toast = 'обновлено'
+                    }
+                }
+                'C' {
+                    $baseName = $list[$selected].Name
+                    $validate = { param($v) if ($v -and !(Test-ProfileName $v)) { return "недопустимое имя: '$v'" } }
+                    $name = Read-Inline 1 $promptY 40 ("Имя клона из '$baseName': ") $validate ''
+                    if ($name) {
+                        $force = $false
+                        if (Test-Path (Join-Path $ProfilesDir ($name + '.json'))) {
+                            $ans = Read-Inline 1 $promptY 40 ("профиль '$name' существует, перезаписать? [y/N] ") $null ''
+                            if ($ans -match '^[yYдД]$') { $force = $true } else { $name = '' }
+                        }
+                        if ($name) {
+                            $result = New-CloneProfile -FromName $baseName -NewName $name -OsOverride '' -Seed 0 -Force:$force
+                            if ($result.Errors.Count) {
+                                $toast = $result.Errors[0]
+                            } else {
+                                $list = @(Get-ProfileSummaries)
+                                $selected = 0
+                                for ($i = 0; $i -lt $list.Count; $i++) { if ($list[$i].Name -eq $name) { $selected = $i; break } }
+                                $offset = 0
+                                $toast = "создан '$name'"
+                            }
+                        }
+                    }
+                    $forceClear = $true
+                }
+                'Q'      { return $null }
+                'Escape' { return $null }
+                default {
+                    if ([char]::IsDigit($key.KeyChar)) {
+                        $n = [int][string]$key.KeyChar
+                        if ($n -ge 1 -and $n -le $list.Count) { $selected = $n - 1 }
+                    }
+                }
+            }
+
+            if ($toast -and $null -eq $toastDeadline) { $toastDeadline = [DateTime]::Now.AddSeconds(3) }
+        }
+    } finally {
+        try { [Console]::ForegroundColor = $baseFg; [Console]::BackgroundColor = $baseBg } catch { }
+        try { if ($null -ne $origVisible) { [Console]::CursorVisible = $origVisible } } catch { }
+        try { Clear-Host } catch { }
+    }
+    return $null
+}
+
+function Show-ProfileInfo([string]$Path) {
+    if (-not (Test-Path $Path)) {
+        # Не Fail: сюда приходит TUI, а exit 1 убьёт весь лаунчер, а не экран.
+        Write-Host "Профиль не найден: $Path" -ForegroundColor Red
+        Write-Host ''
+        return
+    }
+    $s    = Get-ProfileSummary $Path
+    $file = Get-Item $Path -ErrorAction SilentlyContinue
+
+    Write-Host ''
+    Write-Host "Профиль  : $($s.Name)"
+    Write-Host "Файл     : $Path"
+    if ($s.BrowserProfileArgs.Count) { Write-Host ('Firefox  : ' + ($s.BrowserProfileArgs -join ' ')) }
+    $changed = if ($s.Changed) { $s.Changed } else { '—' }
+    $size = if ($file) { '{0:N1} КБ' -f ($file.Length / 1KB) } else { '—' }
+    Write-Host ('Изменён  : {0}, {1}' -f $changed, $size)
+    if (-not $s.Config) {
+        Write-Host "Ошибка   : $($s.Problem)" -ForegroundColor Red
+        Write-Host ''
+        return
+    }
+
+    $identity = @($s.OS)
+    if ($s.Browser) { $identity += $s.Browser }
+    if ($s.Locale)  { $identity += $s.Locale }
+    Write-Host "Личность : $($identity -join ' · ')"
+    Write-Host "Экран    : $($s.Screen)"
+
+    $renderer = [string]$s.Config['webGl:renderer']
+    $vendor   = [string]$s.Config['webGl:vendor']
+    if ($renderer) { Write-Host "GPU      : $renderer" }
+    elseif ($vendor) { Write-Host "GPU      : $vendor" }
+
+    $hardware = @()
+    if ($s.Config['navigator.hardwareConcurrency'] -is [int] -and $s.Config['navigator.hardwareConcurrency'] -gt 0) {
+        $hardware += (Get-CoresText $s.Config['navigator.hardwareConcurrency'])
+    }
+    if ($s.Config['timezone']) { $hardware += [string]$s.Config['timezone'] }
+    if ($hardware) { Write-Host "Железо   : $($hardware -join ' · ')" }
+
+    $webgl = @()
+    foreach ($prefix in 'webGl', 'webGl2') {
+        $extensions = @($s.Config["${prefix}:supportedExtensions"] | Where-Object { $_ }).Count
+        $parameters = if ($s.Config["${prefix}:parameters"]) { $s.Config["${prefix}:parameters"].Count } else { 0 }
+        $precision  = if ($s.Config["${prefix}:shaderPrecisionFormats"]) { $s.Config["${prefix}:shaderPrecisionFormats"].Count } else { 0 }
+        if ($extensions -or $parameters -or $precision) {
+            $label = if ($prefix -eq 'webGl') { 'WebGL1' } else { 'WebGL2' }
+            $webgl += "${label}: $extensions расш. / $parameters пар. / $precision precision"
+        }
+    }
+    $webglState = if ($s.WebGL2 -eq 'нет') { 'WebGL2 выключен (webgl.enable-webgl2=false)' } else { 'WebGL2 включён' }
+    if ($webgl.Count) {
+        Write-Host "WebGL    : $($webgl -join ' · '); $webglState"
+    } elseif ($renderer -or $vendor) {
+        Write-Host "WebGL    : только vendor/renderer, лимиты и расширения от хоста; $webglState"
+    } else {
+        Write-Host "WebGL    : не подменяется (значения хоста); $webglState"
+    }
+
+    $prefsText = @($s.Prefs.Keys | ForEach-Object {
+        $value = $s.Prefs[$_]
+        if ($value -is [bool]) { $value = if ($value) { 'true' } else { 'false' } }
+        "$_=$value"
+    }) -join ', '
+    Write-Host "Prefs    : $prefsText"
+    Write-Host "Ключи    : config $($s.Config.Count), prefs $($s.Prefs.Count)"
+    $full = "$($s.Groups)/8"
+    if ($s.Missing.Count) { $full += ' · нет: ' + ($s.Missing -join ', ') }
+    Write-Host "Полнота  : $full"
+    if ($s.MissingFields.Count) { Write-Host ('Заполнить: ' + ($s.MissingFields -join ', ')) }
+
+    if ($s.Errors.Count) {
+        Write-Host 'Проверка : ошибки' -ForegroundColor Red
+        $s.Errors | ForEach-Object { Write-Host "  - $_" -ForegroundColor Red }
+    } elseif ($s.StrictOk) {
+        Write-Host 'Проверка : ok' -ForegroundColor Green
+    } else {
+        Write-Host 'Проверка : файл читается; строгая проверка не пройдена' -ForegroundColor Yellow
+    }
+    $s.Warnings | ForEach-Object { Write-Host "  ! $_" -ForegroundColor Yellow }
+    Write-Host ''
+}
+
+function Read-ProfileChoice($Summaries) {
+    $list = @($Summaries)
+    if (-not $list) { Fail "в каталоге $ProfilesDir нет профилей (*.json)" }
+    if ($list.Count -eq 1) { return $list[0].Name }
+
+    $last = Get-LastProfile
+    if ($last -and ($list.Name -contains $last)) { $fallback = $last }
+    elseif ($list.Name -contains 'default') { $fallback = 'default' }
+    else { $fallback = $list[0].Name }
+
+    Show-ProfileTable $list
+    while ($true) {
+        $answer = (Read-Host "Профиль [1-$($list.Count)], 'i N' - подробности, Enter = $fallback").Trim()
+        if (-not $answer) { return $fallback }
+        if ($answer -match '^[iI]\s*(\d+)$') {
+            $n = [int]$Matches[1]
+            if ($n -ge 1 -and $n -le $list.Count) {
+                Show-ProfileInfo (Join-Path $ProfilesDir ($list[$n - 1].Name + '.json'))
+                continue
+            }
+        }
+        if ($answer -match '^\d+$' -and [int]$answer -ge 1 -and [int]$answer -le $list.Count) {
+            return $list[[int]$answer - 1].Name
+        }
+        if ($list.Name -contains $answer) { return $answer }
+        Write-Host 'Нет такого профиля (номер, имя или i N).' -ForegroundColor Yellow
+    }
+}
+
+function Select-Profile {
+    $summaries = @(Get-ProfileSummaries)
+    if (-not $summaries) { Fail "в каталоге $ProfilesDir нет профилей (*.json)" }
+    if ($summaries.Count -eq 1) { return $summaries[0].Name }
+    if (Test-TuiAvailable) { return Show-ProfileMenu $summaries }
+    return Read-ProfileChoice $summaries
+}
+
+Initialize-CamoufoxEngine $Exe
+if (-not $Exe) { $engineProblem = Get-EngineProblem; if ($engineProblem) { Warn $engineProblem } }
+
+if ($Strict -and (!$Validate -or $List)) { Fail 'используйте -Strict только с -Validate' }
+
+if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое имя профиля: '$Profile'" }
+
+# Порядок ниже фиксирован; при нескольких режимах честно предупреждаем, какой
+# из них выполнится, вместо молчаливого выбора.
+$modeNames = 'List', 'Presets', 'Validate', 'Generate', 'Edit', 'Info', 'Menu'
+$given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
+if ($given.Count -gt 1) {
+    Warn ("указано несколько режимов (" + ($given -join ', ') + "): выполняется " + $given[0])
+}
+
+if ($List) {
+    $summaries = @(Get-ProfileSummaries)
+    if (-not $summaries) { Fail "в каталоге $ProfilesDir нет профилей (*.json)" }
+    if ($Json) {
+        @($summaries | Select-Object Name, State, StateText, LangTag, TimeZone, OS, GPU,
+            Screen, WebGlMode, WebGL2, Groups, WarnCount, Missing, Problem, Readable, Complete, StrictOk) |
+            ConvertTo-Json -Depth 4
+        return
+    }
+    Show-ProfileTable $summaries
+    return
+}
+
+if ($Presets) {
+    $items = @(Get-PresetCatalog $OS)
+    if (-not $items) { Fail "нет пресетов: $PresetsFile" }
+    if ($Json) {
+        @($items | Select-Object Id, Os, Source, Label, Excluded, Screen, Cores, Gpu, GpuName, Voices) | ConvertTo-Json -Depth 3
+        return
+    }
+    foreach ($os in $PresetOsKeys) {
+        $group = @($items | Where-Object { $_.Os -eq $os })
+        if (-not $group) { continue }
+        $active = @($group | Where-Object { -not $_.Excluded }).Count
+        Write-Host ("{0}: {1} пресетов, в жребии {2}" -f $os, $group.Count, $active) -ForegroundColor Cyan
+        foreach ($p in $group) {
+            $mark = if ($p.Excluded) { '-' } else { ' ' }
+            $source = if ($p.Source -eq 'own') { 'свой' } else { '' }
+            $gpuText = if ($p.Gpu) { $GpuVendorNames[$p.Gpu] } else { '—' }
+            $line = '{0} {1}  {2,-10} {3,3} ядер  {4,-12} {5,-4} {6}' -f $mark, $p.Id, $p.Screen, $p.Cores, $gpuText, $source, $(if ($p.Label) { $p.Label } else { $p.GpuName })
+            Write-Host $line -ForegroundColor $(if ($p.Excluded) { 'DarkGray' } else { 'Gray' })
+        }
+    }
+    Write-Host '«-» — исключён из жребия; -Generate -Preset <id> берёт и исключённый.' -ForegroundColor DarkGray
+    return
+}
+
+if ($Validate) {
+    $paths = if ($Profile) { @(Join-Path $ProfilesDir ($Profile + '.json')) }
+             else { @(Get-ProfileNames | ForEach-Object { Join-Path $ProfilesDir ($_ + '.json') }) }
+    if (-not $paths) { Fail "в каталоге $ProfilesDir нет профилей" }
+    if (-not $Properties) {
+        Warn 'properties.json не найден (нет camoufox.exe рядом): ключи профиля не проверялись'
+    }
+    $failed = 0
+    $results = @()
+    foreach ($path in $paths) {
+        if (-not (Test-Path $path)) { Fail "профиль не найден: $path" }
+        $s = Get-ProfileSummary $path
+        $ok = if ($Strict) { $s.StrictOk } else { $s.Errors.Count -eq 0 }
+        if (!$ok) { $failed++ }
+        if ($Json) {
+            $results += [pscustomobject]@{
+                Name = $s.Name; Ok = $ok; StrictOk = $s.StrictOk; Readable = $s.Readable
+                Complete = $s.Complete; Groups = $s.Groups; Findings = $s.Findings; MissingFields = $s.MissingFields
+                Errors = $s.Errors; Warnings = $s.Warnings; Missing = $s.Missing
+            }
+            continue
+        }
+        if ($s.Errors.Count) {
+            Write-Host "FAIL $($s.Name): $($s.Errors[0])" -ForegroundColor Red
+            $s.Errors | Select-Object -Skip 1 | ForEach-Object { Write-Host "     - $_" -ForegroundColor Red }
+        } else {
+            $label = if ($ok) { 'OK' } else { 'FAIL (Strict)' }
+            $color = if ($s.StrictOk) { 'Green' } else { 'Yellow' }
+            Write-Host "$label   $($s.Name) · полнота $($s.Groups)/8" -ForegroundColor $color
+            if ($s.Missing.Count) {
+                Write-Host ('     ' + $s.StateText + ': нет: ' + ($s.Missing -join ', ')) -ForegroundColor Yellow
+                Write-Host ('     заполнить: ' + ($s.MissingFields -join ', '))
+            }
+        }
+        $s.Warnings | ForEach-Object { Write-Host "     ! $_" -ForegroundColor Yellow }
+    }
+    if ($Json) {
+        $results | ConvertTo-Json -Depth 4
+        if ($failed) { exit 1 }
+        return
+    }
+    if ($failed) { exit 1 }
+    return
+}
+
+if ($Generate) {
+    # Списки через запятую: powershell -File (camoufox.cmd) передаёт «8,12» одной строкой.
+    $split = { param($values) @($values | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ }) }
+    $coreList = @(& $split $Cores)
+    foreach ($c in $coreList) { if ($c -notmatch '^\d+$') { Fail "-Cores: нужно число ядер, а не '$c'" } }
+    $screenList = @(& $split $Screen | ForEach-Object { $_ -replace '[×X*]', 'x' })
+    foreach ($s in $screenList) { if ($s -notmatch '^\d+x\d+$') { Fail "-Screen: нужно ШxВ, например 1920x1080, а не '$s'" } }
+    $gpuList = @(& $split $Gpu | ForEach-Object { $_.ToLowerInvariant() })
+    foreach ($g in $gpuList) { if (-not $GpuVendorNames.Contains($g)) { Fail ("-Gpu: '$g' — нужно одно из: " + (@($GpuVendorNames.Keys) -join ', ')) } }
+    $filter = @{ Cores = @($coreList | ForEach-Object { [int]$_ }); Screen = $screenList; Gpu = $gpuList }
+    $result = New-CloneProfile -FromName $From -NewName $Profile -OsOverride $OS -Seed $Seed -Force:$Force `
+        -Filter $filter -PresetId $Preset -NoGpu:$NoGpu
+    if ($Json) {
+        [pscustomobject]@{
+            Name = $result.Name; OsKey = $result.OsKey; PresetId = $result.PresetId; Ok = ($result.Errors.Count -eq 0)
+            Errors = $result.Errors; Warnings = $result.Warnings
+        } | ConvertTo-Json -Depth 4
+        if ($result.Errors.Count) { exit 1 }
+        return
+    }
+    if ($result.Errors.Count) { Fail ($result.Errors -join "`n") }
+    $result.Warnings | ForEach-Object { Warn $_ }
+    Write-Host "создан профиль '$($result.Name)' (ОС $($result.OsKey), железо из пресета $($result.PresetId)) из '$From'"
+    Show-ProfileInfo (Join-Path $ProfilesDir ($result.Name + '.json'))
+    return
+}
+
+if ($Edit) {
+    if (-not $Profile) { Fail 'укажите -Profile <имя> (список: -List)' }
+    $path = Join-Path $ProfilesDir ($Profile + '.json')
+    if (-not (Test-Path $path)) { Fail "профиль не найден: $path" }
+    & notepad.exe $path
+    if (-not [Console]::IsInputRedirected) {
+        [void](Read-Host 'Нажмите Enter после сохранения файла')
+    }
+    Show-ProfileInfo $path
+    return
+}
+
+if ($Info) {
+    if (-not $Profile) { Fail 'укажите -Profile <имя> (список: -List)' }
+    $infoPath = Join-Path $ProfilesDir ($Profile + '.json')
+    if (-not (Test-Path $infoPath)) { Fail "профиль не найден: $infoPath" }
+    if ($Json) {
+        $s = Get-ProfileSummary $infoPath
+        $s | Select-Object Name, State, StateText, LangTag, Locale, LangList, TimeZone,
+            OS, Browser, GPU, Screen, WebGlMode, WebGL2, Groups, Missing, WarnCount,
+            Keys, Changed, Problem, Errors, Warnings, Findings, MissingFields, Readable, Complete, StrictOk | ConvertTo-Json -Depth 4
+        return
+    }
+    Show-ProfileInfo $infoPath
+    return
+}
+
+# Без TTY меню не показываем: иначе скрипт зависнет при вызове из другого скрипта.
+if ($Menu) {
+    if (-not (Test-TuiAvailable)) {
+        Fail 'интерактивное меню недоступно: нужна консоль ConsoleHost (не менее 64x18) без перенаправления'
+    }
+    $all = @(Get-ProfileSummaries)
+    if (-not $all) { Fail "в каталоге $ProfilesDir нет профилей (*.json)" }
+    $ProfileName = Show-ProfileMenu $all
+    if (-not $ProfileName) { return }
+} elseif ($PSBoundParameters.ContainsKey('Profile')) {
+    $ProfileName = $Profile
+} elseif ($Last) {
+    $ProfileName = Get-LastProfile
+    if (-not $ProfileName) { Fail 'нет сохранённого профиля (profiles\.last)' }
+} elseif ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) {
+    $ProfileName = 'default'
+} else {
+    $ProfileName = Select-Profile
+    if (-not $ProfileName) { return }
+}
+
+$path = Join-Path $ProfilesDir ($ProfileName + '.json')
+if (-not (Test-Path $path)) {
+    Fail ("профиль '{0}' не найден: {1}`nДоступные: {2}" -f $ProfileName, $path, ((Get-ProfileNames) -join ', '))
+}
+
+if (-not $Properties) {
+    Warn 'properties.json не найден: ключи профиля не проверялись'
+}
+
+$plan = Get-LaunchPlan $path
+$summary = $plan.Summary
+$summary.Warnings | ForEach-Object { Warn $_ }
+if ($summary.Errors.Count) {
+    Fail ("профиль '{0}': {1}" -f $ProfileName, ($summary.Errors -join "`n"))
+}
+$config = $plan.Config
+$prefs  = $plan.Prefs
+$configJson = $plan.ConfigJson
+$prefsJson  = $plan.PrefsJson
+
+if ($DryRun -and $Json) {
+    [pscustomobject]@{
+        Profile = $ProfileName
+        BrowserProfileArgs = $summary.BrowserProfileArgs
+        ConfigKeys = $config.Count
+        PrefsKeys = $prefs.Count
+        ConfigChars = $configJson.Length
+        PrefsChars = $prefsJson.Length
+        Chunks = [math]::Ceiling($configJson.Length / $ChunkSize)
+        Config = $config
+        Prefs = $prefs
+    } | ConvertTo-Json -Depth 100
+    return
+}
+
+if ($DryRun) {
+    Write-Host "профиль : $ProfileName"
+    if ($summary.BrowserProfileArgs.Count) { Write-Host ('Firefox : ' + ($summary.BrowserProfileArgs -join ' ')) }
+    Write-Host "config  : $($config.Count) ключей, $($configJson.Length) символов"
+    Write-Host "prefs   : $($prefs.Count) шт., $($prefsJson.Length) символов"
+    Write-Host ("чанков  : CAMOU_CONFIG_1..{0}" -f [math]::Ceiling($configJson.Length / $ChunkSize))
+    $config | ConvertTo-Json -Depth 100
+    return
+}
+
+try { $launch = Start-IdentityBrowser $plan $BrowserArgs } catch { Fail $_.Exception.Message }
+$process = $launch.Process
+
+if ($Json) {
+    [pscustomobject]@{ Profile = $ProfileName; Pid = $process.Id; Exe = $launch.Exe } |
+        ConvertTo-Json -Depth 2
+} else {
+    $details = @()
+    if ($summary.OS -ne 'хост') { $details += $summary.OS }
+    if ($summary.GPU -ne 'хост') { $details += $summary.GPU }
+    $where = if ($details.Count) { " ($($details -join ', '))" } else { '' }
+    Write-Host ("Camoufox запущен: '{0}'{1}, PID {2}" -f $ProfileName, $where, $process.Id)
+}
+if ($Wait) {
+    if ($TimeoutSec -gt 0) {
+        if (-not $process.WaitForExit($TimeoutSec * 1000)) {
+            Fail "таймаут $TimeoutSec с: процесс не завершился"
+        }
+    } else { $process.WaitForExit() }
+    exit $process.ExitCode
+}

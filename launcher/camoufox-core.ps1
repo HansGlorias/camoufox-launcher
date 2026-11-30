@@ -1,0 +1,2179 @@
+﻿#Requires -Version 5.1
+<#
+    Общие функции лаунчера Camoufox: чтение и проверка личностей, генерация,
+    поиск движка, запуск браузера. Подключаются точкой из launch-camoufox.ps1
+    (командная строка и TUI) и camoufox-gui.ps1 (окно), чтобы логика была одна.
+
+    После подключения вызовите Initialize-CamoufoxEngine [-Exe путь]: функция
+    находит движок и заполняет $ExePath, $Properties (схема ключей из
+    properties.json) и $BuildMajor (версия Firefox сборки).
+
+    Функции не завершают процесс: ошибки возвращают в результатах или бросают
+    исключением. Fail (exit 1) — только для командной строки.
+#>
+$ErrorActionPreference = 'Stop'
+$Root        = Split-Path $PSScriptRoot   # корень проекта
+$EngineRoot  = Join-Path $Root 'engine'
+$ProfilesDir = Join-Path $Root 'identities'
+$DataDir     = Join-Path $Root 'presets'
+$PresetsFile = Join-Path $DataDir 'fingerprint-presets.json'
+$MyPresetsFile = Join-Path $DataDir 'my-presets.json'   # свои пресеты и исключённые из жребия
+$AddonsDir   = Join-Path $Root 'addons'
+$BrowserProfilesRoot = Join-Path $env:LOCALAPPDATA 'Camoufox\Profiles'
+$LastPath    = Join-Path $ProfilesDir '.last'
+$FavoritesPath = Join-Path $ProfilesDir '.favorites'   # избранные личности, по имени на строку
+# Удалённые личности: файл и профиль браузера. Z: — общая папка VirtualBox,
+# корзины Windows на ней нет, поэтому своя папка на локальном диске.
+$TrashRoot   = Join-Path $env:LOCALAPPDATA 'Camoufox\Trash'
+$LauncherCmd = Join-Path $Root 'camoufox.cmd'           # цель ярлыков, если Camoufox.exe нет
+$GuiCmd      = Join-Path $Root 'camoufox-gui.cmd'
+# Camoufox.exe — запуск окна и личностей без консоли; собирается из исходника
+# (Update-LauncherExe), в git не хранится.
+$LauncherExe    = Join-Path $Root 'Camoufox.exe'
+$LauncherSource = Join-Path $PSScriptRoot 'stub\Camoufox.cs'
+$LauncherIcon   = Join-Path $PSScriptRoot 'gui\camoufox.ico'
+# Копия иконки на локальном диске: Explorer не всегда рисует иконки с общей
+# папки VirtualBox, а путь к движку меняется при обновлении.
+$LocalIcon      = Join-Path $env:LOCALAPPDATA 'Camoufox\camoufox.ico'
+$ChunkSize   = 2047   # как в эталонном лончере на Windows
+
+# Общие значения для всех профилей; профиль перекрывает совпадающие ключи.
+$ConfigDefaults = [ordered]@{}
+$PrefDefaults   = [ordered]@{
+    'webgl.force-enabled' = $true   # WebGL работает и на blocklist/llvmpipe
+    'webgl.enable-webgl2' = $true
+}
+
+# В VM (VirtualBox 80EE, VMware 15AD) Firefox блокирует D3D11 по производителю
+# адаптера (BLOCKLIST_FEATURE_FAILURE_VM_VENDOR) и рисует страницы процессором.
+# С включённым 3D-ускорением VM эти две настройки переводят WebRender на GPU
+# (WebGL всё равно остаётся на WARP). На обычном хосте не добавляются.
+# Профиль может перекрыть их своими prefs.
+try {
+    $vmGpu = @(Get-CimInstance Win32_VideoController -ErrorAction Stop |
+        Where-Object { $_.PNPDeviceID -match 'VEN_(80EE|15AD)' }).Count -gt 0
+} catch { $vmGpu = $false }
+if ($vmGpu) {
+    $PrefDefaults['layers.d3d11.enable-blacklist'] = $false
+    $PrefDefaults['gfx.webrender.all']             = $true
+}
+
+# Полнота личности: 8 групп, которые видит страница. WebGL-таблицы
+# считаются отдельно (WebGlMode), чтобы не помечать partial каждый
+# профиль без записанных Windows-лимитов.
+$CompletenessGroups = [ordered]@{
+    navigator = @('navigator.userAgent','navigator.platform')
+    screen = @('screen.width','screen.height')
+    locale = @('locale:all / locale:language / navigator.language')
+    timezone = @('timezone')
+    'Accept-Language' = @('headers.Accept-Language')
+    geolocation = @('geolocation:latitude','geolocation:longitude')
+    voices = @('voices')
+    'intl prefs' = @('intl.accept_languages','intl.locale.requested')
+}
+
+function Fail([string]$Message) {
+    [Console]::Error.WriteLine("ERROR: $Message")
+    exit 1
+}
+
+function Warn([string]$Message) {
+    [Console]::Error.WriteLine("WARN: $Message")
+}
+
+function Shorten([string]$Text, [int]$Max) {
+    if (-not $Text) { return '' }
+    if ($Text.Length -le $Max) { return $Text }
+    return $Text.Substring(0, $Max - 3) + '...'
+}
+
+function Test-ProfileName([string]$Value) {
+    return $Value -match '\A[\w-](?:[\w .+-]*[\w+-])?\z' -and
+        $Value -notmatch '^(con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)'
+}
+
+# Start-Process joins ArgumentList with spaces and adds no quotes of its own.
+function ConvertTo-ProcessArgument([string]$Value) {
+    if ($Value -match '\s') { return '"' + $Value + '"' }
+    return $Value
+}
+
+function Test-Number($Value) {
+    return $Value -is [int] -or $Value -is [long] -or $Value -is [double] -or $Value -is [decimal]
+}
+
+# JSON-объект -> @{}, массив -> @(), чтобы профиль и properties.json можно было
+# сливать. Запятая перед массивом не даёт одноэлементному массиву развалиться в
+# скаляр, а проверка на ValueType не путает числа с JSON-объектами (-is
+# [PSCustomObject] в PowerShell истинно почти для всего).
+function ConvertTo-DeepHashtable($Value) {
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [System.Collections.IDictionary]) {
+        # Case-sensitive, like MaskConfig: "webGl:renderer" and "webgl:renderer" are different keys.
+        $table = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+        foreach ($key in $Value.Keys) { $table[$key] = ConvertTo-DeepHashtable $Value[$key] }
+        return $table
+    }
+    if ($Value -is [System.Collections.IEnumerable] -and $Value -isnot [string]) {
+        return ,@($Value | ForEach-Object { ConvertTo-DeepHashtable $_ })
+    }
+    if ($Value -is [string] -or $Value -is [ValueType]) {
+        return $Value
+    }
+    $table = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+    foreach ($property in $Value.PSObject.Properties) {
+        $table[$property.Name] = ConvertTo-DeepHashtable $property.Value
+    }
+    return $table
+}
+
+function Merge-Deep([System.Collections.IDictionary]$Base, [System.Collections.IDictionary]$Over) {
+    foreach ($key in $Over.Keys) {
+        if ($Base[$key] -is [System.Collections.IDictionary] -and
+            $Over[$key] -is [System.Collections.IDictionary]) {
+            Merge-Deep $Base[$key] $Over[$key]
+        } else {
+            $Base[$key] = $Over[$key]
+        }
+    }
+}
+
+function Read-ProfileDocument([string]$Path) {
+    $raw = (Get-Content $Path -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+    try { return ConvertTo-DeepHashtable (ConvertFrom-Json $raw) }
+    catch { throw "не JSON: $($_.Exception.Message)" }
+}
+
+function Merge-Profile([System.Collections.IDictionary]$Document) {
+    if ($Document['config'] -isnot [System.Collections.IDictionary]) { throw "нет объекта 'config'" }
+    if ($Document.Contains('prefs') -and $Document['prefs'] -isnot [System.Collections.IDictionary]) {
+        throw "prefs должен быть объектом"
+    }
+    $config = ConvertTo-DeepHashtable $ConfigDefaults
+    Merge-Deep $config $Document['config']
+    $prefs = ConvertTo-DeepHashtable $PrefDefaults
+    if ($Document['prefs']) { Merge-Deep $prefs (ConvertTo-DeepHashtable $Document['prefs']) }
+    return [pscustomobject]@{ Config = $config; Prefs = $prefs }
+}
+
+# ---- прокси личности ---------------------------------------------------
+#
+# В личности: "proxy": {"server": "socks5://host:port", "username": "...", "password": "..."}
+# (формат Playwright/camoucore) или строкой "socks5://логин:пароль@host:port".
+# Схемы: socks5 (socks) и http; https — HTTP-прокси с TLS до самого прокси.
+
+function ConvertTo-ProxySpec($Value) {
+    if ($null -eq $Value) { return $null }
+    $user = $null; $pass = $null
+    if ($Value -is [string]) { $server = $Value }
+    elseif ($Value -is [System.Collections.IDictionary]) {
+        $server = $Value['server']
+        $user = $Value['username']; $pass = $Value['password']
+        foreach ($k in $Value.Keys) {
+            if ($k -notin 'server', 'username', 'password') { throw "proxy: неизвестное поле '$k' (есть server, username, password)" }
+        }
+        if ($null -ne $user -and $user -isnot [string]) { throw 'proxy.username должен быть строкой' }
+        if ($null -ne $pass -and $pass -isnot [string]) { throw 'proxy.password должен быть строкой' }
+    } else { throw 'proxy: строка "socks5://host:port" или объект {server, username, password}' }
+    if ($server -isnot [string] -or -not $server.Trim()) { throw 'proxy.server пуст' }
+    $server = $server.Trim()
+    if ($server -notmatch '^(?<scheme>[a-z0-9]+)://(?:(?<user>[^:@/]*)(?::(?<pass>[^@/]*))?@)?(?<host>\[[0-9a-f:.]+\]|[^:/@\[\]]+):(?<port>\d{1,5})/?$') {
+        throw "proxy.server '$server': нужен вид socks5://host:port или http://host:port"
+    }
+    $scheme = $Matches.scheme.ToLowerInvariant()
+    $type = switch ($scheme) {
+        'socks5' { 'socks' } 'socks5h' { 'socks' } 'socks' { 'socks' }
+        'http' { 'http' } 'https' { 'https' }
+        default { throw "proxy: схема '$scheme' не поддерживается (socks5, http, https)" }
+    }
+    $port = [int]$Matches.port
+    if ($port -lt 1 -or $port -gt 65535) { throw "proxy: порт $port вне 1..65535" }
+    if ($Matches.user) {
+        if ($user) { throw 'proxy: логин и в server, и в username — оставьте одно' }
+        $user = [uri]::UnescapeDataString($Matches.user)
+        $pass = if ($Matches.pass) { [uri]::UnescapeDataString($Matches.pass) } else { '' }
+    }
+    $hostName = $Matches.host.Trim('[', ']')
+    return [pscustomobject]@{
+        Type = $type; Scheme = $(if ($type -eq 'socks') { 'socks5' } else { $type })
+        Host = $hostName; Port = $port
+        Username = $(if ($user) { $user } else { $null }); Password = $(if ($user) { [string]$pass } else { $null })
+        Display = ('{0}://{1}{2}:{3}' -f $(if ($type -eq 'socks') { 'socks5' } else { $type }), $(if ($user) { "$user@" } else { '' }), $Matches.host, $port)
+    }
+}
+
+# Адрес прокси для curl (--proxy); логин и пароль отдельно (--proxy-user), не в адресе.
+function Get-ProxyCurlUrl($Proxy) {
+    $h = if ($Proxy.Host -match ':') { "[$($Proxy.Host)]" } else { $Proxy.Host }
+    $scheme = if ($Proxy.Type -eq 'socks') { 'socks5h' } else { $Proxy.Type }
+    return "${scheme}://${h}:$($Proxy.Port)"
+}
+
+# prefs, которые лаунчер держит сам в user.js профиля (перекрывают и prefs.js,
+# и ручную правку в настройках). Без прокси — только WebRTC выключен: иначе
+# он покажет настоящий адрес машины.
+function Get-ProxyPrefs($Proxy) {
+    $p = [ordered]@{}
+    if (-not $Proxy) {
+        $p['media.peerconnection.enabled'] = $false
+        return $p
+    }
+    $p['network.proxy.type'] = 1
+    $p['network.proxy.no_proxies_on'] = ''
+    $p['network.proxy.failover_direct'] = $false     # прокси лёг — не идти напрямую
+    # Первые запросы при старте уходят ещё без логина (расширение грузится
+    # позже), прокси их отбивает, и Firefox считал бы его мёртвым 30 минут.
+    $p['network.proxy.failover_timeout'] = 2
+    $p['network.proxy.allow_hijacking_localhost'] = $true
+    if ($Proxy.Type -eq 'socks') {
+        $p['network.proxy.socks'] = $Proxy.Host
+        $p['network.proxy.socks_port'] = $Proxy.Port
+        $p['network.proxy.socks_version'] = 5
+        $p['network.proxy.socks_remote_dns'] = $true
+        $p['network.proxy.socks5_remote_dns'] = $true
+        $p['network.proxy.http'] = ''; $p['network.proxy.http_port'] = 0
+        $p['network.proxy.ssl'] = ''; $p['network.proxy.ssl_port'] = 0
+        $p['network.proxy.share_proxy_settings'] = $false
+    } else {
+        $p['network.proxy.http'] = $Proxy.Host; $p['network.proxy.http_port'] = $Proxy.Port
+        $p['network.proxy.ssl'] = $Proxy.Host;  $p['network.proxy.ssl_port'] = $Proxy.Port
+        $p['network.proxy.share_proxy_settings'] = $true
+        $p['network.proxy.socks'] = ''; $p['network.proxy.socks_port'] = 0
+    }
+    # WebRTC включён: за прокси Firefox ведёт его только через прокси
+    # (ice.proxy_only_if_behind_proxy в camoufox.cfg), свои адреса прячет за
+    # mDNS, а внешний адрес Camoufox подменяет на webrtc:ipv4 личности —
+    # как у обычного Firefox за прокси.
+    $p['media.peerconnection.enabled'] = $true
+    return $p
+}
+
+# Копия расширения прокси с логином личности: нужна только при логине.
+function Get-ProxyAddonDir([string]$Name) { Join-Path $env:LOCALAPPDATA "Camoufox\ProxyAddons\$Name" }
+
+function Install-ProxyAddon([string]$Name, $Proxy) {
+    $dir = Get-ProxyAddonDir $Name
+    $template = Join-Path $PSScriptRoot 'proxy-addon'
+    [void][IO.Directory]::CreateDirectory($dir)
+    foreach ($f in Get-ChildItem $template -File) { Copy-Item -LiteralPath $f.FullName (Join-Path $dir $f.Name) -Force }
+    $cfg = [ordered]@{ type = $Proxy.Type; host = $Proxy.Host; port = $Proxy.Port; username = $Proxy.Username; password = $Proxy.Password }
+    $js = "// Пишет лаунчер при каждом запуске личности '$Name'. Не править.`nconst CAMOUFOX_PROXY = " + (ConvertTo-Json $cfg -Compress) + ";`n"
+    [IO.File]::WriteAllText((Join-Path $dir 'config.js'), $js, (New-Object Text.UTF8Encoding($false)))
+    return $dir
+}
+
+function Remove-ProxyAddon([string]$Name) {
+    $dir = Get-ProxyAddonDir $Name
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force }
+}
+
+# ---- camoucore (портативный Python в runtime\, install-runtime.cmd) -------
+
+$RuntimePython = Join-Path $Root 'runtime\python\python.exe'
+$BridgeScript  = Join-Path $PSScriptRoot 'camoucore_bridge.py'
+
+function Test-RuntimeReady { return [bool](Test-Path -LiteralPath $RuntimePython -PathType Leaf) }
+
+# Вызов camoucore_bridge.py: запрос — JSON в stdin, ответ — JSON из stdout.
+function Invoke-CamoucoreBridge([string]$Command, $Request, [int]$TimeoutSec = 600) {
+    if (-not (Test-RuntimeReady)) { throw 'генератор не установлен: запустите install-runtime.cmd (портативный Python с camoucore)' }
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = $RuntimePython
+    $psi.Arguments = '-I "{0}" {1}' -f $BridgeScript, $Command
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $psi.EnvironmentVariables['PYTHONIOENCODING'] = 'utf-8'
+    $psi.EnvironmentVariables['PYTHONNOUSERSITE'] = '1'
+    # Наш конфиг движка в окружении лаунчера не должен попасть в пробный запуск camoucore.
+    foreach ($k in @($psi.EnvironmentVariables.Keys)) { if ($k -like 'CAMOU_*') { $psi.EnvironmentVariables.Remove($k) } }
+    $p = [Diagnostics.Process]::Start($psi)
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $bytes = (New-Object Text.UTF8Encoding($false)).GetBytes((ConvertTo-Json $Request -Depth 30 -Compress))
+    $p.StandardInput.BaseStream.Write($bytes, 0, $bytes.Length)
+    $p.StandardInput.Close()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) {
+        try { $p.Kill() } catch {}
+        throw "camoucore $Command не ответил за $TimeoutSec с"
+    }
+    $out = $outTask.Result; $err = $errTask.Result
+    if ($p.ExitCode -ne 0) {
+        $lines = @($err -split "`r?`n" | Where-Object { $_.Trim() })
+        $msg = if ($lines.Count) { $lines[-1] } else { "код $($p.ExitCode)" }
+        throw "camoucore ${Command}: $msg"
+    }
+    return ConvertTo-DeepHashtable (ConvertFrom-Json $out)
+}
+
+# ---- проверка прокси --------------------------------------------------
+
+$ExitIpServices = @('https://api.ipify.org', 'https://checkip.amazonaws.com', 'https://ipinfo.io/ip', 'https://icanhazip.com')
+
+function ConvertTo-CurlConfigValue([string]$Text) { '"' + $Text.Replace('\', '\\').Replace('"', '\"') + '"' }
+
+# Адрес выхода прокси: curl через прокси к сервисам «мой IP» (как camoucore).
+# Логин и пароль передаются curl через stdin, а не в командной строке.
+function Get-ProxyExitIp($Proxy, [int]$TimeoutSec = 20) {
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    $errors = @()
+    foreach ($url in $ExitIpServices) {
+        $cfg = @("proxy = $(ConvertTo-CurlConfigValue (Get-ProxyCurlUrl $Proxy))", "url = $(ConvertTo-CurlConfigValue $url)",
+                 'silent', 'show-error', 'fail', "max-time = $TimeoutSec")
+        if ($Proxy.Username) { $cfg += "proxy-user = $(ConvertTo-CurlConfigValue ($Proxy.Username + ':' + $Proxy.Password))" }
+        # Конфиг curl — во временном файле: stdin .NET открывает с BOM, и curl
+        # не узнаёт первую строку. Файл удаляется сразу после вызова.
+        $tmpDir = Join-Path $env:LOCALAPPDATA 'Camoufox\tmp'
+        [void][IO.Directory]::CreateDirectory($tmpDir)
+        $cfgFile = Join-Path $tmpDir ('curl-' + [guid]::NewGuid().ToString('N') + '.cfg')
+        try {
+            [IO.File]::WriteAllText($cfgFile, ($cfg -join "`n") + "`n", (New-Object Text.UTF8Encoding($false)))
+            $psi = New-Object Diagnostics.ProcessStartInfo
+            $psi.FileName = $curl; $psi.Arguments = '-K "{0}"' -f $cfgFile
+            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+            $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+            $sw = [Diagnostics.Stopwatch]::StartNew()
+            $p = [Diagnostics.Process]::Start($psi)
+            $errTask = $p.StandardError.ReadToEndAsync()
+            $out = $p.StandardOutput.ReadToEnd().Trim()
+            $p.WaitForExit()
+            $sw.Stop()
+        } finally { Remove-Item -LiteralPath $cfgFile -Force -ErrorAction SilentlyContinue }
+        $ip = $null
+        if ($p.ExitCode -eq 0 -and [Net.IPAddress]::TryParse($out, [ref]$ip)) {
+            return [pscustomobject]@{ Ip = $ip.ToString(); Ms = [int]$sw.ElapsedMilliseconds; Service = $url; IPv6 = ($ip.AddressFamily -eq 'InterNetworkV6') }
+        }
+        $errors += "${url}: $(($errTask.Result.Trim() -split "`r?`n")[-1])"
+        # Прокси не пустил или не отвечает — другие сервисы не помогут.
+        if ($p.ExitCode -in 5, 6, 7, 28, 56, 97) { break }
+    }
+    throw ("прокси не отвечает: " + ($errors -join '; '))
+}
+
+# Проверка прокси личности: адрес выхода, страна, пояс, координаты и что
+# в личности с ними не сходится.
+function Test-IdentityProxy([string]$Name) {
+    $summary = Get-ProfileSummary (Get-IdentityPath $Name)
+    if (-not $summary.Proxy) { throw "у личности '$Name' нет прокси (поле proxy)" }
+    $exit = Get-ProxyExitIp $summary.Proxy
+    $geo = $null; $geoError = $null
+    try { $geo = Invoke-CamoucoreBridge 'geo' @{ ip = $exit.Ip } 300 } catch { $geoError = $_.Exception.Message }
+    $config = $summary.Config
+    $diff = @()
+    if ($geo) {
+        if ($config['timezone'] -ne $geo['timezone']) { $diff += "пояс: $($config['timezone']) -> $($geo['timezone'])" }
+        $lat = $config['geolocation:latitude']; $lon = $config['geolocation:longitude']
+        if (-not (Test-Number $lat) -or [math]::Abs($lat - $geo['latitude']) -gt 1 -or [math]::Abs($lon - $geo['longitude']) -gt 1) {
+            $diff += ('гео: {0}, {1} -> {2}, {3}' -f $lat, $lon, $geo['latitude'], $geo['longitude'])
+        }
+    }
+    $key = if ($exit.IPv6) { 'webrtc:ipv6' } else { 'webrtc:ipv4' }
+    if ($config[$key] -ne $exit.Ip) { $diff += "${key}: $($config[$key]) -> $($exit.Ip)" }
+    return [pscustomobject]@{
+        Name = $Name; Proxy = $summary.ProxyText; Ip = $exit.Ip; Ms = $exit.Ms; IPv6 = $exit.IPv6
+        Geo = $geo; GeoError = $geoError; Diff = $diff
+    }
+}
+
+# Вписывает в личность результат проверки: пояс, координаты, WebRTC-адрес и
+# отметку о проверке. Язык не трогается: у личности он может быть выбран
+# намеренно (язык страны выхода подставляет только генератор новой личности).
+function Set-IdentityFromProxyCheck([string]$Name, $Check) {
+    $path = Get-IdentityPath $Name
+    $doc = Read-ProfileDocument $path
+    $config = $doc['config']
+    $config[$(if ($Check.IPv6) { 'webrtc:ipv6' } else { 'webrtc:ipv4' })] = $Check.Ip
+    if ($Check.Geo) {
+        $config['timezone'] = $Check.Geo['timezone']
+        $config['geolocation:latitude'] = $Check.Geo['latitude']
+        $config['geolocation:longitude'] = $Check.Geo['longitude']
+        if (-not $config.Contains('geolocation:accuracy')) { $config['geolocation:accuracy'] = 5000 }
+    }
+    $doc['proxyCheck'] = [ordered]@{
+        ip = $Check.Ip; country = $(if ($Check.Geo) { $Check.Geo['country'] }); checked = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+    }
+    return Save-IdentityText $Name (ConvertTo-IdentityText $doc)
+}
+
+# ---- новая личность через camoucore (гибрид) ---------------------------
+#
+# Прокси -> адрес выхода -> страна (GeoIP) -> fpgen рисует типичного
+# пользователя этой страны на этой ОС (железо, экран, языки) -> camoucore
+# достраивает согласованную личность (WebGL под экран, шрифты, голоса,
+# mediaDevices, seed'ы canvas/audio/шрифтов) -> пояс, координаты и WebRTC —
+# по адресу выхода. $Country — нарисовать под страну без прокси/вместо неё.
+function New-GeneratedIdentity {
+    param([string]$Name, [string]$Os = 'windows', $Proxy, [string]$Country, [string]$Locale,
+          [switch]$Preset, [switch]$Force, [scriptblock]$Progress)
+    if (-not (Test-ProfileName $Name)) { throw "недопустимое имя: '$Name'" }
+    $path = Get-IdentityPath $Name
+    if ((Test-Path -LiteralPath $path) -and -not $Force) { throw "личность '$Name' уже есть" }
+    if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { throw 'движок не найден: install-engine.cmd' }
+    $say = { param($t) if ($Progress) { & $Progress $t } }
+
+    $spec = if ($Proxy) { ConvertTo-ProxySpec $Proxy } else { $null }
+    $exit = $null; $geo = $null
+    if ($spec) {
+        & $say "проверяю прокси $($spec.Display)..."
+        $exit = Get-ProxyExitIp $spec
+        & $say "выход: $($exit.Ip) ($($exit.Ms) мс), ищу страну..."
+        $geo = Invoke-CamoucoreBridge 'geo' @{ ip = $exit.Ip } 300
+        if (-not $Country) { $Country = $geo['country'] }
+    }
+    & $say "camoucore рисует личность ($Os$(if ($Country) { ", $Country" }))..."
+    $req = [ordered]@{ exe = $ExePath; os = $Os; ip = $(if ($exit) { $exit.Ip }); country = $Country; locale = $Locale; preset = [bool]$Preset }
+    $gen = Invoke-CamoucoreBridge 'generate' $req 600
+    $config = $gen['config']; $prefs = $gen['prefs']
+
+    # navigator.languages в Firefox 158 читает intl.accept_languages из ветки
+    # пользователя: лаунчер пишет её в user.js профиля из prefs личности.
+    $langs = if ($config['locale:all']) { $config['locale:all'] }
+             else { (@($config['locale:language'], $config['locale:region']) | Where-Object { $_ }) -join '-' }
+    if ($langs) { $prefs['intl.accept_languages'] = (($langs -split ',') | ForEach-Object { $_.Trim() }) -join ',' }
+
+    $doc = [ordered]@{}
+    if ($Proxy) { $doc['proxy'] = $Proxy }
+    $doc['generated'] = [ordered]@{
+        by = 'camoucore ' + (Get-RuntimeCamoucoreVersion); source = $gen['info']['source']
+        os = $Os; country = $gen['info']['country']; locale = $gen['info']['locale']
+        date = (Get-Date).ToString('yyyy-MM-dd HH:mm'); engine = (Get-EngineVersion)
+    }
+    if ($exit) { $doc['proxyCheck'] = [ordered]@{ ip = $exit.Ip; country = $geo['country']; checked = (Get-Date).ToString('yyyy-MM-dd HH:mm') } }
+    $doc['prefs'] = $prefs
+    $doc['config'] = $config
+    $saved = Save-IdentityText $Name (ConvertTo-IdentityText $doc)
+    return [pscustomobject]@{
+        Name = $Name; Saved = $saved.Saved; Summary = $saved.Summary
+        Warnings = @($gen['warnings']); Ip = $(if ($exit) { $exit.Ip }); Country = $Country; Info = $gen['info']
+    }
+}
+
+function Get-RuntimeCamoucoreVersion {
+    $lock = Join-Path $PSScriptRoot 'requirements.lock'
+    if (Test-Path $lock) {
+        $line = Select-String -Path $lock -Pattern '^camoucore==(.+)$' | Select-Object -First 1
+        if ($line) { return $line.Matches[0].Groups[1].Value }
+    }
+    return '?'
+}
+
+# Задать или убрать ($Text пуст) прокси личности. Пароль хранится в файле
+# личности как есть — личности в git не попадают (.gitignore).
+function Set-IdentityProxy([string]$Name, [string]$Text) {
+    $doc = Read-ProfileDocument (Get-IdentityPath $Name)
+    if ($Text.Trim()) {
+        $spec = ConvertTo-ProxySpec $Text.Trim()
+        $proxy = [ordered]@{ server = '{0}://{1}:{2}' -f $spec.Scheme, $(if ($spec.Host -match ':') { "[$($spec.Host)]" } else { $spec.Host }), $spec.Port }
+        if ($spec.Username) { $proxy['username'] = $spec.Username; $proxy['password'] = $spec.Password }
+        # Прокси идёт в начало файла, чтобы его было видно сразу.
+        $new = [ordered]@{ proxy = $proxy }
+        foreach ($k in $doc.Keys) { if ($k -ne 'proxy' -and $k -ne 'proxyCheck') { $new[$k] = $doc[$k] } }
+        $doc = $new
+    } else {
+        $doc.Remove('proxy'); $doc.Remove('proxyCheck')
+    }
+    return Save-IdentityText $Name (ConvertTo-IdentityText $doc)
+}
+
+# Блок лаунчера в user.js профиля браузера. Ключи, которые лаунчер ставил
+# раньше, а теперь не ставит (у личности убрали прокси), вычищаются и из
+# prefs.js — тогда Firefox берёт свои значения по умолчанию.
+$UserJsBegin = '// ==== camoufox-launcher: начало (пишет лаунчер при запуске, не править) ===='
+$UserJsEnd   = '// ==== camoufox-launcher: конец ===='
+
+function ConvertTo-UserPrefLine([string]$Name, $Value) {
+    $literal = if ($Value -is [bool]) { $Value.ToString().ToLower() }
+               elseif (Test-Number $Value) { [string]$Value }
+               else { ConvertTo-Json ([string]$Value) -Compress }
+    return 'user_pref({0}, {1});' -f (ConvertTo-Json $Name -Compress), $literal
+}
+
+function Set-ManagedUserPrefs([string]$ProfileDir, $Prefs) {
+    $userJs = Join-Path $ProfileDir 'user.js'
+    $prefsJs = Join-Path $ProfileDir 'prefs.js'
+    $text = if (Test-Path -LiteralPath $userJs) { [IO.File]::ReadAllText($userJs) } else { '' }
+    $old = @()
+    $pattern = '(?s)\r?\n?' + [regex]::Escape($UserJsBegin) + '.*?' + [regex]::Escape($UserJsEnd) + '\r?\n?'
+    $m = [regex]::Match($text, $pattern)
+    if ($m.Success) {
+        $old = @([regex]::Matches($m.Value, 'user_pref\("([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
+        $text = $text.Remove($m.Index, $m.Length)
+    }
+    $lines = @($UserJsBegin) + @($Prefs.Keys | ForEach-Object { ConvertTo-UserPrefLine $_ $Prefs[$_] }) + @($UserJsEnd)
+    $text = $text.TrimEnd() + $(if ($text.Trim()) { "`r`n" } else { '' }) + ($lines -join "`r`n") + "`r`n"
+    [IO.File]::WriteAllText($userJs, $text, (New-Object Text.UTF8Encoding($false)))
+
+    $gone = @($old | Where-Object { -not $Prefs.Contains($_) })
+    if ($gone.Count -and (Test-Path -LiteralPath $prefsJs)) {
+        $kept = @([IO.File]::ReadAllLines($prefsJs) | Where-Object {
+            -not ($_ -match '^user_pref\("([^"]+)"' -and $gone -contains $Matches[1])
+        })
+        [IO.File]::WriteAllLines($prefsJs, [string[]]$kept, (New-Object Text.UTF8Encoding($false)))
+    }
+}
+
+# properties.json рядом с браузером: @{ ключ = запись }. $null, если файла нет.
+function Get-PropertyMap([string]$ExePath) {
+    $path = Join-Path (Split-Path $ExePath) 'properties.json'
+    if (-not (Test-Path $path)) { return $null }
+    try {
+        $entries = ConvertTo-DeepHashtable (ConvertFrom-Json ((Get-Content $path -Raw -Encoding UTF8).TrimStart([char]0xFEFF)))
+    } catch {
+        Warn "properties.json не читается: $($_.Exception.Message)"
+        return $null
+    }
+    $map = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+    foreach ($entry in @($entries)) {
+        if ($entry -is [System.Collections.IDictionary] -and $entry['property']) {
+            $map[$entry['property']] = $entry
+        }
+    }
+    return $map
+}
+
+function Test-ConfigType($Value, [string]$Type) {
+    switch ($Type) {
+        'str'    { return $Value -is [string] }
+        'uint'   { return ($Value -is [int] -or $Value -is [long]) -and $Value -ge 0 -and $Value -le [uint32]::MaxValue }
+        'int'    { return ($Value -is [int] -or $Value -is [long]) -and $Value -ge [int]::MinValue -and $Value -le [int]::MaxValue }
+        'double' { return (Test-Number $Value) -and ![double]::IsNaN($Value) -and ![double]::IsInfinity($Value) }
+        'bool'   { return $Value -is [bool] }
+        'array'  { return $Value -is [array] }
+        'dict'   { return $Value -is [System.Collections.IDictionary] }
+        default  { return $false }
+    }
+}
+
+function New-Finding($Key, $Value, $Reason, $Suggestion) {
+    # Keep large WebGL tables and arrays out of the diagnostic report.
+    $actual = if ($null -eq $Value) { 'null' }
+              elseif ($Value -is [System.Collections.IDictionary]) { "объект ($($Value.Count) ключей)" }
+              elseif ($Value -is [array]) { "массив ($($Value.Count) элементов)" }
+              else { Shorten (ConvertTo-Json -InputObject $Value -Compress) 180 }
+    [pscustomobject]@{ Key=$Key; Actual=$actual; Reason=$Reason; Suggestion=$Suggestion }
+}
+
+function Get-QualityFindings($Config, $Prefs, $PropertyMap) {
+    if (!$PropertyMap) {
+        New-Finding 'properties.json' $null 'Схема ключей не проверена.' 'Укажите -Exe с доступной схемой рядом с браузером.'
+    } else {
+        foreach ($key in $Config.Keys) {
+            $entry = $PropertyMap[$key]
+            if (!$entry) {
+                $candidate = $key.Replace(':','.')
+                $tip = 'Проверьте точное имя и регистр в properties.json.'
+                if ($PropertyMap.Contains($candidate)) {
+                    $tip = if ($Config.Contains($candidate)) { "Сверьте с уже заданным '$candidate'; не перезаписывайте его." }
+                           else { "Используйте '$candidate'." }
+                }
+                New-Finding $key $Config[$key] 'Нет такого ключа в схеме сборки.' $tip
+            } elseif ($entry['removed']) {
+                New-Finding $key $Config[$key] "Ключ удалён в $($entry['removed'])." 'Удалите устаревший ключ из новой версии профиля.'
+            } elseif (!(Test-ConfigType $Config[$key] $entry['type'])) {
+                New-Finding $key $Config[$key] "Тип по схеме: $($entry['type'])." 'Используйте JSON-значение указанного типа и диапазона.'
+            }
+        }
+    }
+
+    foreach ($axis in 'Width','Height') {
+        $total = 'screen.' + $axis.ToLowerInvariant()
+        $available = "screen.avail$axis"
+        foreach ($key in $total,$available) {
+            if ((Test-Number $Config[$key]) -and $Config[$key] -le 0) {
+                New-Finding $key $Config[$key] 'Размер экрана должен быть положительным.' 'Укажите размер в CSS-пикселях.'
+            }
+        }
+        if ((Test-Number $Config[$available]) -and (Test-Number $Config[$total]) -and $Config[$available] -gt $Config[$total]) {
+            New-Finding $available $Config[$available] "Превышает $total = $($Config[$total])." 'Сверьте полный и доступный размер одного экрана.'
+        }
+    }
+    foreach ($item in @{ 'geolocation:latitude'=90; 'geolocation:longitude'=180 }.GetEnumerator()) {
+        $v = $Config[$item.Key]
+        if ((Test-Number $v) -and [Math]::Abs([double]$v) -gt $item.Value) {
+            New-Finding $item.Key $v 'Координата за пределами диапазона.' "Допустимо от -$($item.Value) до $($item.Value)."
+        }
+    }
+    foreach ($key in 'navigator.userAgent','headers.User-Agent') {
+        $ua = $Config[$key]
+        if (!$ua) { continue }
+        if (!$BuildMajor) {
+            New-Finding $key $ua 'Версия установленной сборки неизвестна.' 'Проверьте version.json или application.ini рядом с -Exe.'
+        } elseif ($ua -match '(?:Firefox/|rv:)(\d+)') {
+            $versions = [regex]::Matches([string]$ua,'(?:Firefox/|rv:)(\d+)')
+            if (@($versions | Where-Object { $_.Groups[1].Value -ne [string]$BuildMajor }).Count) {
+                New-Finding $key $ua "Версия UA отличается от Firefox $BuildMajor." "Для этой сборки используйте rv:$BuildMajor.0 и Firefox/$BuildMajor.0."
+            }
+        }
+    }
+    if ($Config['headers.User-Agent'] -and $Config['navigator.userAgent'] -and
+        $Config['headers.User-Agent'] -cne $Config['navigator.userAgent']) {
+        New-Finding 'headers.User-Agent' $Config['headers.User-Agent'] 'HTTP и navigator.userAgent различаются.' 'Сверьте обе строки UA.'
+    }
+
+    # Язык интерфейса intl.locale.requested может отличаться от языка контента.
+    $primary = [string]$Config['navigator.language']
+    $languageSources = [ordered]@{
+        'locale:all' = $Config['locale:all']
+        'prefs.intl.accept_languages' = $Prefs['intl.accept_languages']
+        'headers.Accept-Language' = $Config['headers.Accept-Language']
+    }
+    $referenceList = ''
+    foreach ($key in $languageSources.Keys) {
+        $value = $languageSources[$key]
+        if ($value -isnot [string] -or !$value.Trim()) { continue }
+        $tags = @(($value -split ',') | ForEach-Object { $_.Trim() })
+        if ($key -eq 'headers.Accept-Language') {
+            $weighted = @()
+            foreach ($token in $tags) {
+                if ($token -notmatch '^(?<tag>[a-z]{1,8}(?:-[a-z0-9]{1,8})*|\*)(?:\s*;\s*q=(?<q>0(?:\.\d{0,3})?|1(?:\.0{0,3})?))?$') {
+                    New-Finding $key $value 'Некорректный языковой тег или вес q.' 'Используйте, например: fi-FI,fi;q=0.9,en;q=0.8.'
+                    $weighted=@(); break
+                }
+                $tag=$Matches.tag
+                $q=if ($Matches.q) { [double]::Parse($Matches.q,[Globalization.CultureInfo]::InvariantCulture) } else { 1 }
+                if ($q -gt 0 -and $tag -ne '*') { $weighted += [pscustomobject]@{ Tag=$tag; Weight=-$q; Order=$weighted.Count } }
+            }
+            $tags = @($weighted | Sort-Object Weight,Order | ForEach-Object { $_.Tag })
+        }
+        if (!$tags.Count) { continue }
+        $first = $tags[0]
+        if (!$primary) { $primary=$first }
+        elseif ($primary -ne $first) {
+            New-Finding $key $value "Основной язык '$first' отличается от '$primary' в других настройках контента." 'Сверьте порядок языков и веса q; язык интерфейса менять не требуется.'
+        }
+        $orderedTags = $tags -join ', '
+        if (!$referenceList) { $referenceList=$orderedTags }
+        elseif ($referenceList -ne $orderedTags -and $first -eq $primary) {
+            New-Finding $key $value "Список языков отличается от '$referenceList'." 'Сверьте дополнительные языки и их приоритеты; подтвердите намеренное различие.'
+        }
+    }
+}
+
+function Get-ProfileProblems([System.Collections.IDictionary]$Config, [System.Collections.IDictionary]$Prefs, $PropertyMap) {
+    $errors = @()
+    $warnings = @()
+
+    foreach ($name in 'webGl:vendor', 'webGl:renderer') {
+        if ($Config.Contains($name) -and $Config[$name] -isnot [string]) {
+            $errors += "$name должен быть строкой"
+        }
+    }
+    foreach ($name in 'webGl:supportedExtensions', 'webGl2:supportedExtensions') {
+        if (-not $Config.Contains($name)) { continue }
+        if ($Config[$name] -is [string] -or $Config[$name] -isnot [System.Collections.IEnumerable]) {
+            $errors += "$name должен быть массивом строк"
+            continue
+        }
+        foreach ($extension in $Config[$name]) {
+            if ($extension -isnot [string]) { $errors += "$name должен содержать только строки"; break }
+        }
+    }
+    foreach ($name in 'webGl:parameters', 'webGl2:parameters') {
+        if (-not $Config.Contains($name)) { continue }
+        if ($Config[$name] -isnot [System.Collections.IDictionary]) {
+            $errors += "$name должен быть объектом"
+            continue
+        }
+        foreach ($enum in $Config[$name].Keys) {
+            $value = $Config[$name][$enum]
+            if ($null -eq $value -or $value -is [bool] -or $value -is [string] -or (Test-Number $value)) { continue }
+            # Массивы: диапазоны [мин, макс], VIEWPORT/SCISSOR_BOX и цвета из
+            # четырёх чисел, COLOR_WRITEMASK из четырёх boolean, списки форматов.
+            if ($value -is [System.Collections.IEnumerable] -and $value -isnot [string]) {
+                $items = @($value)
+                if (@($items | Where-Object { -not ((Test-Number $_) -or $_ -is [bool]) }).Count -eq 0) { continue }
+            }
+            $errors += "$name['$enum']: число, boolean, строка, null или массив чисел/boolean"
+        }
+    }
+    foreach ($name in 'webGl:shaderPrecisionFormats', 'webGl2:shaderPrecisionFormats') {
+        if (-not $Config.Contains($name)) { continue }
+        if ($Config[$name] -isnot [System.Collections.IDictionary]) {
+            $errors += "$name должен быть объектом"
+            continue
+        }
+        foreach ($key in $Config[$name].Keys) {
+            $format = $Config[$name][$key]
+            if ($format -isnot [System.Collections.IDictionary]) {
+                $errors += "$name['$key'] должен быть объектом {rangeMin, rangeMax, precision}"
+                continue
+            }
+            foreach ($field in 'rangeMin', 'rangeMax', 'precision') {
+                if ($format[$field] -isnot [int] -and $format[$field] -isnot [long]) {
+                    $errors += "$name['$key']: поле '$field' должно быть целым числом"
+                }
+            }
+        }
+    }
+    foreach ($key in $Prefs.Keys) {
+        $value = $Prefs[$key]
+        if ($value -is [string] -or $value -is [bool] -or $value -is [int] -or $value -is [long]) { continue }
+        if ($value -is [double] -and $value -eq [math]::Floor($value)) { continue }
+        $errors += "pref '$key': допустимы строка, целое число или boolean"
+    }
+    $findings = @(Get-QualityFindings $Config $Prefs $PropertyMap)
+    foreach ($f in $findings) {
+        $warnings += "$($f.Key) = $($f.Actual): $($f.Reason) $($f.Suggestion)"
+    }
+
+    $hasWebGl  = $Config.Contains('webGl:renderer') -or $Config.Contains('webGl:parameters') -or $Config.Contains('webGl:shaderPrecisionFormats')
+    $hasWebGl2 = $Config.Contains('webGl2:parameters') -or $Config.Contains('webGl2:supportedExtensions') -or $Config.Contains('webGl2:shaderPrecisionFormats')
+    if ($Config.Contains('webGl:renderer') -and -not $Config.Contains('webGl:parameters')) {
+        $warnings += 'webGl:renderer без webGl:parameters: лимиты останутся от хоста'
+    }
+    if ($Config.Contains('webGl:parameters') -and -not $Config.Contains('webGl:renderer')) {
+        $warnings += 'webGl:parameters без webGl:renderer: строка GPU останется хостовой'
+    }
+    if ($hasWebGl2 -and $Prefs['webgl.enable-webgl2'] -eq $false) {
+        $warnings += 'есть ключи webGl2, но webgl.enable-webgl2=false'
+    }
+    if ($hasWebGl -and -not $hasWebGl2 -and $Prefs['webgl.enable-webgl2'] -ne $false) {
+        $warnings += 'WebGL2 включён, но параметров webGl2 нет: его лимиты останутся хостовыми'
+    }
+
+    return [pscustomobject]@{ Errors = $errors; Warnings = $warnings; Findings = $findings }
+}
+
+function Get-ProfileSummary([string]$Path) {
+    $name = [IO.Path]::GetFileNameWithoutExtension($Path)
+    $summary = [ordered]@{
+        Name     = $name
+        BrowserProfileArgs = @()
+        BrowserDataDir = $null
+        OS       = 'хост'
+        Browser  = ''
+        GPU      = 'хост'
+        Screen   = 'хост'
+        WebGL2   = 'да'
+        Locale   = ''
+        LangTag  = '—'
+        LangList = ''
+        TimeZone = '—'
+        Groups   = 0
+        Missing  = @()
+        MissingFields = @()
+        Findings = @()
+        Readable = $false
+        Complete = $false
+        StrictOk = $false
+        WebGlMode = '—'
+        Keys     = 0
+        WarnCount = 0
+        State    = 'ok'
+        StateText = 'ok'
+        Changed  = ''
+        Problem  = 'ok'
+        Errors   = @()
+        Warnings = @()
+        Config   = $null
+        Prefs    = $null
+        Proxy    = $null
+        ProxyText = 'нет'
+        ProxyCheck = $null
+        Generated = $null
+    }
+    try {
+        $file = Get-Item $Path
+        $summary.Changed = $file.LastWriteTime.ToString('yyyy-MM-dd HH:mm')
+        $document = Read-ProfileDocument $Path
+        if ($document -isnot [System.Collections.IDictionary]) { throw 'профиль должен быть JSON-объектом' }
+        $merged = Merge-Profile $document
+        # Без browserProfile у личности свой профиль браузера Profiles\<имя>.
+        $binding = if ($document.Contains('browserProfile')) { $document['browserProfile'] } else { @{ mode = 'isolated' } }
+        if ($binding) {
+            if ($binding -isnot [System.Collections.IDictionary]) { throw 'browserProfile должен быть объектом' }
+            switch ($binding['mode']) {
+                'registered' {
+                    $registered = $binding['name']
+                    if ($registered -isnot [string] -or $registered -notmatch '^[\w-][\w.-]*$') { throw 'Некорректное имя зарегистрированного профиля Firefox' }
+                    $summary.BrowserProfileArgs = @('-no-remote','-P',$registered)
+                }
+                'isolated' {
+                    $directory = if ($binding.Contains('directoryName')) { $binding['directoryName'] } else { $name }
+                    if ($directory -isnot [string] -or !(Test-ProfileName $directory)) { throw 'Некорректное имя каталога профиля' }
+                    $summary.BrowserDataDir = Join-Path $BrowserProfilesRoot $directory
+                    $summary.BrowserProfileArgs = @('-no-remote','-profile',$summary.BrowserDataDir)
+                }
+                default { throw 'browserProfile.mode: укажите registered или isolated' }
+            }
+        }
+        if ($document.Contains('proxy') -and $null -ne $document['proxy']) {
+            $summary.Proxy = ConvertTo-ProxySpec $document['proxy']
+            $summary.ProxyText = $summary.Proxy.Display
+        }
+        if ($document['proxyCheck'] -is [System.Collections.IDictionary]) { $summary.ProxyCheck = $document['proxyCheck'] }
+        if ($document['generated'] -is [System.Collections.IDictionary]) { $summary.Generated = $document['generated'] }
+        $config = $merged.Config
+        $prefs  = $merged.Prefs
+        $summary.Config = $config
+        $summary.Readable = $true
+        $summary.Prefs  = $prefs
+        $summary.Keys   = $config.Count
+
+        $platform = [string]$config['navigator.platform']
+        $ua       = [string]$config['navigator.userAgent']
+        if ($platform -eq 'Win32' -or $ua -match 'Windows') { $summary.OS = 'Windows' }
+        elseif ($platform -eq 'MacIntel' -or $ua -match 'Macintosh|Mac OS X') { $summary.OS = 'macOS' }
+        elseif ($platform -like 'Linux*' -or $ua -match 'Linux|X11') { $summary.OS = 'Linux' }
+        if ($ua -match 'rv:(\d+)') { $summary.Browser = "Firefox $($Matches[1])" }
+
+        $renderer = [string]$config['webGl:renderer']
+        $vendor   = [string]$config['webGl:vendor']
+        if ($renderer) { $summary.GPU = Shorten $renderer 44 }
+        elseif ($vendor) { $summary.GPU = Shorten $vendor 44 }
+
+        if ($config['screen.width'] -and $config['screen.height']) {
+            $summary.Screen = '{0}x{1}' -f $config['screen.width'], $config['screen.height']
+        }
+
+        $langAll = [string]$config['locale:all']
+        $langTag = ''
+        if ($langAll) { $langTag = ($langAll -split ',')[0].Trim() }
+        else { $langTag = (@($config['locale:language'], $config['locale:region']) | Where-Object { $_ }) -join '-' }
+        if (-not $langTag) { $langTag = [string]$config['navigator.language'] }
+        if (-not $langTag) { $langTag = '—' }
+        $summary.Locale   = $langTag
+        $summary.LangTag  = $langTag
+        $summary.LangList = if ($langAll) { $langAll } else { $langTag }
+        $summary.TimeZone = if ($config['timezone']) { [string]$config['timezone'] } else { '—' }
+
+        $required = $CompletenessGroups
+        $missing = @()
+        foreach ($group in $required.Keys) {
+            $gaps = @(foreach ($key in $required[$group]) {
+                $v = $config[$key]
+                $present = switch ($group) {
+                    # Без UA и platform браузер отдаёт свои настоящие значения —
+                    # это полная группа. Неполна только частичная подмена.
+                    'navigator'   { ($v -is [string] -and ![string]::IsNullOrWhiteSpace($v)) -or
+                                    (!$config['navigator.userAgent'] -and !$config['navigator.platform']) }
+                    'screen'      { (Test-ConfigType $v 'uint') -and $v -gt 0 }
+                    'geolocation' { Test-Number $v }
+                    'voices'      { $v -is [array] -and $v.Count -gt 0 }
+                    'locale'      { @('locale:all','locale:language','navigator.language' | Where-Object {
+                        $config[$_] -is [string] -and ![string]::IsNullOrWhiteSpace($config[$_])
+                    }).Count -gt 0 }
+                    'intl prefs'  { $prefs[$key] -is [string] -and ![string]::IsNullOrWhiteSpace($prefs[$key]) }
+                    # Без явного заголовка Firefox строит его из intl.accept_languages.
+                    'Accept-Language' { ($v -is [string] -and ![string]::IsNullOrWhiteSpace($v)) -or
+                                        ($prefs['intl.accept_languages'] -is [string] -and ![string]::IsNullOrWhiteSpace($prefs['intl.accept_languages'])) }
+                    default       { $v -is [string] -and ![string]::IsNullOrWhiteSpace($v) }
+                }
+                if (!$present) { $key }
+            })
+            if ($gaps.Count) {
+                $missing += $group
+                $summary.MissingFields += $gaps
+            }
+        }
+        $summary.Missing = $missing
+        $summary.Complete = $missing.Count -eq 0
+        $summary.Groups  = 8 - $missing.Count
+
+        $hasTables = $false
+        foreach ($tableKey in 'webGl:parameters', 'webGl:supportedExtensions', 'webGl:shaderPrecisionFormats',
+                              'webGl2:parameters', 'webGl2:supportedExtensions', 'webGl2:shaderPrecisionFormats') {
+            if ($config.Contains($tableKey)) { $hasTables = $true; break }
+        }
+        if ($hasTables) { $summary.WebGlMode = 'таблицы' }
+        elseif ($config['webGl:vendor'] -or $config['webGl:renderer']) { $summary.WebGlMode = 'строки' }
+
+        if ($prefs['webgl.enable-webgl2'] -eq $false) { $summary.WebGL2 = 'нет' }
+
+        $problems = Get-ProfileProblems $config $prefs $Properties
+        if ($summary.Proxy -and -not $config['webrtc:ipv4'] -and -not $config['webrtc:ipv6']) {
+            $problems.Warnings = @($problems.Warnings) + 'прокси есть, а webrtc:ipv4 нет: WebRTC покажет не адрес выхода прокси. «Проверить прокси» впишет его'
+        }
+        if ($summary.Proxy -and -not $summary.BrowserDataDir) {
+            $problems.Errors = @($problems.Errors) + 'прокси работает только с browserProfile.mode = isolated (своя папка профиля)'
+        }
+        $summary.Errors    = $problems.Errors
+        $summary.Findings  = $problems.Findings
+        $summary.Warnings  = $problems.Warnings
+        $summary.WarnCount = @($problems.Warnings).Count
+        $summary.StrictOk = $summary.Complete -and !$summary.Errors.Count -and !$summary.WarnCount
+        if ($problems.Errors.Count) { $summary.Problem = Shorten $problems.Errors[0] 50 }
+        if ($problems.Errors.Count) { $summary.State = 'err' }
+        elseif ($summary.Keys -eq 0) { $summary.State = 'empty' }
+        elseif ($missing.Count) { $summary.State = 'partial' }
+        elseif ($summary.WarnCount) { $summary.State = 'warn' }
+        else { $summary.State = 'ok' }
+        $summary.StateText = switch ($summary.State) {
+            'err'     { 'ошибка' }
+            'empty'   { 'пустой' }
+            'partial' { 'частичный' }
+            'warn'    { 'замечания' }
+            default   { 'ok' }
+        }
+    } catch {
+        $summary.Errors = @($_.Exception.Message)
+        $summary.Problem = Shorten $_.Exception.Message 50
+        $summary.State = 'err'
+        $summary.StateText = 'ошибка'
+    }
+    return [pscustomobject]$summary
+}
+
+function Get-ProfileNames {
+    return @(Get-ChildItem $ProfilesDir -Filter *.json -ErrorAction SilentlyContinue |
+        Sort-Object Name | ForEach-Object { $_.BaseName })
+}
+
+function Get-ProfileSummaries {
+    foreach ($name in Get-ProfileNames) {
+        Get-ProfileSummary (Join-Path $ProfilesDir ($name + '.json'))
+    }
+}
+
+function Get-CoresText([int]$Cores) {
+    $suffix = if ($Cores % 100 -ge 11 -and $Cores % 100 -le 14) { 'ядер' } elseif ($Cores % 10 -eq 1) { 'ядро' } elseif ($Cores % 10 -ge 2 -and $Cores % 10 -le 4) { 'ядра' } else { 'ядер' }
+    return "$Cores $suffix"
+}
+
+function Get-LastProfile {
+    if (-not (Test-Path $LastPath)) { return $null }
+    $name = (Get-Content $LastPath -Raw -ErrorAction SilentlyContinue).Trim().TrimStart([char]0xFEFF)
+    if ($name) { return $name }
+    return $null
+}
+
+function Set-LastProfile([string]$Name) {
+    # Подсказка для меню; сбой записи не должен мешать запуску.
+    try { [IO.File]::WriteAllText($LastPath, $Name, (New-Object System.Text.UTF8Encoding($false))) } catch { }
+}
+
+# ---- генерация профилей: клон = личность из базы + железо из пресета ----
+
+# Пресеты железа: fingerprint-presets.json — как в репозитории Camoufox, не правим;
+# my-presets.json — свои пресеты и список исключённых из случайного выбора:
+#   { "excluded": ["<id>", ...], "presets": { "windows": [ { "label": "...", "navigator": {...}, ... } ] } }
+# id пресета — первые 8 знаков SHA-1 от его железа (navigator, screen, webgl, speechVoices),
+# поэтому он не меняется при обновлении файла Camoufox, если сам пресет не менялся.
+$PresetOsKeys = @('windows', 'macos', 'linux')
+$GpuVendorNames = [ordered]@{
+    intel = 'Intel'; nvidia = 'NVIDIA'; amd = 'AMD'; apple = 'Apple'; software = 'программный'; other = 'другой'
+}
+$script:IdentityData = $null
+$script:IdentityDataKey = ''
+$script:PresetCatalog = $null
+$script:PresetCatalogKey = ''
+
+function Get-FileStamp([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if (-not $item) { return '-' }
+    return '{0}|{1}' -f $item.LastWriteTimeUtc.Ticks, $item.Length
+}
+
+function Read-IdentityData {
+    $key = Get-FileStamp $PresetsFile
+    if ($null -ne $script:IdentityData -and $script:IdentityDataKey -eq $key) { return $script:IdentityData }
+    if (-not (Test-Path $PresetsFile)) { $script:IdentityData = $null; return $null }
+    $script:IdentityData = ConvertFrom-Json ((Get-Content $PresetsFile -Raw -Encoding UTF8).TrimStart([char]0xFEFF))
+    $script:IdentityDataKey = $key
+    return $script:IdentityData
+}
+
+# Свои пресеты: всегда объект с excluded (строки) и presets.<ос> (массивы).
+function Read-MyPresets {
+    $data = [ordered]@{ excluded = @(); presets = [ordered]@{ windows = @(); macos = @(); linux = @() } }
+    if (-not (Test-Path -LiteralPath $MyPresetsFile)) { return $data }
+    $text = [IO.File]::ReadAllText($MyPresetsFile, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF)
+    if (-not $text.Trim()) { return $data }
+    try { $json = ConvertFrom-Json $text }
+    catch { throw "my-presets.json не читается: $($_.Exception.Message)" }
+    $data.excluded = @($json.excluded | Where-Object { $_ } | ForEach-Object { [string]$_ })
+    foreach ($os in $PresetOsKeys) {
+        if ($json.presets -and $json.presets.$os) { $data.presets[$os] = @($json.presets.$os | Where-Object { $_ }) }
+    }
+    return $data
+}
+
+function Save-MyPresets($Data) {
+    [void][IO.Directory]::CreateDirectory($DataDir)
+    $out = [ordered]@{ excluded = @($Data.excluded | Sort-Object -Unique); presets = [ordered]@{} }
+    foreach ($os in $PresetOsKeys) { $out.presets[$os] = @($Data.presets[$os]) }
+    $json = (Format-JsonText ($out | ConvertTo-Json -Depth 20 -Compress)) + "`n"
+    $tmp = $MyPresetsFile + '.tmp'
+    [IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+    [IO.File]::Copy($tmp, $MyPresetsFile, $true)
+    Remove-Item -LiteralPath $tmp -Force
+    $script:PresetCatalog = $null
+}
+
+# Текст для хеша: ключи по порядку, без пробелов. Не обязан быть валидным JSON.
+function ConvertTo-CanonicalText($Value) {
+    if ($null -eq $Value) { return 'null' }
+    if ($Value -is [string]) { return '"' + $Value.Replace('\', '\\').Replace('"', '\"') + '"' }
+    if ($Value -is [bool]) { if ($Value) { return 'true' } else { return 'false' } }
+    if ($Value -is [System.Collections.IDictionary]) {
+        [string[]]$keys = @($Value.Keys | ForEach-Object { [string]$_ })
+        [Array]::Sort($keys, [StringComparer]::Ordinal)
+        $parts = foreach ($k in $keys) { '"' + $k + '":' + (ConvertTo-CanonicalText $Value[$k]) }
+        return '{' + (@($parts) -join ',') + '}'
+    }
+    if ($Value -is [System.Management.Automation.PSCustomObject]) {
+        $props = @{}
+        foreach ($p in $Value.PSObject.Properties) { $props[$p.Name] = $p.Value }
+        [string[]]$keys = @($props.Keys)
+        [Array]::Sort($keys, [StringComparer]::Ordinal)
+        $parts = foreach ($k in $keys) { '"' + $k + '":' + (ConvertTo-CanonicalText $props[$k]) }
+        return '{' + (@($parts) -join ',') + '}'
+    }
+    if ($Value -is [System.Collections.IEnumerable]) {
+        $parts = foreach ($item in $Value) { ConvertTo-CanonicalText $item }
+        return '[' + (@($parts) -join ',') + ']'
+    }
+    return [Convert]::ToString($Value, [Globalization.CultureInfo]::InvariantCulture)
+}
+
+function Get-PresetId($Preset) {
+    $hardware = [ordered]@{
+        navigator = $Preset.navigator; screen = $Preset.screen; webgl = $Preset.webgl; speechVoices = $Preset.speechVoices
+    }
+    $bytes = [Text.Encoding]::UTF8.GetBytes((ConvertTo-CanonicalText $hardware))
+    $sha = [Security.Cryptography.SHA1]::Create()
+    try { $hash = $sha.ComputeHash($bytes) } finally { $sha.Dispose() }
+    return (($hash[0..3] | ForEach-Object { $_.ToString('x2') }) -join '')
+}
+
+function Get-GpuVendorKey([string]$Vendor, [string]$Renderer) {
+    foreach ($text in $Renderer, $Vendor) {
+        if (-not $text) { continue }
+        if ($text -match 'Basic Render|SwiftShader|llvmpipe|softpipe') { return 'software' }
+        if ($text -match 'NVIDIA|GeForce|Quadro') { return 'nvidia' }
+        if ($text -match '\bAMD\b|Radeon|\bATI\b') { return 'amd' }
+        if ($text -match 'Apple') { return 'apple' }
+        if ($text -match 'Intel') { return 'intel' }
+    }
+    return 'other'
+}
+
+# «ANGLE (Intel, Intel(R) HD Graphics 400 Direct3D11 vs_5_0 ps_5_0), or similar» -> «Intel(R) HD Graphics 400».
+function Get-GpuShortName([string]$Renderer) {
+    if (-not $Renderer) { return '' }
+    $name = $Renderer -replace ', or similar$', ''
+    if ($name -match '^ANGLE \((.*)\)$') {
+        $inner = $Matches[1]
+        $comma = $inner.IndexOf(', ')
+        if ($comma -ge 0) { $inner = $inner.Substring($comma + 2) }
+        $name = $inner
+    }
+    return ($name -replace '\s+Direct3D\S*.*$', '' -replace '\s+\(0x[0-9A-Fa-f]+\)', '').Trim()
+}
+
+function New-PresetItem($Preset, [string]$OsKey, [string]$Source, [int]$Index, [string[]]$Excluded) {
+    $id = Get-PresetId $Preset
+    $nav = $Preset.navigator; $screen = $Preset.screen; $webgl = $Preset.webgl
+    $cores = if ($nav.hardwareConcurrency -is [int] -or $nav.hardwareConcurrency -is [long]) { [int]$nav.hardwareConcurrency } else { $null }
+    $width = [int]$screen.width; $height = [int]$screen.height
+    $renderer = [string]$webgl.unmaskedRenderer; $vendor = [string]$webgl.unmaskedVendor
+    $gpu = if ($renderer -or $vendor) { Get-GpuVendorKey $vendor $renderer } else { '' }
+    return [pscustomobject]@{
+        Id = $id; Os = $OsKey; Source = $Source; Index = $Index
+        Label = [string]$Preset.label
+        Excluded = [bool]($Excluded -contains $id)
+        Preset = $Preset
+        Cores = $cores
+        Width = $width; Height = $height
+        Screen = $(if ($width -and $height) { "${width}x${height}" } else { '' })
+        Gpu = $gpu
+        GpuName = $(if ($renderer) { Get-GpuShortName $renderer } else { $vendor })
+        Renderer = $renderer
+        Voices = @($Preset.speechVoices | Where-Object { $_ }).Count
+        Touch = $nav.maxTouchPoints
+    }
+}
+
+# Все пресеты: сначала Camoufox (порядок файла), затем свои. Без ОС — все три.
+function Get-PresetCatalog([string]$OsKey) {
+    $key = (Get-FileStamp $PresetsFile) + ';' + (Get-FileStamp $MyPresetsFile)
+    if ($null -eq $script:PresetCatalog -or $script:PresetCatalogKey -ne $key) {
+        $items = [System.Collections.Generic.List[object]]::new()
+        $data = Read-IdentityData
+        $mine = Read-MyPresets
+        foreach ($os in $PresetOsKeys) {
+            $i = 0
+            if ($data) { foreach ($p in @($data.presets.$os)) { if ($p) { $items.Add((New-PresetItem $p $os 'camoufox' $i $mine.excluded)) }; $i++ } }
+            $i = 0
+            foreach ($p in @($mine.presets[$os])) { $items.Add((New-PresetItem $p $os 'own' $i $mine.excluded)); $i++ }
+        }
+        $script:PresetCatalog = $items.ToArray()
+        $script:PresetCatalogKey = $key
+    }
+    if (-not $OsKey) { return $script:PresetCatalog }
+    return @($script:PresetCatalog | Where-Object { $_.Os -eq $OsKey })
+}
+
+function Find-Preset([string]$Id) {
+    return @(Get-PresetCatalog | Where-Object { $_.Id -eq $Id }) | Select-Object -First 1
+}
+
+# Фильтр: @{ Cores = int[]; Screen = 'ШxВ'[]; Gpu = ключи $GpuVendorNames }. Пустое поле — любое значение.
+function Test-PresetFilter($Item, $Filter) {
+    if (-not $Filter) { return $true }
+    $cores = @($Filter.Cores | Where-Object { $_ })
+    if ($cores.Count -and -not ($cores -contains $Item.Cores)) { return $false }
+    $screens = @($Filter.Screen | Where-Object { $_ })
+    if ($screens.Count -and -not ($screens -contains $Item.Screen)) { return $false }
+    $gpus = @($Filter.Gpu | Where-Object { $_ })
+    if ($gpus.Count -and -not ($gpus -contains $Item.Gpu)) { return $false }
+    return $true
+}
+
+# Пул случайного выбора: пресеты ОС без исключённых, под фильтр.
+function Get-PresetPool([string]$OsKey, $Filter) {
+    return @(Get-PresetCatalog $OsKey | Where-Object { -not $_.Excluded -and (Test-PresetFilter $_ $Filter) })
+}
+
+function Format-PresetFilter($Filter) {
+    $parts = @()
+    if (@($Filter.Cores | Where-Object { $_ }).Count) { $parts += 'ядра ' + (@($Filter.Cores) -join '/') }
+    if (@($Filter.Screen | Where-Object { $_ }).Count) { $parts += 'экран ' + (@($Filter.Screen) -join '/') }
+    if (@($Filter.Gpu | Where-Object { $_ }).Count) { $parts += 'GPU ' + ((@($Filter.Gpu) | ForEach-Object { $GpuVendorNames[$_] }) -join '/') }
+    return ($parts -join ', ')
+}
+
+function Set-PresetExcluded([string]$Id, [bool]$On) {
+    $data = Read-MyPresets
+    $list = @($data.excluded | Where-Object { $_ -ne $Id })
+    if ($On) { $list += $Id }
+    $data.excluded = $list
+    Save-MyPresets $data
+}
+
+# Проверка текста своего пресета. Итог: @{ Errors; Warnings; Preset; Id }.
+function Test-PresetText([string]$OsKey, [string]$Text, [string]$SelfId) {
+    $errors = [System.Collections.Generic.List[string]]::new()
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    $result = [pscustomobject]@{ Errors = $errors; Warnings = $warnings; Preset = $null; Id = '' }
+    if ($OsKey -notin $PresetOsKeys) { $errors.Add("неизвестная ОС: '$OsKey'"); return $result }
+    try { $preset = ConvertFrom-Json $Text }
+    catch { $errors.Add('не JSON: ' + $_.Exception.Message); return $result }
+    if ($preset -isnot [System.Management.Automation.PSCustomObject]) { $errors.Add('пресет должен быть JSON-объектом { ... }'); return $result }
+    $known = 'label', 'navigator', 'screen', 'webgl', 'speechVoices'
+    foreach ($p in $preset.PSObject.Properties) { if ($p.Name -notin $known) { $warnings.Add("лишний ключ '$($p.Name)' (не используется)") } }
+    $isInt = { param($v) $v -is [int] -or $v -is [long] }
+
+    $nav = $preset.navigator
+    if ($nav -isnot [System.Management.Automation.PSCustomObject]) { $errors.Add("нет объекта 'navigator'") }
+    else {
+        if (-not (& $isInt $nav.hardwareConcurrency) -or $nav.hardwareConcurrency -lt 1 -or $nav.hardwareConcurrency -gt 256) {
+            $errors.Add('navigator.hardwareConcurrency: целое от 1 до 256')
+        }
+        if ($null -ne $nav.maxTouchPoints -and (-not (& $isInt $nav.maxTouchPoints) -or $nav.maxTouchPoints -lt 0)) {
+            $errors.Add('navigator.maxTouchPoints: целое, 0 и больше')
+        }
+        if ($OsKey -ne 'windows') {
+            if ([string]$nav.userAgent -notlike 'Mozilla/5.0 (*') { $errors.Add("navigator.userAgent: нужен для '$OsKey' (Mozilla/5.0 (...) ... Firefox/NN.0)") }
+            if (-not $nav.platform) { $errors.Add("navigator.platform: нужен для '$OsKey'") }
+            elseif ((Get-OsKey ([string]$nav.platform)) -ne $OsKey) { $errors.Add("navigator.platform '$($nav.platform)' не от '$OsKey'") }
+        } elseif ($nav.platform -and [string]$nav.platform -ne 'Win32') {
+            $errors.Add("navigator.platform '$($nav.platform)' не от Windows")
+        }
+    }
+
+    $screen = $preset.screen
+    if ($screen -isnot [System.Management.Automation.PSCustomObject]) { $errors.Add("нет объекта 'screen'") }
+    else {
+        foreach ($k in 'width', 'height') {
+            if (-not (& $isInt $screen.$k) -or $screen.$k -lt 320 -or $screen.$k -gt 16384) { $errors.Add("screen.${k}: целое от 320 до 16384") }
+        }
+        foreach ($pair in @(@('availWidth', 'width'), @('availHeight', 'height'))) {
+            $v = $screen.($pair[0])
+            if ($null -eq $v) { continue }
+            if (-not (& $isInt $v) -or $v -lt 1) { $errors.Add("screen.$($pair[0]): целое больше 0") }
+            elseif ((& $isInt $screen.($pair[1])) -and $v -gt $screen.($pair[1])) { $errors.Add("screen.$($pair[0]) больше screen.$($pair[1])") }
+        }
+        if ($null -ne $screen.colorDepth -and $screen.colorDepth -notin 24, 30, 32, 48) { $errors.Add('screen.colorDepth: 24, 30, 32 или 48') }
+    }
+
+    $webgl = $preset.webgl
+    if ($null -ne $webgl) {
+        if ($webgl -isnot [System.Management.Automation.PSCustomObject]) { $errors.Add("'webgl' должен быть объектом") }
+        elseif ([bool]$webgl.unmaskedVendor -ne [bool]$webgl.unmaskedRenderer) { $errors.Add('webgl: нужны оба поля, unmaskedVendor и unmaskedRenderer') }
+    }
+    $voices = $preset.speechVoices
+    if ($null -ne $voices) {
+        foreach ($v in @($voices)) {
+            if ($v -isnot [string] -or $v -notmatch '^.+:[A-Za-z]{2,3}(-[A-Za-z0-9]+)*:(local|remote)$') {
+                $errors.Add("speechVoices: строки вида 'Имя голоса:en-US:local', а не '$v'")
+                break
+            }
+        }
+    }
+    if ($null -ne $preset.label -and $preset.label -isnot [string]) { $errors.Add("'label' должен быть строкой") }
+    if ($errors.Count) { return $result }
+
+    # Пресет должен давать корректную личность.
+    try {
+        $config = ConvertFrom-Preset $preset $OsKey $null
+        if ($OsKey -eq 'windows') {
+            $voiceObjects = ConvertTo-VoiceObjects $preset.speechVoices 'windows'
+            if ($voiceObjects.Count) { $config['voices'] = @($voiceObjects) }
+        }
+        $merged = Merge-Profile ([ordered]@{ config = $config })
+        $problems = Get-ProfileProblems $merged.Config $merged.Prefs $Properties
+        foreach ($e in $problems.Errors) { $errors.Add("личность из пресета некорректна: $e") }
+    } catch { $errors.Add('не удалось собрать личность из пресета: ' + $_.Exception.Message) }
+
+    $id = Get-PresetId $preset
+    $twin = Find-Preset $id
+    if ($twin -and $twin.Id -ne $SelfId) {
+        $where = if ($twin.Source -eq 'own') { 'среди своих' } else { 'в пресетах Camoufox' }
+        $errors.Add("такой пресет уже есть $where ($($twin.Os), id $id)")
+    }
+    $result.Preset = $preset
+    $result.Id = $id
+    return $result
+}
+
+function Add-MyPreset([string]$OsKey, [string]$Text) {
+    $check = Test-PresetText $OsKey $Text
+    if ($check.Errors.Count) { return $check }
+    $data = Read-MyPresets
+    $data.presets[$OsKey] = @($data.presets[$OsKey]) + $check.Preset
+    Save-MyPresets $data
+    return $check
+}
+
+function Update-MyPreset([string]$Id, [string]$Text) {
+    $item = Find-Preset $Id
+    if (-not $item -or $item.Source -ne 'own') { throw "свой пресет '$Id' не найден" }
+    $check = Test-PresetText $item.Os $Text $Id
+    if ($check.Errors.Count) { return $check }
+    $data = Read-MyPresets
+    $list = @($data.presets[$item.Os])
+    $list[$item.Index] = $check.Preset
+    $data.presets[$item.Os] = $list
+    if ($check.Id -ne $Id -and $data.excluded -contains $Id) {
+        $data.excluded = @($data.excluded | Where-Object { $_ -ne $Id }) + $check.Id
+    }
+    Save-MyPresets $data
+    return $check
+}
+
+function Remove-MyPreset([string]$Id) {
+    $item = Find-Preset $Id
+    if (-not $item -or $item.Source -ne 'own') { throw "свой пресет '$Id' не найден" }
+    $data = Read-MyPresets
+    $list = [System.Collections.ArrayList]@($data.presets[$item.Os])
+    $list.RemoveAt($item.Index)
+    $data.presets[$item.Os] = @($list)
+    $data.excluded = @($data.excluded | Where-Object { $_ -ne $Id })
+    Save-MyPresets $data
+}
+
+# Текст пресета для правки: без PS 5.1-отступов, label первым.
+function Format-PresetText($Preset) {
+    $ordered = [ordered]@{}
+    foreach ($k in 'label', 'navigator', 'screen', 'webgl', 'speechVoices') {
+        if ($null -ne $Preset.$k) { $ordered[$k] = $Preset.$k }
+    }
+    return (Format-JsonText ($ordered | ConvertTo-Json -Depth 20 -Compress)) + "`n"
+}
+
+# Железо личности как пресет: экран, ядра, касания, WebGL-строки, голоса.
+function New-PresetFromIdentity([string]$Name) {
+    $path = Get-IdentityPath $Name
+    $document = Read-ProfileDocument $path
+    $c = $document['config']
+    if ($c -isnot [System.Collections.IDictionary]) { throw "у личности '$Name' нет объекта config" }
+    $os = Get-OsKey ([string]$c['navigator.platform'])
+    if (-not $os) { $os = 'windows' }
+    $nav = [ordered]@{}
+    if ($os -ne 'windows') {
+        if ($c['navigator.userAgent']) { $nav.userAgent = [string]$c['navigator.userAgent'] }
+        if ($c['navigator.platform']) { $nav.platform = [string]$c['navigator.platform'] }
+    }
+    $nav.hardwareConcurrency = if ($c['navigator.hardwareConcurrency']) { $c['navigator.hardwareConcurrency'] } else { 8 }
+    $nav.maxTouchPoints = if ($null -ne $c['navigator.maxTouchPoints']) { $c['navigator.maxTouchPoints'] } else { 0 }
+    $screen = [ordered]@{}
+    foreach ($k in 'width', 'height', 'colorDepth', 'availWidth', 'availHeight') {
+        if ($null -ne $c["screen.$k"]) { $screen[$k] = $c["screen.$k"] }
+    }
+    $preset = [ordered]@{ label = "из личности $Name"; navigator = $nav; screen = $screen }
+    if ($c['webGl:vendor'] -or $c['webGl:renderer']) {
+        $preset.webgl = [ordered]@{ unmaskedVendor = [string]$c['webGl:vendor']; unmaskedRenderer = [string]$c['webGl:renderer'] }
+    }
+    $voices = @($c['voices'] | Where-Object { $_ } | ForEach-Object {
+        $type = if ($_['isLocalService'] -eq $false) { 'remote' } else { 'local' }
+        '{0}:{1}:{2}' -f $_['name'], $_['lang'], $type
+    })
+    if ($voices.Count) { $preset.speechVoices = $voices }
+    return [pscustomobject]@{ Os = $os; Text = ((Format-JsonText ($preset | ConvertTo-Json -Depth 10 -Compress)) + "`n") }
+}
+
+function Get-BuildFirefoxVersion {
+    $dir = Split-Path $ExePath
+    $versionJson = Join-Path $dir 'version.json'
+    if (Test-Path $versionJson) {
+        try {
+            $j = ConvertFrom-Json ((Get-Content $versionJson -Raw -Encoding UTF8).TrimStart([char]0xFEFF))
+            if ($j.version -match '^(\d+)') { return [int]$Matches[1] }
+        } catch { }
+    }
+    $ini = Join-Path $dir 'application.ini'
+    if (Test-Path $ini) {
+        $line = Select-String -Path $ini -Pattern '^Version=(\d+)' | Select-Object -First 1
+        if ($line) { return [int]$line.Matches[0].Groups[1].Value }
+    }
+    return $null
+}
+
+function Get-OsKey([string]$Platform) {
+    if ($Platform -eq 'Win32') { return 'windows' }
+    if ($Platform -eq 'MacIntel') { return 'macos' }
+    if ($Platform -like 'Linux*') { return 'linux' }
+    return $null
+}
+
+function Get-PresetOscpu([string]$OsKey) {
+    switch ($OsKey) {
+        'windows' { return 'Windows NT 10.0; Win64; x64' }
+        'macos'   { return 'Intel Mac OS X 10.15' }
+        'linux'   { return 'Linux x86_64' }
+        default   { return $null }
+    }
+}
+
+function Get-PresetAppVersion([string]$UserAgent) {
+    if (-not ($UserAgent -match '^Mozilla/5\.0 \(([^)]*)\)')) { return $null }
+    $kept = @()
+    foreach ($token in ($Matches[1] -split ';' | ForEach-Object { $_.Trim() })) {
+        if ($token -match '^rv:' -or $token -in 'Win64', 'x64', 'Mobile', 'Tablet' -or
+            $token -like 'Linux *' -or $token -like 'Intel Mac OS X*') { continue }
+        if ($token -like 'Windows*') { $token = 'Windows' }
+        $kept += $token
+    }
+    if ($kept.Count) { return '5.0 (' + ($kept -join '; ') + ')' }
+    return $null
+}
+
+function ConvertFrom-Preset($Preset, [string]$OsKey, $Warnings) {
+    $config = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
+    $nav = $Preset.navigator
+    # Windows — ОС хоста: UA, platform, oscpu и appVersion не подменяем, Camoufox
+    # отдаёт настоящие значения своей сборки и они всегда совпадают с движком.
+    # Подмена нужна только для чужой ОС (macOS/Linux на Windows-хосте).
+    if ($OsKey -ne 'windows') {
+        $ua = [string]$nav.userAgent
+        $major = Get-BuildFirefoxVersion
+        if ($major) {
+            $ua = $ua -replace 'Firefox/\d+\.0', "Firefox/$major.0"
+            $ua = $ua -replace 'rv:\d+\.0', "rv:$major.0"
+        } elseif ($Warnings) {
+            $Warnings.Add('version.json/application.ini не найдены: оставляю версию Firefox из пресета')
+        }
+        $config['navigator.userAgent'] = $ua
+        if ($nav.platform) { $config['navigator.platform'] = [string]$nav.platform }
+        $oscpu = Get-PresetOscpu $OsKey
+        if ($oscpu) { $config['navigator.oscpu'] = $oscpu }
+        $appVersion = Get-PresetAppVersion $ua
+        if ($appVersion) { $config['navigator.appVersion'] = $appVersion }
+    }
+    if ($nav.hardwareConcurrency) { $config['navigator.hardwareConcurrency'] = $nav.hardwareConcurrency }
+    if ($null -ne $nav.maxTouchPoints) { $config['navigator.maxTouchPoints'] = $nav.maxTouchPoints }
+
+    $screen = $Preset.screen
+    if ($screen.width) { $config['screen.width'] = $screen.width }
+    if ($screen.height) { $config['screen.height'] = $screen.height }
+    if ($screen.colorDepth) {
+        $config['screen.colorDepth'] = $screen.colorDepth
+        $config['screen.pixelDepth'] = $screen.colorDepth
+    }
+    if ($screen.availWidth) { $config['screen.availWidth'] = $screen.availWidth }
+    if ($screen.availHeight) { $config['screen.availHeight'] = $screen.availHeight }
+
+    $webgl = $Preset.webgl
+    if ($webgl.unmaskedVendor) { $config['webGl:vendor'] = [string]$webgl.unmaskedVendor }
+    if ($webgl.unmaskedRenderer) { $config['webGl:renderer'] = [string]$webgl.unmaskedRenderer }
+    return $config
+}
+
+function ConvertTo-VoiceObjects($SpeechVoices, [string]$OsKey) {
+    $out = @()
+    foreach ($entry in @($SpeechVoices)) {
+        if (-not $entry -or $entry -isnot [string]) { continue }
+        $parts = $entry -split ':'
+        if ($parts.Count -lt 3) { continue }
+        $type = $parts[$parts.Count - 1]
+        $lang = $parts[$parts.Count - 2]
+        $name = ($parts[0..($parts.Count - 3)] -join ':')
+        if ($OsKey -eq 'windows') {
+            $out += [ordered]@{
+                name = $name
+                lang = $lang
+                voiceUri = 'urn:moz-tts:sapi:' + $name + '?' + $lang
+                isDefault = $false
+                isLocalService = ($type -eq 'local')
+            }
+        }
+    }
+    return $out
+}
+
+function New-CloneResult([string]$Name, $Errors, $Warnings, $OsKey, [string]$PresetId) {
+    return [pscustomobject]@{ Name = $Name; Errors = @($Errors); Warnings = @($Warnings); OsKey = $OsKey; PresetId = $PresetId }
+}
+
+# Собирает новую личность, ничего не записывая (для предпросмотра и New-CloneProfile).
+#   -Filter   @{ Cores; Screen; Gpu } — из каких пресетов тянуть жребий (Test-PresetFilter)
+#   -PresetId конкретный пресет вместо жребия (можно и исключённый)
+#   -NoGpu    не брать WebGL-строки из пресета: у личности остаются WebGL базы или настоящий GPU
+#   -NewName  если задан, проверяется, что такой личности нет (или -Force)
+# Итог: Errors, Warnings, OsKey, Document, Item (пресет из каталога), Pool (сколько было в жребии), Problems.
+function New-CloneDocument {
+    param([string]$FromName, [string]$OsOverride, [int]$Seed, $Filter, [string]$PresetId, [switch]$NoGpu,
+          [string]$NewName, [switch]$Force)
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    $r = [pscustomobject]@{ Errors = @(); Warnings = $warnings; OsKey = $null; Document = $null; Item = $null; Pool = 0; Problems = $null }
+
+    if (-not $FromName) { $r.Errors = @('укажите базовый профиль'); return $r }
+    if (!(Test-ProfileName $FromName)) { $r.Errors = @("недопустимое имя базы: '$FromName'"); return $r }
+
+    $fromPath = Join-Path $ProfilesDir ($FromName + '.json')
+    if (-not (Test-Path $fromPath)) { $r.Errors = @("базовый профиль не найден: $fromPath"); return $r }
+    if ($NewName) {
+        $newPath = Join-Path $ProfilesDir ($NewName + '.json')
+        if ((Test-Path $newPath) -and -not $Force) { $r.Errors = @("профиль '$NewName' уже существует (используйте -Force)"); return $r }
+    }
+
+    try { $base = Read-ProfileDocument $fromPath }
+    catch { $r.Errors = @("профиль '$FromName' не читается: " + $_.Exception.Message); return $r }
+    if ($base -isnot [System.Collections.IDictionary]) { $r.Errors = @("профиль '$FromName' не является JSON-объектом"); return $r }
+    if ($base['config'] -isnot [System.Collections.IDictionary]) { $r.Errors = @("у профиля '$FromName' нет объекта 'config'"); return $r }
+
+    # ОС: из базы, либо -OS. Смена ОС сбрасывает OS-специфичные блоки (WebGL, голоса).
+    $baseOs = Get-OsKey ([string]$base['config']['navigator.platform'])
+    $osChanged = $false
+    if ($OsOverride) {
+        if ($OsOverride -notin 'windows', 'macos', 'linux') { $r.Errors = @("недопустимый -OS: '$OsOverride' (windows|macos|linux)"); return $r }
+        if ($baseOs -and $OsOverride -ne $baseOs) {
+            $warnings.Add("смена ОС '$baseOs' -> '$OsOverride': WebGL-блок и голоса базы будут сброшены")
+            $osChanged = $true
+        }
+        $osKey = $OsOverride
+    } elseif ($baseOs) {
+        $osKey = $baseOs
+    } elseif (-not $base['config']['navigator.userAgent']) {
+        # Ни platform, ни UA: профиль на настоящих значениях хоста (Windows).
+        $osKey = 'windows'
+    } else {
+        $warnings.Add("у профиля '$FromName' нет navigator.platform: использую ОС хоста (windows), OS-блоки базы сбрасываются")
+        $osKey = 'windows'
+        $osChanged = $true   # блоки (WebGL/голоса) с неизвестной ОС не переносим
+    }
+    $r.OsKey = $osKey
+
+    $data = Read-IdentityData
+    $catalog = @(Get-PresetCatalog $osKey)
+    if (-not $data -and -not $catalog.Count) { $r.Errors = @("нет данных: $PresetsFile (скопируйте fingerprint-presets.json из репозитория Camoufox в presets\)"); return $r }
+    if (-not $catalog.Count) { $r.Errors = @("в fingerprint-presets.json нет пресетов для '$osKey'"); return $r }
+    if ($PresetId) {
+        $item = @($catalog | Where-Object { $_.Id -eq $PresetId }) | Select-Object -First 1
+        if (-not $item) {
+            $other = Find-Preset $PresetId
+            $r.Errors = @($(if ($other) { "пресет '$PresetId' — для '$($other.Os)', а ОС личности '$osKey' (укажите -OS $($other.Os))" }
+                            else { "пресет '$PresetId' не найден (список: -Presets)" }))
+            return $r
+        }
+        $r.Pool = 1
+    } else {
+        $pool = @(Get-PresetPool $osKey $Filter)
+        $r.Pool = $pool.Count
+        if (-not $pool.Count) {
+            $filterText = Format-PresetFilter $Filter
+            $r.Errors = @($(if ($filterText) { "нет пресетов '$osKey' под фильтр: $filterText" }
+                            else { "все пресеты '$osKey' исключены из случайного выбора" }))
+            return $r
+        }
+        $rng = if ($Seed) { [System.Random]::new($Seed) } else { [System.Random]::new() }
+        $item = $pool[$rng.Next(0, $pool.Count)]
+    }
+    $r.Item = $item
+    $preset = $item.Preset
+
+    if (@($base['config'].Keys).Count -eq 0) {
+        $warnings.Add("база '$FromName' без личности: генерирую только железо")
+    }
+
+    $newConfig = ConvertTo-DeepHashtable $base['config']
+    foreach ($key in 'navigator.userAgent', 'navigator.platform', 'navigator.oscpu', 'navigator.appVersion',
+                     'navigator.hardwareConcurrency', 'navigator.maxTouchPoints',
+                     'screen.width', 'screen.height', 'screen.availWidth', 'screen.availHeight',
+                     'screen.colorDepth', 'screen.pixelDepth') {
+        if ($newConfig.Contains($key)) { [void]$newConfig.Remove($key) }
+    }
+
+    # WebGL: сохраняем блок базы (рендерер + таблицы); строки пресета — только если их нет.
+    $hasWebGl = $false
+    foreach ($key in @($newConfig.Keys)) {
+        if ($key -like 'webGl:*' -or $key -like 'webGl2:*') { $hasWebGl = $true; break }
+    }
+    if ($hasWebGl -and $osChanged) {
+        foreach ($key in @($newConfig.Keys)) {
+            if ($key -like 'webGl:*' -or $key -like 'webGl2:*') { [void]$newConfig.Remove($key) }
+        }
+        $hasWebGl = $false
+    }
+
+    $presetConfig = ConvertFrom-Preset $preset $osKey $warnings
+    foreach ($key in $presetConfig.Keys) {
+        if ($key -like 'webGl:*') {
+            if (-not $hasWebGl -and -not $NoGpu) { $newConfig[$key] = $presetConfig[$key] }
+            continue
+        }
+        $newConfig[$key] = $presetConfig[$key]
+    }
+
+    # Голоса: Windows — всегда из пресета; смена ОС на не-Windows — убираем базы.
+    if ($osKey -eq 'windows') {
+        foreach ($k in @('voices', 'voices:speechd')) { if ($newConfig.Contains($k)) { [void]$newConfig.Remove($k) } }
+        $voices = ConvertTo-VoiceObjects $preset.speechVoices 'windows'
+        if ($voices.Count) { $newConfig['voices'] = @($voices) }
+    } elseif ($osChanged) {
+        foreach ($k in @('voices', 'voices:speechd')) { if ($newConfig.Contains($k)) { [void]$newConfig.Remove($k) } }
+    }
+
+    $document = [ordered]@{ config = $newConfig }
+    if ($base.Contains('browserProfile')) { $document['browserProfile'] = @{ mode = 'isolated' } }
+    if ($base['prefs']) { $document['prefs'] = $base['prefs'] }
+
+    # Проверяем до записи, чтобы не оставить битый файл.
+    try {
+        $merged = Merge-Profile $document
+        $problems = Get-ProfileProblems $merged.Config $merged.Prefs $Properties
+    } catch {
+        $r.Errors = @('не удалось собрать профиль: ' + $_.Exception.Message)
+        return $r
+    }
+    if ($problems.Errors.Count) {
+        $r.Errors = @($problems.Errors | ForEach-Object { "сгенерированный профиль некорректен: $_" })
+        return $r
+    }
+    $r.Document = $document
+    $r.Problems = $problems
+    return $r
+}
+
+# Текст файла новой личности: отступы по 2 пробела.
+function ConvertTo-IdentityText($Document) {
+    return (Format-JsonText ($Document | ConvertTo-Json -Depth 100 -Compress)) + "`n"
+}
+
+function New-CloneProfile {
+    param([string]$FromName, [string]$NewName, [string]$OsOverride, [int]$Seed, [switch]$Force,
+          $Filter, [string]$PresetId, [switch]$NoGpu)
+    if (-not $NewName) { return (New-CloneResult '' 'укажите имя нового профиля' @() $null) }
+    if (!(Test-ProfileName $NewName)) { return (New-CloneResult $NewName "недопустимое имя: '$NewName'" @() $null) }
+
+    $built = New-CloneDocument -FromName $FromName -OsOverride $OsOverride -Seed $Seed -Filter $Filter `
+        -PresetId $PresetId -NoGpu:$NoGpu -NewName $NewName -Force:$Force
+    if ($built.Errors.Count) { return (New-CloneResult $NewName $built.Errors @() $null) }
+
+    $newPath = Join-Path $ProfilesDir ($NewName + '.json')
+    $json = ConvertTo-IdentityText $built.Document
+    try { [IO.File]::WriteAllText($newPath, $json, (New-Object System.Text.UTF8Encoding($false))) }
+    catch { return (New-CloneResult $NewName ('не удалось записать профиль: ' + $_.Exception.Message) @() $null) }
+
+    $warnings = [System.Collections.Generic.List[string]]::new()
+    foreach ($w in $built.Warnings) { $warnings.Add([string]$w) }
+    foreach ($w in @($built.Problems.Warnings)) { $warnings.Add([string]$w) }
+    return (New-CloneResult $NewName @() $warnings.ToArray() $built.OsKey $built.Item.Id)
+}
+
+# Пишет JSON в CAMOU_<PREFIX>_1..N, срезав прежние куски этого префикса.
+function Set-CamouEnv([string]$Prefix, [string]$Json) {
+    Get-ChildItem Env: | Where-Object { $_.Name -like "$Prefix*" } |
+        ForEach-Object { Remove-Item "Env:$($_.Name)" }
+    $index = 1
+    for ($offset = 0; $offset -lt $Json.Length; $offset += $ChunkSize) {
+        $length = [Math]::Min($ChunkSize, $Json.Length - $offset)
+        Set-Item "Env:${Prefix}_$index" $Json.Substring($offset, $length)
+        $index++
+    }
+}
+
+# camoufox.cfg читает CAMOU_PREFS через ANSI getenv(), поэтому не-ASCII -> \uXXXX.
+function ConvertTo-AsciiJson([string]$Json) {
+    $builder = New-Object System.Text.StringBuilder
+    foreach ($char in $Json.ToCharArray()) {
+        if ([int]$char -gt 127) { [void]$builder.AppendFormat('\u{0:x4}', [int]$char) }
+        else { [void]$builder.Append($char) }
+    }
+    return $builder.ToString()
+}
+
+# Движок: -Exe; иначе engine\current.txt (имя папки в engine\ или абсолютный путь);
+# иначе самая новая engine\<версия>\ с camoufox.exe.
+function Resolve-EngineExe {
+    $pointer = Join-Path $EngineRoot 'current.txt'
+    if (Test-Path $pointer) {
+        $target = (Get-Content $pointer -Raw -Encoding UTF8).Trim().TrimStart([char]0xFEFF)
+        if ($target) {
+            if (-not [IO.Path]::IsPathRooted($target)) { $target = Join-Path $EngineRoot $target }
+            return Join-Path $target 'camoufox.exe'
+        }
+    }
+    $dirs = @(Get-ChildItem $EngineRoot -Directory -ErrorAction SilentlyContinue |
+        Where-Object { Test-Path (Join-Path $_.FullName 'camoufox.exe') } |
+        Sort-Object { $v = $null; if ([version]::TryParse(($_.Name -replace '-.*$', '' -replace '[^\d.]', ''), [ref]$v)) { $v } else { [version]'0.0' } }, Name)
+    if ($dirs.Count) { return Join-Path $dirs[-1].FullName 'camoufox.exe' }
+    return Join-Path $EngineRoot 'camoufox.exe'
+}
+
+# Имя папки основного движка в engine\ ($null — движка нет или current.txt
+# указывает за пределы engine\).
+function Get-ActiveEngineName {
+    $exe = Resolve-EngineExe
+    if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { return $null }
+    $dir = Split-Path $exe
+    if ((Split-Path $dir) -ne $EngineRoot) { return $null }
+    return Split-Path $dir -Leaf
+}
+
+function Set-ActiveEngine([string]$Name) {
+    $pointer = Join-Path $EngineRoot 'current.txt'
+    [IO.File]::WriteAllText($pointer, $Name + "`r`n", (New-Object Text.UTF8Encoding($false)))
+}
+
+# Установленные движки и архивы релизов (engine\archive\) для раздела «Движок».
+function Get-EngineInventory {
+    $active = Get-ActiveEngineName
+    $archiveDir = Join-Path $EngineRoot 'archive'
+    $zips = @{}
+    foreach ($z in @(Get-ChildItem $archiveDir -Filter 'camoufox-*-win.*.zip' -File -ErrorAction SilentlyContinue)) {
+        if ($z.Name -match '^camoufox-(.+)-win\.(x86_64|i686)\.zip$') { $zips[$Matches[1]] = $z }
+    }
+    $items = @()
+    foreach ($d in @(Get-ChildItem $EngineRoot -Directory -ErrorAction SilentlyContinue | Where-Object { Test-Path (Join-Path $_.FullName 'camoufox.exe') })) {
+        $stamp = Join-Path $d.FullName 'engine-overrides.stamp'
+        $items += [pscustomobject]@{
+            Version = $d.Name; Installed = $true; Active = ($d.Name -eq $active); Dir = $d.FullName
+            Overrides = (Test-Path $stamp); Zip = $zips[$d.Name]
+        }
+    }
+    foreach ($v in $zips.Keys) {
+        if (-not ($items | Where-Object { $_.Version -eq $v })) {
+            $items += [pscustomobject]@{ Version = $v; Installed = $false; Active = $false; Dir = $null; Overrides = $false; Zip = $zips[$v] }
+        }
+    }
+    return @($items | Sort-Object { $v = $null; if ([version]::TryParse(($_.Version -replace '-.*$', ''), [ref]$v)) { $v } else { [version]'0.0' } }, Version -Descending)
+}
+
+# Расширения из addons\<папка>\ (распакованные, подписанные) кладутся в профиль
+# браузера как extensions\<id>.xpi: Firefox ставит их сам и держит установленными,
+# настройки расширения сохраняются. XPI пересобирается, если версия в addons\ другая.
+function Install-ProfileAddons([string]$ProfileDir) {
+    if (-not (Test-Path $AddonsDir)) { return }
+    Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
+    $extDir = Join-Path $ProfileDir 'extensions'
+    foreach ($addon in Get-ChildItem $AddonsDir -Directory) {
+        $manifestPath = Join-Path $addon.FullName 'manifest.json'
+        if (-not (Test-Path $manifestPath)) { continue }
+        try { $manifest = Get-Content $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { Warn "addons\$($addon.Name): manifest.json не читается"; continue }
+        $id = $manifest.browser_specific_settings.gecko.id
+        if (-not $id) { $id = $manifest.applications.gecko.id }
+        if (-not $id) { Warn "addons\$($addon.Name): нет gecko id в manifest.json, пропускаю"; continue }
+        $xpi = Join-Path $extDir "$id.xpi"
+        $stamp = "$xpi.version"
+        if ((Test-Path $xpi) -and (Test-Path $stamp) -and ((Get-Content $stamp -Raw).Trim() -eq [string]$manifest.version)) { continue }
+        [void][IO.Directory]::CreateDirectory($extDir)
+        $tmp = "$xpi.tmp"
+        if (Test-Path $tmp) { Remove-Item $tmp -Force }
+        $fs = [IO.File]::Open($tmp, 'CreateNew')
+        try {
+            $zip = New-Object IO.Compression.ZipArchive($fs, [IO.Compression.ZipArchiveMode]::Create)
+            try {
+                foreach ($f in Get-ChildItem $addon.FullName -Recurse -File) {
+                    # Записи XPI — только с прямыми слешами, иначе Firefox его не примет.
+                    $entry = $f.FullName.Substring($addon.FullName.Length + 1).Replace('\', '/')
+                    [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $f.FullName, $entry)
+                }
+            } finally { $zip.Dispose() }
+        } finally { $fs.Dispose() }
+        Move-Item $tmp $xpi -Force
+        [IO.File]::WriteAllText($stamp, [string]$manifest.version)
+    }
+}
+
+# ---- движок и запуск ---------------------------------------------------
+
+# Компактный JSON -> отступы по 2 пробела. ConvertTo-Json в PowerShell 5.1
+# выравнивает вложенность широкими отступами, читать такое неудобно.
+function Format-JsonText([string]$Json) {
+    $builder = New-Object System.Text.StringBuilder
+    $depth = 0
+    $inString = $false
+    $escaped = $false
+    foreach ($ch in $Json.ToCharArray()) {
+        if ($inString) {
+            [void]$builder.Append($ch)
+            if ($escaped) { $escaped = $false }
+            elseif ($ch -eq [char]'\') { $escaped = $true }
+            elseif ($ch -eq [char]'"') { $inString = $false }
+            continue
+        }
+        if ($ch -eq [char]'"') { $inString = $true; [void]$builder.Append($ch) }
+        elseif ($ch -eq [char]'{' -or $ch -eq [char]'[') {
+            $depth++
+            [void]$builder.Append($ch).Append("`n").Append('  ' * $depth)
+        } elseif ($ch -eq [char]'}' -or $ch -eq [char]']') {
+            $depth--
+            [void]$builder.Append("`n").Append('  ' * $depth).Append($ch)
+        } elseif ($ch -eq [char]',') { [void]$builder.Append(",`n").Append('  ' * $depth) }
+        elseif ($ch -eq [char]':') { [void]$builder.Append(': ') }
+        elseif (-not [char]::IsWhiteSpace($ch)) { [void]$builder.Append($ch) }
+    }
+    return ($builder.ToString() -replace '\{\s+\}', '{}' -replace '\[\s+\]', '[]')
+}
+
+# Находит движок (-Exe или Resolve-EngineExe) и читает схему ключей и версию.
+function Initialize-CamoufoxEngine([string]$Exe) {
+    $candidate = if ($Exe) { $Exe } else { Resolve-EngineExe }
+    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $candidate = (Get-Item -LiteralPath $candidate).FullName }
+    $script:ExePath = $candidate
+    $script:Properties = if (Test-Path $candidate) { Get-PropertyMap $candidate } else { $null }
+    $script:BuildMajor = if (Test-Path -LiteralPath $candidate -PathType Leaf) { Get-BuildFirefoxVersion }
+}
+
+# Полная версия сборки (158.0.1-beta.41) из application.ini; $null, если не найдена.
+function Get-EngineVersion {
+    if (-not $ExePath) { return $null }
+    $ini = Join-Path (Split-Path $ExePath) 'application.ini'
+    if (-not (Test-Path $ini)) { return $null }
+    $line = Select-String -Path $ini -Pattern '^Version=(.+)$' | Select-Object -First 1
+    if ($line) { return $line.Matches[0].Groups[1].Value.Trim() }
+    return $null
+}
+
+# Отпечаток наших правок движка (engine-overrides\). install-engine.ps1 пишет его
+# в engine\<версия>\engine-overrides.stamp, когда накладывает правки.
+function Get-OverridesHash {
+    $dir = Join-Path $Root 'engine-overrides'
+    $text = (Get-Content (Join-Path $dir 'overrides.json') -Raw -Encoding UTF8) + "`n" +
+            (Get-Content (Join-Path $dir 'distribution\policies.json') -Raw -Encoding UTF8)
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { return (($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($text.Replace("`r", ''))) | ForEach-Object { $_.ToString('x2') }) -join '') }
+    finally { $sha.Dispose() }
+}
+
+# Что не так с движком: нет его или на него не наложены (устарели) наши правки.
+# $null — всё в порядке.
+function Get-EngineProblem {
+    if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
+        return 'движок не найден: поставьте его install-engine.cmd'
+    }
+    $stamp = Join-Path (Split-Path $ExePath) 'engine-overrides.stamp'
+    if (-not (Test-Path -LiteralPath $stamp)) { return 'на движок не наложены наши правки: install-engine.cmd -Apply' }
+    try { $current = Get-OverridesHash } catch { return $null }
+    if ((Get-Content -LiteralPath $stamp -Raw).Trim() -ne $current) {
+        return 'engine-overrides\ изменились после установки движка: install-engine.cmd -Apply'
+    }
+    return $null
+}
+
+# Итоговый конфиг личности для запуска. JSON собирается, только если ошибок нет.
+function Get-LaunchPlan([string]$Path) {
+    $summary = Get-ProfileSummary $Path
+    $plan = [pscustomobject]@{
+        Name = $summary.Name; Summary = $summary; Config = $summary.Config; Prefs = $summary.Prefs
+        ConfigJson = $null; PrefsJson = $null; UserPrefs = $null; ProxyAddon = $null
+    }
+    if (-not $summary.Errors.Count) {
+        # Прокси и WebRTC — в user.js профиля (их же видно в итоговом конфиге);
+        # логин прокси — через своё расширение, путь к нему — в config.addons.
+        $plan.UserPrefs = Get-ProxyPrefs $summary.Proxy
+        foreach ($k in $plan.UserPrefs.Keys) { $summary.Prefs[$k] = $plan.UserPrefs[$k] }
+        if ($summary.Proxy -and $summary.Proxy.Username) {
+            $plan.ProxyAddon = Get-ProxyAddonDir $summary.Name
+            $addons = @($summary.Config['addons'] | Where-Object { $_ }) + $plan.ProxyAddon
+            $summary.Config['addons'] = $addons
+        }
+        $plan.ConfigJson = $summary.Config | ConvertTo-Json -Depth 100 -Compress
+        $plan.PrefsJson  = ConvertTo-AsciiJson ($summary.Prefs | ConvertTo-Json -Depth 100 -Compress)
+    }
+    return $plan
+}
+
+# Firefox держит parent.lock открытым всё время работы и удаляет его при закрытии.
+function Test-BrowserProfileInUse([string]$Directory) {
+    if (-not $Directory) { return $false }
+    $lock = Join-Path $Directory 'parent.lock'
+    if (-not [IO.File]::Exists($lock)) { return $false }
+    try {
+        $stream = [IO.File]::Open($lock, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::None)
+        $stream.Dispose()
+        return $false
+    } catch { return $true }
+}
+
+# Готовит профиль браузера (каталог, расширения, user.js), передаёт конфиг через
+# CAMOU_* и запускает движок. Ошибки — исключением; возвращает процесс и путь к exe.
+function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs) {
+    $summary = $Plan.Summary
+    if ($summary.Errors.Count) { throw ("профиль '{0}': {1}" -f $Plan.Name, ($summary.Errors -join "`n")) }
+    if (-not (Test-Path $ExePath)) { throw "camoufox.exe не найден: $ExePath (поставьте движок install-engine.cmd или укажите путь через -Exe)" }
+    $exe = (Resolve-Path $ExePath).Path
+    $prefs = $Plan.Prefs
+    $arguments = @($BrowserArgs | Where-Object { $_ })
+
+    if ($summary.BrowserProfileArgs.Count) {
+        if (@($arguments | Where-Object { $_ -match '^[-/]{1,2}(?:p|profile|profilemanager|createprofile)(?:[=:]|$)' }).Count) {
+            throw 'Каталог Firefox уже задан в JSON профиля.'
+        }
+        if ($summary.BrowserDataDir) {
+            [void][IO.Directory]::CreateDirectory($summary.BrowserDataDir)
+            Install-ProfileAddons $summary.BrowserDataDir
+            $userJs = Join-Path $summary.BrowserDataDir 'user.js'
+            if ($prefs['intl.accept_languages'] -and ![IO.File]::Exists($userJs)) {
+                # В Firefox 158 navigator.languages читает пользовательскую ветку prefs.
+                $languages = (($prefs['intl.accept_languages'] -split ',') | ForEach-Object { $_.Trim() }) -join ', '
+                $value = ConvertTo-Json $languages -Compress
+                $tmp = Join-Path $summary.BrowserDataDir ('.user-' + [guid]::NewGuid())
+                try {
+                    [IO.File]::WriteAllText($tmp, "user_pref(`"intl.accept_languages`", $value);`r`n")
+                    try { [IO.File]::Move($tmp,$userJs) }
+                    catch [IO.IOException] { if (![IO.File]::Exists($userJs)) { throw } }
+                } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+            }
+            if ($Plan.UserPrefs) { Set-ManagedUserPrefs $summary.BrowserDataDir $Plan.UserPrefs }
+        }
+        if ($Plan.ProxyAddon) { [void](Install-ProxyAddon $Plan.Name $summary.Proxy) }
+        else { Remove-ProxyAddon $Plan.Name }
+        $arguments = $summary.BrowserProfileArgs + $arguments
+    }
+    Set-CamouEnv 'CAMOU_CONFIG' $Plan.ConfigJson
+    Set-CamouEnv 'CAMOU_PREFS'  $Plan.PrefsJson
+
+    $start = @{ FilePath = $exe; WorkingDirectory = (Split-Path $exe); PassThru = $true }
+    if ($arguments) { $start['ArgumentList'] = @($arguments | ForEach-Object { ConvertTo-ProcessArgument $_ }) }
+    $process = Start-Process @start
+    Set-LastProfile $Plan.Name
+    return [pscustomobject]@{ Process = $process; Exe = $exe }
+}
+
+# ---- правка, переименование, удаление ---------------------------------
+
+function Get-IdentityPath([string]$Name) { return Join-Path $ProfilesDir ($Name + '.json') }
+
+# Проверка текста личности до записи: те же проверки, что у файла на диске
+# (Get-ProfileSummary), на временной копии с тем же именем.
+function Test-IdentityText([string]$Name, [string]$Text) {
+    $dir = Join-Path ([IO.Path]::GetTempPath()) ('camoufox-check-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($dir)
+    try {
+        $path = Join-Path $dir ($Name + '.json')
+        [IO.File]::WriteAllText($path, $Text, (New-Object System.Text.UTF8Encoding($false)))
+        return Get-ProfileSummary $path
+    } finally {
+        Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
+}
+
+# Записывает личность, только если в ней нет ошибок. Концы строк — как в файле
+# на диске (LF или CRLF), кодировка UTF-8 без BOM.
+function Save-IdentityText([string]$Name, [string]$Text) {
+    if (!(Test-ProfileName $Name)) { throw "недопустимое имя: '$Name'" }
+    $summary = Test-IdentityText $Name $Text
+    if ($summary.Errors.Count) { return [pscustomobject]@{ Saved = $false; Summary = $summary } }
+    $path = Get-IdentityPath $Name
+    $crlf = $false
+    if (Test-Path -LiteralPath $path) { $crlf = [IO.File]::ReadAllText($path).Contains("`r`n") }
+    $text = $Text.Replace("`r`n", "`n")
+    if ($crlf) { $text = $text.Replace("`n", "`r`n") }
+    $tmp = Join-Path $ProfilesDir ('.' + $Name + '.' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        [IO.File]::WriteAllText($tmp, $text, (New-Object System.Text.UTF8Encoding($false)))
+        [IO.File]::Copy($tmp, $path, $true)
+    } finally {
+        if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) }
+    }
+    return [pscustomobject]@{ Saved = $true; Summary = (Get-ProfileSummary $path) }
+}
+
+# Где лежит профиль браузера личности. Owned = каталог назван по имени личности
+# (нет явного directoryName), поэтому едет вместе с ней при переименовании.
+# Файл с ошибками считается привязанным к Profiles\<имя>, как по умолчанию.
+function Get-IdentityBrowserDir([string]$Name) {
+    $default = Join-Path $BrowserProfilesRoot $Name
+    try { $document = Read-ProfileDocument (Get-IdentityPath $Name) } catch { $document = $null }
+    if ($document -isnot [System.Collections.IDictionary] -or -not $document.Contains('browserProfile')) {
+        return [pscustomobject]@{ Path = $default; Owned = $true; Mode = 'isolated' }
+    }
+    $binding = $document['browserProfile']
+    if ($binding -isnot [System.Collections.IDictionary]) {
+        return [pscustomobject]@{ Path = $default; Owned = $true; Mode = 'isolated' }
+    }
+    if ($binding['mode'] -eq 'registered') { return [pscustomobject]@{ Path = $null; Owned = $false; Mode = 'registered' } }
+    if ($binding.Contains('directoryName') -and $binding['directoryName'] -is [string] -and (Test-ProfileName $binding['directoryName'])) {
+        $path = Join-Path $BrowserProfilesRoot $binding['directoryName']
+        return [pscustomobject]@{ Path = $path; Owned = ($binding['directoryName'] -ceq $Name); Mode = 'isolated' }
+    }
+    return [pscustomobject]@{ Path = $default; Owned = $true; Mode = 'isolated' }
+}
+
+function Get-Favorites {
+    if (-not (Test-Path -LiteralPath $FavoritesPath)) { return @() }
+    return @([IO.File]::ReadAllLines($FavoritesPath) | ForEach-Object { $_.Trim().TrimStart([char]0xFEFF) } | Where-Object { $_ })
+}
+
+function Set-Favorites([string[]]$Names) {
+    $list = @($Names | Where-Object { $_ } | Select-Object -Unique | Sort-Object)
+    $text = if ($list.Count) { ($list -join "`n") + "`n" } else { '' }
+    [IO.File]::WriteAllText($FavoritesPath, $text, (New-Object System.Text.UTF8Encoding($false)))
+}
+
+function Set-Favorite([string]$Name, [bool]$On) {
+    $current = @(Get-Favorites)
+    if (($current -ccontains $Name) -eq $On) { return }
+    $list = @($current | Where-Object { $_ -cne $Name })
+    if ($On) { $list += $Name }
+    Set-Favorites $list
+}
+
+# ---- ярлыки на рабочем столе -------------------------------------------
+
+function Get-ShortcutIdentity([string]$Arguments) {
+    if ($Arguments -match '-Profile\s+"([^"]+)"') { return $Matches[1] }
+    if ($Arguments -match '-Profile\s+(\S+)') { return $Matches[1] }
+    return $null
+}
+
+# Camoufox.exe собирается компилятором C# из .NET Framework (есть в любой
+# Windows 10/11), если его нет или исходник либо иконка новее. Возвращает
+# путь к exe; $null — исходника нет; ошибку сборки бросает исключением.
+function Update-LauncherExe {
+    if (-not (Test-Path -LiteralPath $LauncherSource -PathType Leaf)) { return $null }
+    $exe = Get-Item -LiteralPath $LauncherExe -ErrorAction SilentlyContinue
+    $inputs = @(Get-Item -LiteralPath $LauncherSource, $LauncherIcon -ErrorAction SilentlyContinue)
+    $newest = ($inputs | ForEach-Object { $_.LastWriteTimeUtc } | Sort-Object)[-1]
+    if ($exe -and $exe.LastWriteTimeUtc -ge $newest) { return $exe.FullName }
+
+    $csc = Join-Path ([Runtime.InteropServices.RuntimeEnvironment]::GetRuntimeDirectory()) 'csc.exe'
+    if (-not (Test-Path -LiteralPath $csc)) { throw "нет компилятора .NET Framework: $csc" }
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('camoufox-' + [guid]::NewGuid().ToString('N') + '.exe')
+    $cscArgs = @('/nologo', '/target:winexe', '/optimize+', '/platform:anycpu', "/out:$tmp", '/r:System.Windows.Forms.dll')
+    if (Test-Path -LiteralPath $LauncherIcon) { $cscArgs += "/win32icon:$LauncherIcon" }
+    $cscArgs += $LauncherSource
+    try {
+        $output = (& $csc @cscArgs 2>&1 | Out-String).Trim()
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tmp)) { throw "сборка Camoufox.exe не удалась: $output" }
+        if ($exe) {
+            # Запущенный exe не перезаписать, но можно отодвинуть.
+            $old = "$LauncherExe.old"
+            Remove-Item -LiteralPath $old -Force -ErrorAction SilentlyContinue
+            try { Copy-Item -LiteralPath $tmp -Destination $LauncherExe -Force }
+            catch { Rename-Item -LiteralPath $LauncherExe -NewName (Split-Path $old -Leaf); Copy-Item -LiteralPath $tmp -Destination $LauncherExe }
+        } else {
+            Copy-Item -LiteralPath $tmp -Destination $LauncherExe
+        }
+    } finally { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    return $LauncherExe
+}
+
+# Иконка для ярлыков: копия launcher\gui\camoufox.ico на локальном диске.
+function Get-ShortcutIcon {
+    if (-not (Test-Path -LiteralPath $LauncherIcon -PathType Leaf)) {
+        if ($ExePath -and (Test-Path -LiteralPath $ExePath -PathType Leaf)) { return "$ExePath,0" }
+        return $null
+    }
+    $source = Get-Item -LiteralPath $LauncherIcon
+    $local = Get-Item -LiteralPath $LocalIcon -ErrorAction SilentlyContinue
+    if (-not $local -or $local.Length -ne $source.Length -or $local.LastWriteTimeUtc -lt $source.LastWriteTimeUtc) {
+        [void][IO.Directory]::CreateDirectory((Split-Path $LocalIcon))
+        Copy-Item -LiteralPath $source.FullName -Destination $LocalIcon -Force
+    }
+    return "$LocalIcon,0"
+}
+
+function Test-LauncherExe { return [bool](Test-Path -LiteralPath $LauncherExe -PathType Leaf) }
+
+# Ярлыки рабочего стола, которые запускают эту личность через Camoufox.exe или
+# camoufox.cmd (без -Name — все ярлыки личностей).
+function Get-IdentityShortcuts([string]$Name) {
+    foreach ($shortcut in @(Get-LauncherShortcuts)) {
+        if (-not $shortcut.Identity) { continue }
+        if (-not $Name -or $shortcut.Identity -ceq $Name) { $shortcut }
+    }
+}
+
+# Все ярлыки лаунчера на рабочем столе: личностей (Identity = имя) и окна
+# (Identity = $null: Camoufox.exe без -Profile или camoufox-gui.cmd).
+function Get-LauncherShortcuts {
+    $desktop = [Environment]::GetFolderPath('Desktop')
+    if (-not $desktop -or -not (Test-Path -LiteralPath $desktop)) { return @() }
+    $shell = New-Object -ComObject WScript.Shell
+    foreach ($file in Get-ChildItem -LiteralPath $desktop -Filter *.lnk -File -ErrorAction SilentlyContinue) {
+        try { $link = $shell.CreateShortcut($file.FullName) } catch { continue }
+        $target = $link.TargetPath
+        if ($target -ine $LauncherCmd -and $target -ine $LauncherExe -and $target -ine $GuiCmd) { continue }
+        $identity = if ($target -ine $GuiCmd) { Get-ShortcutIdentity $link.Arguments }
+        if ($target -ieq $LauncherCmd -and -not $identity) { continue }   # camoufox.cmd без личности — не наш
+        [pscustomobject]@{ Path = $file.FullName; Identity = $identity }
+    }
+}
+
+function Get-WindowShortcuts { @(Get-LauncherShortcuts) | Where-Object { -not $_.Identity } }
+
+# Цель, аргументы, стиль окна и иконка ярлыка; $Name пустой — ярлык окна.
+function Set-ShortcutLook($Link, [string]$Name) {
+    $exe = Test-LauncherExe
+    if ($Name) {
+        $Link.TargetPath = if ($exe) { $LauncherExe } else { $LauncherCmd }
+        $Link.Arguments = '-Profile "' + $Name + '"'
+        # Без Camoufox.exe консоль лаунчера свёрнута; при ошибке она останется на панели задач.
+        $Link.WindowStyle = if ($exe) { 1 } else { 7 }
+    } else {
+        $Link.TargetPath = if ($exe) { $LauncherExe } else { $GuiCmd }
+        $Link.Arguments = ''
+        $Link.WindowStyle = if ($exe) { 1 } else { 7 }
+    }
+    $Link.WorkingDirectory = $Root
+    $icon = Get-ShortcutIcon
+    if ($icon) { $Link.IconLocation = $icon }
+}
+
+function New-IdentityShortcut([string]$Name, [string]$Path) {
+    if (-not $Path) { $Path = Join-Path ([Environment]::GetFolderPath('Desktop')) ("Camoufox - $Name.lnk") }
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut($Path)
+    Set-ShortcutLook $link $Name
+    $link.Description = "Camoufox: личность $Name"
+    $link.Save()
+    return $Path
+}
+
+# Ярлык окна лаунчера «Camoufox» на рабочем столе.
+function New-WindowShortcut([string]$Path) {
+    if (-not $Path) { $Path = Join-Path ([Environment]::GetFolderPath('Desktop')) 'Camoufox.lnk' }
+    $shell = New-Object -ComObject WScript.Shell
+    $link = $shell.CreateShortcut($Path)
+    Set-ShortcutLook $link ''
+    $link.Description = 'Camoufox: окно лаунчера личностей'
+    $link.Save()
+    return $Path
+}
+
+# Приводит ярлыки лаунчера к текущему виду: через Camoufox.exe, если он есть
+# (иначе обратно на .cmd), и с иконкой по умолчанию. Старые ярлыки брали
+# иконку из camoufox.exe движка, а она пропадала при его переносе.
+function Update-Shortcuts {
+    $shell = New-Object -ComObject WScript.Shell
+    $fixed = 0
+    foreach ($shortcut in @(Get-LauncherShortcuts)) {
+        $link = $shell.CreateShortcut($shortcut.Path)
+        $before = @($link.TargetPath, $link.Arguments, $link.WindowStyle, $link.IconLocation, $link.WorkingDirectory) -join '|'
+        $arguments = $link.Arguments   # свои ключи в ярлыке (например, адрес для браузера) не трогаем
+        Set-ShortcutLook $link $shortcut.Identity
+        $link.Arguments = $arguments
+        $after = @($link.TargetPath, $link.Arguments, $link.WindowStyle, $link.IconLocation, $link.WorkingDirectory) -join '|'
+        if ($before -ne $after) { $link.Save(); $fixed++ }
+    }
+    return $fixed
+}
+
+function Remove-IdentityShortcuts([string]$Name) {
+    $removed = 0
+    foreach ($shortcut in @(Get-IdentityShortcuts $Name)) {
+        Remove-Item -LiteralPath $shortcut.Path -Force
+        $removed++
+    }
+    return $removed
+}
+
+# Переименовывает файл личности, её профиль браузера (если каталог назван по
+# имени личности), избранное, .last и ярлыки. Браузер должен быть закрыт.
+function Rename-Identity([string]$Name, [string]$NewName) {
+    if (!(Test-ProfileName $NewName)) { throw "недопустимое имя: '$NewName'" }
+    $old = Get-IdentityPath $Name
+    $new = Get-IdentityPath $NewName
+    if (-not (Test-Path -LiteralPath $old)) { throw "личность не найдена: $old" }
+    $caseOnly = $Name -ieq $NewName
+    if ($Name -ceq $NewName) { throw 'новое имя совпадает со старым' }
+    if (-not $caseOnly -and (Test-Path -LiteralPath $new)) { throw "личность '$NewName' уже есть" }
+
+    $browser = Get-IdentityBrowserDir $Name
+    if ($browser.Path -and (Test-BrowserProfileInUse $browser.Path)) { throw "браузер с личностью '$Name' открыт: закройте его и повторите" }
+    $moveDir = $browser.Owned -and $browser.Path -and (Test-Path -LiteralPath $browser.Path)
+    $newDir = Join-Path $BrowserProfilesRoot $NewName
+    if ($moveDir -and -not $caseOnly -and (Test-Path -LiteralPath $newDir)) {
+        throw "каталог профиля браузера '$NewName' уже существует: $newDir"
+    }
+
+    # Смена только регистра: через временное имя, иначе Windows считает имена равными.
+    $step = if ($caseOnly) { Join-Path $ProfilesDir ('.rename-' + [guid]::NewGuid().ToString('N') + '.json') } else { $new }
+    [IO.File]::Move($old, $step)
+    if ($caseOnly) { [IO.File]::Move($step, $new) }
+    $dirRenamed = $false
+    if ($moveDir) {
+        try {
+            if ($caseOnly) {
+                $tmpDir = Join-Path $BrowserProfilesRoot ('.rename-' + [guid]::NewGuid().ToString('N'))
+                [IO.Directory]::Move($browser.Path, $tmpDir)
+                [IO.Directory]::Move($tmpDir, $newDir)
+            } else {
+                [IO.Directory]::Move($browser.Path, $newDir)
+            }
+            $dirRenamed = $true
+        } catch {
+            [IO.File]::Move($new, $old)
+            throw "профиль браузера не переименован, личность оставлена как была: $($_.Exception.Message)"
+        }
+    }
+
+    $favorite = @(Get-Favorites) -ccontains $Name
+    if ($favorite) { Set-Favorite $Name $false; Set-Favorite $NewName $true }
+    if ((Get-LastProfile) -ceq $Name) { Set-LastProfile $NewName }
+    $shortcuts = 0
+    foreach ($shortcut in @(Get-IdentityShortcuts $Name)) {
+        $target = $shortcut.Path
+        $default = Join-Path ([Environment]::GetFolderPath('Desktop')) ("Camoufox - $Name.lnk")
+        if ($target -ieq $default) {
+            Remove-Item -LiteralPath $target -Force
+            $target = $null
+        }
+        [void](New-IdentityShortcut $NewName $target)
+        $shortcuts++
+    }
+    $note = if ($dirRenamed) { 'профиль браузера переименован' }
+            elseif (-not $browser.Path) { 'профиль браузера зарегистрирован в Firefox, не трогал' }
+            elseif (-not $browser.Owned) { "профиль браузера задан явно ($($browser.Path)), не трогал" }
+            else { 'профиля браузера ещё нет' }
+    return [pscustomobject]@{ Name = $NewName; BrowserDirRenamed = $dirRenamed; Shortcuts = $shortcuts; Note = $note }
+}
+
+# Переносит личность и её профиль браузера в $TrashRoot\<дата> <имя>\,
+# убирает из избранного, .last и ярлыки. Браузер должен быть закрыт.
+function Remove-Identity([string]$Name) {
+    $path = Get-IdentityPath $Name
+    if (-not (Test-Path -LiteralPath $path)) { throw "личность не найдена: $path" }
+    $browser = Get-IdentityBrowserDir $Name
+    if ($browser.Path -and (Test-BrowserProfileInUse $browser.Path)) { throw "браузер с личностью '$Name' открыт: закройте его и повторите" }
+
+    $trash = Join-Path $TrashRoot ((Get-Date).ToString('yyyy-MM-dd HHmmss') + ' ' + $Name)
+    [void][IO.Directory]::CreateDirectory($trash)
+    # Сначала профиль браузера: его чаще держит открытым кто-то ещё (антивирус,
+    # индексатор). Если не вышло, личность остаётся на месте.
+    $profileMoved = $false
+    if ($browser.Owned -and $browser.Path -and (Test-Path -LiteralPath $browser.Path)) {
+        try {
+            Move-Item -LiteralPath $browser.Path -Destination (Join-Path $trash 'profile') -ErrorAction Stop
+            $profileMoved = $true
+        } catch {
+            Remove-Item -LiteralPath $trash -Recurse -Force -ErrorAction SilentlyContinue
+            throw "профиль браузера не перенесён, личность не тронута: $($_.Exception.Message)"
+        }
+    }
+    Copy-Item -LiteralPath $path -Destination (Join-Path $trash ($Name + '.json')) -ErrorAction Stop
+    Remove-Item -LiteralPath $path -Force
+
+    Set-Favorite $Name $false
+    if ((Get-LastProfile) -ceq $Name) { Remove-Item -LiteralPath $LastPath -Force -ErrorAction SilentlyContinue }
+    $shortcuts = Remove-IdentityShortcuts $Name
+    return [pscustomobject]@{ Trash = $trash; ProfileMoved = $profileMoved; Shortcuts = $shortcuts }
+}

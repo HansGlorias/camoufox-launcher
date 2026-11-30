@@ -2251,7 +2251,7 @@ function New-LauncherCard {
     $tone = ''
     if ($st -and $st['newer']) { $rows += New-Text "Вышла $($st['latest']). Личности, профили браузера, движок и генератор при обновлении не трогаются." 'WarnBrush' 12.5; $tone = 'warn' }
     elseif ($st) { $rows += New-Text 'Стоит последняя версия.' 'OkBrush' 12.5 }
-    if ($isGit) { $rows += New-Text 'Папка — git-клон: обновление через git pull, кнопка «Обновить» выключена.' 'DimBrush' 12 }
+    if ($isGit) { $rows += New-Text 'Папка — git-клон: «Обновить» делает git pull --ff-only (если нет незакоммиченных правок), версия — по тегам GitHub.' 'DimBrush' 12 }
     if ($script:UpdateError) { $rows += New-Text $script:UpdateError 'ErrBrush' 12.5; $tone = 'err' }
 
     $checking = Test-TaskRunning 'update-check'; $updating = Test-TaskRunning 'self-update'
@@ -2259,8 +2259,8 @@ function New-LauncherCard {
     $wrap = New-Object System.Windows.Controls.WrapPanel
     $wrap.Margin = '0,8,0,0'
     if ($st -and $st['newer']) {
-        $up = New-Button "Обновить до $($st['latest'])" ([string][char]0xE896) { Start-SelfUpdate } $null 'BtnPrimary'
-        $up.IsEnabled = -not $isGit -and -not $updating -and -not $checking
+        $up = New-Button ("Обновить до $($st['latest'])" + $(if ($isGit) { ' (git pull)' } else { '' })) ([string][char]0xE896) { Start-SelfUpdate } $null 'BtnPrimary'
+        $up.IsEnabled = -not $updating -and -not $checking
         $up.Margin = '0,0,8,0'
         [void]$wrap.Children.Add($up)
     }
@@ -2308,8 +2308,12 @@ function Complete-UpdateCheck($Result, $Context) {
 function Start-SelfUpdate {
     $st = $script:UpdateState
     if (Test-EditorDirty) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
-    $answer = Show-Dialog -Title "Обновить лаунчер до $($st['latest'])?" -Buttons @('Обновить', 'Отмена') `
-        -Message ("Скачаю архив релиза с GitHub, сверю SHA256 и положу его файлы поверх этой папки. Не трогаются: identities\, свои пресеты, engine\, runtime\, addons\ и профили браузера. Заменённые файлы сохранятся в $LauncherStateDir\update-backup\. Потом окно попросит перезапуск.")
+    $message = if (Test-LauncherIsGit) {
+        'Папка — git-клон: сделаю git pull --ff-only. Если в отслеживаемых файлах есть незакоммиченные правки, ничего не трону и скажу. Личности, свои пресеты, engine\, runtime\ и профили браузера в git не хранятся и не меняются. Потом окно попросит перезапуск.'
+    } else {
+        "Скачаю архив релиза с GitHub, сверю SHA256 и положу его файлы поверх этой папки. Не трогаются: identities\, свои пресеты, engine\, runtime\, addons\ и профили браузера. Заменённые файлы сохранятся в $LauncherStateDir\update-backup\. Потом окно попросит перезапуск."
+    }
+    $answer = Show-Dialog -Title "Обновить лаунчер до $($st['latest'])?" -Buttons @('Обновить', 'Отмена') -Message $message
     if ($answer.Index -ne 0) { return }
     $script:UpdateError = $null
     if (Start-BackgroundTask 'self-update' 'self-update' @{} 'Complete-SelfUpdate' @{ Title = 'обновление лаунчера' }) {
@@ -2329,8 +2333,9 @@ function Complete-SelfUpdate($Result, $Context) {
     Import-UpdateState
     if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
     $backup = if ($d['backup']) { " Прежние файлы — в $($d['backup'])." } else { '' }
+    $what = if ($d['git']) { 'Сделан git pull.' } else { "Заменено файлов: $($d['changed']), новых: $($d['added']).$backup" }
     $answer = Show-Dialog -Title "Лаунчер обновлён до $($d['to'])" -Buttons @('Перезапустить окно', 'Позже') `
-        -Message ("Заменено файлов: $($d['changed']), новых: $($d['added']).$backup Окно работает на старом коде, пока его не перезапустить.")
+        -Message ("$what Окно работает на старом коде, пока его не перезапустить.")
     Set-Status "Лаунчер обновлён: $($d['from']) → $($d['to'])" 'ok'
     if ($answer.Index -eq 0) { Restart-LauncherWindow }
 }

@@ -619,16 +619,31 @@ function Get-LauncherVersion {
     $file = Join-Path $Root 'version.txt'
     if (Test-Path -LiteralPath $file) { return ([IO.File]::ReadAllText($file)).Trim() }
     if (Test-LauncherIsGit) {
-        # Вывод читается целиком: Select-Object -First обрывает git, и код выхода случайный.
-        try {
-            $out = @(& git -C $Root describe --tags --always 2>$null)
-            if ($LASTEXITCODE -eq 0 -and $out.Count -and $out[0]) { return [string]$out[0] }
-        } catch { }
+        $r = Invoke-Git @('describe', '--tags', '--always')
+        if ($r.Code -eq 0 -and $r.Out) { return ($r.Out -split "`r?`n")[0].Trim() }
     }
     return $null
 }
 
 function Test-LauncherIsGit { return [bool](Test-Path -LiteralPath (Join-Path $Root '.git')) }
+
+# git в папке лаунчера отдельным процессом: PowerShell 5.1 при
+# ErrorActionPreference = Stop падает от любой строки git в stderr.
+# Итог: Code, Out (stdout), Err (stderr); git не найден — Code = -1.
+function Invoke-Git([string[]]$Arguments, [int]$TimeoutSec = 60) {
+    $psi = New-Object Diagnostics.ProcessStartInfo
+    $psi.FileName = 'git'
+    $psi.Arguments = (@('-C', "`"$Root`"") + @($Arguments | ForEach-Object { if ($_ -match '\s') { "`"$_`"" } else { $_ } })) -join ' '
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8; $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $psi.EnvironmentVariables['GIT_TERMINAL_PROMPT'] = '0'
+    try { $p = [Diagnostics.Process]::Start($psi) } catch { return [pscustomobject]@{ Code = -1; Out = ''; Err = 'git не найден' } }
+    $errTask = $p.StandardError.ReadToEndAsync(); $outTask = $p.StandardOutput.ReadToEndAsync()
+    if (-not $p.WaitForExit($TimeoutSec * 1000)) { try { $p.Kill() } catch { }; return [pscustomobject]@{ Code = -1; Out = ''; Err = "git не ответил за $TimeoutSec с" } }
+    $p.WaitForExit()
+    return [pscustomobject]@{ Code = $p.ExitCode; Out = $outTask.Result.Trim(); Err = $errTask.Result.Trim() }
+}
 
 # 'v0.0.3' / 'v0.0.3-2-gabc' -> [version] 0.0.3; $null, если не похоже на версию.
 function ConvertTo-LauncherVersion([string]$Tag) {
@@ -683,6 +698,9 @@ function Get-LauncherLatestRelease {
 # Проверка обновления: итог пишется в update-check.json (окно показывает его
 # сразу при следующем запуске, не дожидаясь сети).
 function Test-LauncherUpdate {
+    # В git-клоне версия — git describe по локальным тегам: без свежих тегов
+    # клон на коде новой версии считал бы себя старым.
+    if (Test-LauncherIsGit) { [void](Invoke-Git @('fetch', '--tags', '--quiet', 'origin') 60) }
     $current = Get-LauncherVersion
     $latest = Get-LauncherLatestRelease
     $cur = ConvertTo-LauncherVersion $current
@@ -718,11 +736,28 @@ function Test-UpdateKeep([string]$Relative) {
     return $false
 }
 
-# Ставит последний релиз поверх этой папки. В git-клоне не работает: там
-# обновление — git pull (иначе рабочая копия разойдётся с репозиторием).
+# Обновление git-клона: git pull --ff-only (архив поверх рабочей копии
+# разошёлся бы с репозиторием). Свои незакоммиченные правки не трогаем.
+function Install-LauncherGitUpdate([scriptblock]$Progress) {
+    $say = { param($t) if ($Progress) { & $Progress $t } }
+    $from = Get-LauncherVersion
+    $dirty = Invoke-Git @('status', '--porcelain', '--untracked-files=no')
+    if ($dirty.Code -ne 0) { throw "git status: $($dirty.Err)" }
+    if ($dirty.Out) { throw "в папке есть незакоммиченные правки — git pull не запускаю:`n$($dirty.Out)" }
+    & $say 'git pull --ff-only...'
+    $pull = Invoke-Git @('pull', '--ff-only', '--quiet') 180
+    if ($pull.Code -ne 0) { throw "git pull: $(if ($pull.Err) { $pull.Err } else { $pull.Out })" }
+    [void](Invoke-Git @('fetch', '--tags', '--quiet', 'origin') 60)
+    $to = Get-LauncherVersion
+    & $say "готово: $from -> $to"
+    Test-LauncherUpdate | Out-Null
+    return [ordered]@{ from = $from; to = $to; changed = $(if ($from -ne $to) { 'git pull' } else { 0 }); added = 0; kept = 0; backup = $null; git = $true }
+}
+
+# Ставит последний релиз поверх этой папки (в git-клоне — git pull).
 function Install-LauncherUpdate([scriptblock]$Progress) {
     $say = { param($t) if ($Progress) { & $Progress $t } }
-    if (Test-LauncherIsGit) { throw 'папка лаунчера — git-клон: обновляйте через git pull' }
+    if (Test-LauncherIsGit) { return Install-LauncherGitUpdate $Progress }
     $current = Get-LauncherVersion
     $rel = Get-LauncherLatestRelease
     if (-not $rel.zipUrl -or -not $rel.sumsUrl) { throw "в релизе $($rel.tag) нет архива лаунчера или SHA256SUMS.txt" }

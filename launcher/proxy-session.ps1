@@ -38,7 +38,9 @@
     личностями, в git не попадает, общий для VM и хоста на общей папке.
 #>
 
-$ProxyAccountsFile    = Join-Path $DataDir 'proxy-accounts.json'
+# CAMOUFOX_PROXY_ACCOUNTS — другой файл учёток (проверки окна и командной строки,
+# чтобы не трогать настоящий).
+$ProxyAccountsFile    = if ($env:CAMOUFOX_PROXY_ACCOUNTS) { $env:CAMOUFOX_PROXY_ACCOUNTS } else { Join-Path $DataDir 'proxy-accounts.json' }
 $ProxyAccountsExample = Join-Path $Root 'examples\proxy-accounts.example.json'
 $ProxyJournalPath     = Join-Path $ProfilesDir '.proxy-journal.log'
 $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'

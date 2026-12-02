@@ -12,6 +12,8 @@
     Виды:
       proxy-check     {name, newIp, repin}                Test-IdentityProxy (с учёткой — подбор метки сеанса)
       proxy-apply     {name, check}                       Set-IdentityFromProxyCheck
+      account-check   {name, country}                     Test-ProxyAccountLive (один заход через учётку)
+      batch           {account, country, values, count, prefix, folder, os}  New-IdentityBatch
       generate        {name, os, proxy, country, preset, drawnScreen}  New-GeneratedIdentity
       releases        {}                                  релизы движка на GitHub
       engine          {args: [...]}                       install-engine.ps1 с этими ключами
@@ -71,6 +73,15 @@ try {
         'proxy-check' {
             Add-Log "проверяю прокси личности $($req['name'])..."
             $data = Test-IdentityProxy $req['name'] -NewIp:([bool]$req['newIp']) -Repin:([bool]$req['repin']) -Progress { param($t) Add-Log $t }
+        }
+        'account-check' {
+            Add-Log "проверяю учётку $($req['name'])..."
+            $data = Test-ProxyAccountLive $req['name'] $req['country']
+        }
+        'batch' {
+            Add-Log "пачка: $($req['count']) личностей по учётке $($req['account'])..."
+            $data = New-IdentityBatch -Account $req['account'] -Country $req['country'] -Values $req['values'] -Count ([int]$req['count']) `
+                -Prefix $req['prefix'] -Folder $req['folder'] -Os $req['os'] -Progress { param($t) Add-Log $t }
         }
         'proxy-apply' {
             $c = $req['check']

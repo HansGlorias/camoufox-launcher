@@ -14,7 +14,9 @@
 $ErrorActionPreference = 'Stop'
 $Root        = Split-Path $PSScriptRoot   # корень проекта
 $EngineRoot  = Join-Path $Root 'engine'
-$ProfilesDir = Join-Path $Root 'identities'
+# CAMOUFOX_IDENTITIES — другая папка личностей (проверки окна и командной строки
+# на копиях, чтобы не трогать настоящие личности, папки и журнал IP).
+$ProfilesDir = if ($env:CAMOUFOX_IDENTITIES) { $env:CAMOUFOX_IDENTITIES } else { Join-Path $Root 'identities' }
 $DataDir     = Join-Path $Root 'presets'
 $PresetsFile = Join-Path $DataDir 'fingerprint-presets.json'
 $MyPresetsFile = Join-Path $DataDir 'my-presets.json'   # свои пресеты и исключённые из жребия

@@ -267,7 +267,10 @@ function Get-BatchNames([string]$Prefix, [int]$Count) {
 function New-IdentityBatch {
     param([string]$Account, [string]$Country, $Values, [int]$Count, [string]$Prefix, [string]$Folder,
           [string]$Os = 'windows', [scriptblock]$Progress)
-    $batchSay = { param($t) if ($Progress) { [void](& $Progress $t) } }
+    # Замыкания: внутри New-GeneratedIdentity есть свой $Progress, и блок без
+    # замыкания нашёл бы его (видимость в PowerShell динамическая) и вызвал сам себя.
+    $batchSay = { param($t) if ($Progress) { [void](& $Progress $t) } }.GetNewClosure()
+    $inner = { param($t) & $batchSay "  $t" }.GetNewClosure()
     if ($Count -lt 1 -or $Count -gt 100) { throw 'сколько личностей: от 1 до 100' }
     [void](Get-ProxyAccount $Account)
     $vals = [ordered]@{}
@@ -283,7 +286,7 @@ function New-IdentityBatch {
         $i++
         & $batchSay "[$i/$Count] ${name}: $refText"
         try {
-            $r = New-GeneratedIdentity -Name $name -Os $Os -Proxy $refText -Progress { param($t) & $batchSay "  $t" }
+            $r = New-GeneratedIdentity -Name $name -Os $Os -Proxy $refText -Progress $inner
             if (-not $r.Saved) { throw ('не записано: ' + ($r.Summary.Errors -join '; ')) }
             if ($Folder) { Set-IdentityFolder @($name) $Folder }
             $pin = $null

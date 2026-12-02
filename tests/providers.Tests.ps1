@@ -194,6 +194,7 @@ Describe 'Пачка личностей (camoucore — мок)' {
     $script:BatchCalls = @()
     Mock New-GeneratedIdentity {
         $script:BatchCalls += "$Name|$Proxy"
+        if ($Progress) { & $Progress 'ход работы' }
         if ($Name -eq 'id-test-4') { throw 'у поставщика нет IP под фильтр (503 NO_RAY)' }
         $doc = [ordered]@{ proxy = (ConvertFrom-ProxyRef (ConvertFrom-ProxyRefText $Proxy)); proxyPin = [ordered]@{ country = 'ID'; asn = @(9340); region = 'Jakarta' }; config = [ordered]@{ timezone = 'Asia/Jakarta' } }
         [IO.File]::WriteAllText((Join-Path $ProfilesDir "$Name.json"), (ConvertTo-IdentityText $doc))
@@ -201,7 +202,10 @@ Describe 'Пачка личностей (camoucore — мок)' {
     }
 
     It 'имена продолжают нумерацию, неудачная — в отчёте, остальные создаются и ложатся в папку' {
-        $r = New-IdentityBatch -Account 'di' -Country 'ID' -Count 3 -Prefix 'id-test' -Folder 'ID пачка'
+        $script:BatchLog = @()
+        $r = New-IdentityBatch -Account 'di' -Country 'ID' -Count 3 -Prefix 'id-test' -Folder 'ID пачка' -Progress { param($t) $script:BatchLog += $t }
+        # Ход работы генерации доходит до вызывающего (и не зацикливается).
+        @($script:BatchLog | Where-Object { $_ -match 'ход работы' }).Count | Should Be 3
         @($script:BatchCalls | ForEach-Object { ($_ -split '\|')[0] }) | Should Be @('id-test-3', 'id-test-4', 'id-test-5')
         ($script:BatchCalls[0] -split '\|')[1] | Should Be '@di country=id'
         @($r.Created | ForEach-Object { $_.Name }) | Should Be @('id-test-3', 'id-test-5')

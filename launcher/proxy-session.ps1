@@ -182,9 +182,15 @@ function ConvertTo-ProxyAccount([string]$Name, $Value) {
         Name = $Name; Server = $null; Username = ''; Password = ''; Ttl = $null; Note = $null; Errors = @(); Host = $null
         PortFrom = $null; PortTo = $null; HoldMinutes = 120   # липкость портом: socks5://шлюз:{port}, ports "10000-10099"
         StateJoin = ''   # чем склеивать слова региона в токен state: '' — westjava, '_' — west_java
+        # Учётка по встроенному поставщику (proxy-providers.ps1): шаблон из кода, пароль как есть.
+        Provider = $null; ProviderTitle = 'свой шаблон'; Verified = $null; Protocol = $null; Login = $null
+        PasswordLiteral = $false; MaxTtl = $null
     }
     if ($Name -notmatch '^[\w.-]+$') { $a.Errors += "имя '$Name': латиница, цифры, точка, дефис" }
     if ($Value -isnot [System.Collections.IDictionary]) { $a.Errors += 'нужен объект { server, username, password }'; return $a }
+    if ($Value['provider'] -is [string] -and $Value['provider'] -ne 'custom' -and -not $Value.Contains('server')) {
+        return (ConvertTo-ProviderProxyAccount $a $Value)
+    }
     foreach ($k in $Value.Keys) {
         if ($k -notin 'server', 'username', 'password', 'ttl', 'ports', 'holdMinutes', 'stateJoin', 'note', 'provider' -and -not $k.StartsWith('_')) {
             $a.Errors += "неизвестное поле '$k' (есть server, username, password, ttl, ports, holdMinutes, stateJoin, note)"
@@ -225,7 +231,7 @@ function ConvertTo-ProxyAccount([string]$Name, $Value) {
     }
     if (-not $a.Username) { $a.Errors += 'нет username (шаблон логина)' }
     if (($a.Username + $a.Password) -match 'ВАШ_') { $a.Errors += 'учётка не заполнена: замените ВАШ_ЛОГИН и ВАШ_ПАРОЛЬ своими из кабинета' }
-    $names = @(Get-ProxyTemplateNames ($a.Username + ' ' + $a.Password))
+    $names = @(Get-ProxyTemplateNames (Get-ProxyAccountTemplateText $a))
     if ($names -notcontains 'session' -and -not $portMode) {
         $a.Errors += 'нет липкости: нужна метка {session} в логине или {port} в server (порт на липкий IP), иначе IP менялся бы на каждом запросе'
     }
@@ -234,6 +240,12 @@ function ConvertTo-ProxyAccount([string]$Name, $Value) {
         if (-not (Test-Number $ttl) -or $ttl -le 0) { $a.Errors += 'ttl: положительное число (единицы — как у поставщика)' } else { $a.Ttl = $ttl }
     }
     return $a
+}
+
+# Текст шаблонов учётки (логин и, если он шаблон, пароль) — для поиска подстановок.
+function Get-ProxyAccountTemplateText($Account) {
+    if ($Account.PasswordLiteral) { return [string]$Account.Username }
+    return ([string]$Account.Username + ' ' + [string]$Account.Password)
 }
 
 function Get-ProxyAccount([string]$Name) {
@@ -353,14 +365,14 @@ function Get-ProxyRefSpec($Ref, $Account, [int]$N, $Port) {
     $session = Get-ProxySessionLabel $sid $N
     $values = Get-ProxyTemplateValues $Ref $Account $session
     $user = Expand-ProxyTemplate $Account.Username $values
-    $pass = if ($Account.Password) { Expand-ProxyTemplate $Account.Password $values } else { '' }
+    $pass = if ($Account.PasswordLiteral) { [string]$Account.Password } elseif ($Account.Password) { Expand-ProxyTemplate $Account.Password $values } else { '' }
     $server = $Account.Server
     $label = $session
     $usedPort = $null
     if (Test-ProxyPortMode $Account) {
         $usedPort = if ($Port) { [int]$Port } elseif ($Ref.Port) { [int]$Ref.Port } else { $Account.PortFrom }
         $server = $server.Replace('{port}', [string]$usedPort)
-        $usesSession = @(Get-ProxyTemplateNames ($Account.Username + ' ' + $Account.Password)) -contains 'session'
+        $usesSession = @(Get-ProxyTemplateNames (Get-ProxyAccountTemplateText $Account)) -contains 'session'
         $label = if ($usesSession) { "${session}:$usedPort" } else { ":$usedPort" }
     }
     $spec = ConvertTo-ProxySpec ([ordered]@{ server = $server; username = $user; password = $pass })
@@ -557,7 +569,7 @@ function ConvertTo-ProxyRegionToken([string]$Region, [string]$Join = '') {
 # город быстро пустеет. Задан свой city — свой state не дописывается.
 function Get-ProxyAutoValues($Ref, $Account, $Info) {
     $add = [ordered]@{}
-    $names = @(Get-ProxyTemplateNames ($Account.Username + ' ' + $Account.Password))
+    $names = @(Get-ProxyTemplateNames (Get-ProxyAccountTemplateText $Account))
     if ($names -contains 'asn' -and -not $Ref.Values.Contains('asn') -and $null -ne $Info.Asn) { $add['asn'] = [string]$Info.Asn }
     $optional = @(Get-ProxyTemplateOptionalNames $Account.Username)
     if ($optional -contains 'state' -and -not $Ref.Values.Contains('state') -and -not $Ref.Values.Contains('city') -and $Info.Region) {

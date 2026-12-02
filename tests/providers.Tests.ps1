@@ -1,0 +1,224 @@
+﻿#Requires -Version 5.1
+<#
+    Тесты встроенных поставщиков, учёток без ручного JSON, строк для
+    копирования, пачки личностей и папок (Pester 3.4). Всё на диск — в TestDrive:.
+#>
+
+$CoreScript = Join-Path (Split-Path $PSScriptRoot) 'launcher\camoufox-core.ps1'
+. $CoreScript
+Initialize-CamoufoxEngine
+
+function New-DiAccount([string]$Login = 'abc123', [string]$Password = 'p@ss:w/rd', [string]$Protocol = 'socks5') {
+    return [ordered]@{ provider = 'dataimpulse'; login = $Login; password = $Password; protocol = $Protocol }
+}
+
+Describe 'Адаптер DataImpulse' {
+    It 'шлюз и порт по протоколу, хвост логина из кода' {
+        $a = ConvertTo-ProxyAccount 'di' (New-DiAccount)
+        @($a.Errors).Count | Should Be 0
+        $a.Server | Should Be 'socks5://gw.dataimpulse.com:824'
+        $a.Ttl | Should Be 120
+        $a.Verified | Should Be $true
+        (ConvertTo-ProxyAccount 'di' (New-DiAccount -Protocol 'http')).Server | Should Be 'http://gw.dataimpulse.com:823'
+    }
+    It 'сборка логина: все параметры и метка сеанса' {
+        $a = ConvertTo-ProxyAccount 'di' (New-DiAccount)
+        $ref = ConvertTo-ProxyRef ([ordered]@{ account = 'di'; values = [ordered]@{ country = 'id'; state = 'jakarta'; city = 'jakarta'; asn = '9340' }; sessionId = 'abcd1234'; n = 3 })
+        $spec = Get-ProxyRefSpec $ref $a 3
+        $spec.Username | Should BeExactly 'abc123__cr.id;state.jakarta;city.jakarta;asn.9340;sessid.abcd12343;sessttl.120'
+        $spec.Password | Should BeExactly 'p@ss:w/rd'
+        $spec.Host | Should Be 'gw.dataimpulse.com'
+        $spec.Port | Should Be 824
+    }
+    It 'пустые параметры выкидываются, даже страна' {
+        $a = ConvertTo-ProxyAccount 'di' (New-DiAccount)
+        $ref = ConvertTo-ProxyRef ([ordered]@{ account = 'di'; values = [ordered]@{ country = 'ph'; asn = '4775' }; sessionId = 'abcd1234' })
+        (Get-ProxyRefSpec $ref $a 1).Username | Should BeExactly 'abc123__cr.ph;asn.4775;sessid.abcd12341;sessttl.120'
+        $none = ConvertTo-ProxyRef ([ordered]@{ account = 'di'; sessionId = 'abcd1234' })
+        (Get-ProxyRefSpec $none $a 1).Username | Should BeExactly 'abc123__sessid.abcd12341;sessttl.120'
+    }
+    It 'пароль не шаблон: фигурные скобки в пароле не ломают учётку' {
+        $a = ConvertTo-ProxyAccount 'di' (New-DiAccount -Password 'a{b}[c]')
+        @($a.Errors).Count | Should Be 0
+        $ref = ConvertTo-ProxyRef ([ordered]@{ account = 'di'; values = [ordered]@{ country = 'id' }; sessionId = 'abcd1234' })
+        (Get-ProxyRefSpec $ref $a 1).Password | Should BeExactly 'a{b}[c]'
+    }
+    It 'ошибки: нет логина, лишнее поле, ttl больше максимума, неизвестный протокол и поставщик' {
+        (ConvertTo-ProxyAccount 'x' ([ordered]@{ provider = 'dataimpulse'; password = 'p' })).Errors -join ' ' | Should Match 'логин'
+        (ConvertTo-ProxyAccount 'x' ([ordered]@{ provider = 'dataimpulse'; login = 'l'; password = 'p'; usename = 1 })).Errors -join ' ' | Should Match 'usename'
+        (ConvertTo-ProxyAccount 'x' ([ordered]@{ provider = 'dataimpulse'; login = 'l'; password = 'p'; ttl = 500 })).Errors -join ' ' | Should Match '120'
+        (ConvertTo-ProxyAccount 'x' ([ordered]@{ provider = 'dataimpulse'; login = 'l'; password = 'p'; protocol = 'https' })).Errors -join ' ' | Should Match 'protocol'
+        (ConvertTo-ProxyAccount 'x' ([ordered]@{ provider = 'oxy'; login = 'l'; password = 'p' })).Errors -join ' ' | Should Match 'неизвестен'
+        (ConvertTo-ProxyAccount 'x' ([ordered]@{ provider = 'dataimpulse'; login = 'a b'; password = 'p' })).Errors -join ' ' | Should Match 'пробелов'
+    }
+    It 'автопривязка видит asn и state в хвосте адаптера; NodeMaven помечен непроверенным' {
+        $a = ConvertTo-ProxyAccount 'di' (New-DiAccount)
+        $info = [pscustomobject]@{ Asn = 9340; Region = 'West Java' }
+        $add = Get-ProxyAutoValues (ConvertFrom-ProxyRefText '@di country=id') $a $info
+        @($add.Keys) | Should Be @('asn', 'state')
+        $nm = ConvertTo-ProxyAccount 'nm' ([ordered]@{ provider = 'nodemaven'; login = 'u'; password = 'p' })
+        @($nm.Errors).Count | Should Be 0
+        $nm.Verified | Should Be $false
+        $nm.Note | Should Match 'НЕ ПРОВЕРЕН'
+    }
+}
+
+Describe 'Учётки без ручного JSON' {
+    $ProxyAccountsFile = Join-Path $TestDrive 'presets\proxy-accounts.json'
+    $ProfilesDir = Join-Path $TestDrive 'ids'
+    [void][IO.Directory]::CreateDirectory($ProfilesDir)
+
+    It 'добавить: файл создаётся, учётка читается; ошибочная не пишется' {
+        $v = New-ProxyAccountValue @{ Provider = 'dataimpulse'; Login = ' abc '; Password = 'pw'; Protocol = 'http' }
+        $v['login'] | Should Be 'abc'
+        [void](Save-ProxyAccount 'di' $v)
+        (Get-ProxyAccount 'di').Server | Should Be 'http://gw.dataimpulse.com:823'
+        { Save-ProxyAccount 'bad' (New-ProxyAccountValue @{ Provider = 'dataimpulse'; Login = ''; Password = 'pw' }) } | Should Throw 'логин'
+        (Read-ProxyAccounts).Accounts.Contains('bad') | Should Be $false
+        Get-FreeProxyAccountName 'di' | Should Be 'di-2'
+    }
+    It 'свой шаблон из формы' {
+        $v = New-ProxyAccountValue @{ Provider = 'custom'; Server = 'http://h.example:8000'; Username = 'u-{country}-s-{session}'; Password = 'pw'; Ttl = 30 }
+        [void](Save-ProxyAccount 'own' $v)
+        $a = Get-ProxyAccount 'own'
+        $a.ProviderTitle | Should Be 'свой шаблон'
+        $a.Ttl | Should Be 30
+    }
+    It 'новый пароль сразу действует на личности; удалить используемую учётку нельзя' {
+        $doc = [ordered]@{ proxy = [ordered]@{ account = 'di'; values = [ordered]@{ country = 'id' }; sessionId = 'abcd1234'; n = 1 }; config = [ordered]@{ timezone = 'Asia/Jakarta' } }
+        [IO.File]::WriteAllText((Join-Path $ProfilesDir 'u1.json'), (ConvertTo-IdentityText $doc))
+        [void](Save-ProxyAccount 'di' (New-ProxyAccountValue @{ Provider = 'dataimpulse'; Login = 'abc'; Password = 'new-pw'; Protocol = 'socks5' }))
+        (Get-IdentityProxySession 'u1' 1 '1.2.3.4' $false $null).Spec.Password | Should Be 'new-pw'
+        @(Get-ProxyAccountUsers 'di') | Should Be @('u1')
+        { Remove-ProxyAccount 'di' } | Should Throw 'u1'
+        Remove-ProxyAccount 'own'
+        (Read-ProxyAccounts).Accounts.Contains('own') | Should Be $false
+    }
+    It 'проверка учётки: 407 — понятная ошибка; удача — IP и сведения' {
+        Mock Get-ProxyExitIp { $ex = New-Object Exception 'response 407'; $ex.Data['kind'] = 'auth'; throw $ex }
+        $r = Test-ProxyAccountLive 'di' 'id'
+        $r.Ok | Should Be $false
+        $r.Error | Should Match '407'
+        Mock Get-ProxyExitIp { [pscustomobject]@{ Ip = '202.159.20.1'; Ms = 9; Service = 'mock'; IPv6 = $false } }
+        Mock Get-ProxyIpInfo { [pscustomobject]@{ Ip = $Ip; Country = 'ID'; Asn = 9340; AsnOrg = 'INDO Internet'; Region = 'Jakarta'; City = 'Jakarta'; Hosting = $false; Mobile = $false } }
+        $r = Test-ProxyAccountLive 'di' 'id'
+        $r.Ok | Should Be $true
+        $r.Text | Should Match 'AS9340'
+        Test-Path (Join-Path $ProfilesDir '.proxy-journal.log') | Should Be $false
+    }
+}
+
+Describe 'Строки для копирования' {
+    $ProxyAccountsFile = Join-Path $TestDrive 'lines\proxy-accounts.json'
+    [void](Save-ProxyAccount 'di' (New-DiAccount))
+    [void](Save-ProxyAccount 'dip' ([ordered]@{ server = 'socks5://gw.example.com:{port}'; ports = '10000-10002'; username = 'u__cr.{country}'; password = 'pw' }))
+    $ProxyJournalPath = Join-Path $TestDrive 'lines\journal.log'
+
+    It 'N липких строк: свои метки, логин и пароль экранированы только где нужно' {
+        $lines = @(Get-ProxyStickyLines 'di' ([ordered]@{ country = 'id'; state = 'jakarta' }) 5)
+        $lines.Count | Should Be 5
+        @($lines | Select-Object -Unique).Count | Should Be 5
+        $lines[0] | Should Match '^socks5://abc123__cr\.id;state\.jakarta;sessid\.[a-z0-9]{10}1;sessttl\.120:p%40ss%3Aw%2Frd@gw\.dataimpulse\.com:824$'
+        $spec = ConvertTo-ProxySpec $lines[0]
+        $spec.Password | Should BeExactly 'p@ss:w/rd'
+        $spec.Username | Should Match ';sessttl\.120$'
+    }
+    It 'другие форматы' {
+        @(Get-ProxyStickyLines 'di' ([ordered]@{ country = 'ph' }) 1 'hpup')[0] | Should Match '^gw\.dataimpulse\.com:824:abc123__cr\.ph;sessid\.\w+;sessttl\.120:p@ss:w/rd$'
+        @(Get-ProxyStickyLines 'di' $null 1 'uphp')[0] | Should Match '^abc123__sessid\.\w+;sessttl\.120:p%40ss%3Aw%2Frd@gw\.dataimpulse\.com:824$'
+        { Get-ProxyStickyLines 'di' $null 0 } | Should Throw
+        { Get-ProxyStickyLines 'di' ([ordered]@{ city = 'quezon city' }) 1 } | Should Throw
+    }
+    It 'липкость портом: по порту на строку, портов не больше диапазона' {
+        $lines = @(Get-ProxyStickyLines 'dip' ([ordered]@{ country = 'id' }) 3)
+        @($lines | ForEach-Object { (ConvertTo-ProxySpec $_).Port }) | Should Be @(10000, 10001, 10002)
+        { Get-ProxyStickyLines 'dip' ([ordered]@{ country = 'id' }) 4 } | Should Throw '3'
+    }
+}
+
+Describe 'Папки личностей' {
+    $ProfilesDir = Join-Path $TestDrive 'fold'
+    $FoldersPath = Join-Path $ProfilesDir '.folders'
+    $FavoritesPath = Join-Path $ProfilesDir '.favorites'
+    $LastPath = Join-Path $ProfilesDir '.last'
+    $BrowserProfilesRoot = Join-Path $TestDrive 'browser'
+    $TrashRoot = Join-Path $TestDrive 'trash'
+    [void][IO.Directory]::CreateDirectory($ProfilesDir)
+    foreach ($n in 'a1', 'a2', 'b1') { [IO.File]::WriteAllText((Join-Path $ProfilesDir "$n.json"), (ConvertTo-IdentityText ([ordered]@{ config = [ordered]@{ timezone = 'Asia/Jakarta' } }))) }
+    Mock Get-IdentityShortcuts { }
+
+    It 'перенос в папку и из папки; пустой папки нет' {
+        Set-IdentityFolder @('a1', 'a2') '  ID   тест '
+        Get-IdentityFolder 'a1' | Should Be 'ID тест'
+        @(Get-FolderNames) | Should Be @('ID тест')
+        Set-IdentityFolder @('a1', 'a2') ''
+        Test-Path $FoldersPath | Should Be $false
+        @(Get-FolderNames).Count | Should Be 0
+        { Set-IdentityFolder @('a1') ('x' * 61) } | Should Throw
+    }
+    It 'переименование папки и слияние' {
+        Set-IdentityFolder @('a1', 'a2') 'ID'
+        Set-IdentityFolder @('b1') 'PH'
+        Rename-IdentityFolder 'ID' 'Индонезия' | Should Be 2
+        Get-IdentityFolder 'a2' | Should Be 'Индонезия'
+        Rename-IdentityFolder 'PH' 'Индонезия' | Should Be 1
+        @(Get-FolderNames) | Should Be @('Индонезия')
+        { Rename-IdentityFolder 'нет' 'x' } | Should Throw
+    }
+    It 'переименование личности уносит папку, удаление убирает' {
+        Set-IdentityFolder @('a1') 'ID'
+        [void](Rename-Identity 'a1' 'a1-new')
+        Get-IdentityFolder 'a1-new' | Should Be 'ID'
+        (Get-IdentityFolders).Contains('a1') | Should Be $false
+        [void](Remove-Identity 'a1-new')
+        (Get-IdentityFolders).Contains('a1-new') | Should Be $false
+    }
+    It 'папки входят в бэкап' {
+        Set-IdentityFolder @('a2') 'ID'
+        $ProxyAccountsFile = Join-Path $TestDrive 'none.json'
+        $MyPresetsFile = Join-Path $TestDrive 'none2.json'
+        $zip = Backup-Identities (Join-Path $TestDrive 'b.zip')
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $z = [IO.Compression.ZipFile]::OpenRead($zip.Path)
+        try { @($z.Entries | ForEach-Object { $_.FullName }) -contains 'identities/.folders' | Should Be $true } finally { $z.Dispose() }
+    }
+}
+
+Describe 'Пачка личностей (camoucore — мок)' {
+    $ProxyAccountsFile = Join-Path $TestDrive 'batch\proxy-accounts.json'
+    $ProfilesDir = Join-Path $TestDrive 'batch-ids'
+    $FoldersPath = Join-Path $ProfilesDir '.folders'
+    [void][IO.Directory]::CreateDirectory($ProfilesDir)
+    [void](Save-ProxyAccount 'di' (New-DiAccount))
+    [IO.File]::WriteAllText((Join-Path $ProfilesDir 'id-test-2.json'), (ConvertTo-IdentityText ([ordered]@{ config = [ordered]@{ timezone = 'Asia/Jakarta' } })))
+    $script:BatchCalls = @()
+    Mock New-GeneratedIdentity {
+        $script:BatchCalls += "$Name|$Proxy"
+        if ($Name -eq 'id-test-4') { throw 'у поставщика нет IP под фильтр (503 NO_RAY)' }
+        $doc = [ordered]@{ proxy = (ConvertFrom-ProxyRef (ConvertFrom-ProxyRefText $Proxy)); proxyPin = [ordered]@{ country = 'ID'; asn = @(9340); region = 'Jakarta' }; config = [ordered]@{ timezone = 'Asia/Jakarta' } }
+        [IO.File]::WriteAllText((Join-Path $ProfilesDir "$Name.json"), (ConvertTo-IdentityText $doc))
+        [pscustomobject]@{ Name = $Name; Saved = $true; Ip = '202.159.20.1'; Summary = $null }
+    }
+
+    It 'имена продолжают нумерацию, неудачная — в отчёте, остальные создаются и ложатся в папку' {
+        $r = New-IdentityBatch -Account 'di' -Country 'ID' -Count 3 -Prefix 'id-test' -Folder 'ID пачка'
+        @($script:BatchCalls | ForEach-Object { ($_ -split '\|')[0] }) | Should Be @('id-test-3', 'id-test-4', 'id-test-5')
+        ($script:BatchCalls[0] -split '\|')[1] | Should Be '@di country=id'
+        @($r.Created | ForEach-Object { $_.Name }) | Should Be @('id-test-3', 'id-test-5')
+        @($r.Failed | ForEach-Object { $_.Name }) | Should Be @('id-test-4')
+        $r.Failed[0].Error | Should Match 'NO_RAY'
+        Get-IdentityFolder 'id-test-5' | Should Be 'ID пачка'
+        Get-IdentityFolder 'id-test-4' | Should Be ''
+        # Второй в пачке — тот же провайдер и регион, что у первого.
+        @($r.Created[1].Owners) | Should Be @('id-test-3')
+        @($r.Warnings).Count | Should Be 1
+    }
+    It 'фильтр вручную и проверка аргументов' {
+        $script:BatchCalls = @()
+        $r = New-IdentityBatch -Account 'di' -Country 'ph' -Values ([ordered]@{ asn = '4775'; city = '' }) -Count 1 -Prefix 'ph-x'
+        ($script:BatchCalls[0] -split '\|')[1] | Should Be '@di country=ph asn=4775'
+        { New-IdentityBatch -Account 'di' -Country 'id' -Count 0 -Prefix 'x' } | Should Throw
+        { New-IdentityBatch -Account 'nope' -Country 'id' -Count 1 -Prefix 'x' } | Should Throw
+        { New-IdentityBatch -Account 'di' -Country 'id' -Count 1 -Prefix 'bad/name' } | Should Throw
+    }
+}

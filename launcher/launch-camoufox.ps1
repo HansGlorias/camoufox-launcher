@@ -50,6 +50,14 @@
                           от генератора, а не монитор; -Force — перезаписать.
                           Через учётку: -Proxy "@dataimpulse country=id city=jakarta asn=7713"
       -ProxyAccounts      учётки поставщиков прокси (presets\proxy-accounts.json) и их ошибки
+      -New -Profile pref -Proxy "@учётка country=id" -Count 5 [-Folder x]
+                          пачка личностей pref-1..5 (номера — после уже занятых); у каждой своя
+                          метка, первый IP, личность от camoucore и привязка; неудачные — в отчёте
+      -New ... -Folder x  положить новую личность (пачку) в папку
+      -List [-Folder x]   список; с -Folder — только личности этой папки
+      -ProxyLines -Proxy "@учётка country=id" -Count 10 [-LineFormat url|hpup|uphp]
+                          N липких строк протокол://логин:пароль@хост:порт для программ вне
+                          лаунчера (hpup — хост:порт:логин:пароль, uphp — логин:пароль@хост:порт)
 
     Личность с прокси через учётку (@учётка) перед каждым запуском проверяет IP:
     метка сеанса -> адрес выхода -> страна, пояс, ASN, расстояние до привязки и
@@ -129,6 +137,10 @@ param(
     [switch]$NewIp,
     [switch]$Repin,
     [switch]$ProxyAccounts,
+    [string]$Folder,
+    [int]$Count = 0,
+    [switch]$ProxyLines,
+    [ValidateSet('url', 'hpup', 'uphp')][string]$LineFormat = 'url',
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$BrowserArgs
 )
 
@@ -749,7 +761,9 @@ if (-not $Exe) { $engineProblem = Get-EngineProblem; if ($engineProblem) { Warn 
 
 if ($Strict -and (!$Validate -or $List)) { Fail 'используйте -Strict только с -Validate' }
 if ($ApplyProxy -and !$CheckProxy) { Fail 'используйте -ApplyProxy только с -CheckProxy' }
-if (($Proxy -or $Country -or $Locale) -and !$New) { Fail '-Proxy, -Country и -Locale — только для -New' }
+if (($Proxy -or $Country -or $Locale) -and !$New -and !$ProxyLines) { Fail '-Proxy, -Country и -Locale — только для -New' }
+if ($Folder -and !$New -and !$List) { Fail '-Folder — только с -New и -List' }
+if ($Count -and !$New -and !$ProxyLines) { Fail '-Count — только с -New (пачка) и -ProxyLines' }
 
 if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое имя профиля: '$Profile'" }
 
@@ -758,7 +772,7 @@ if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое
 if (($NewIp -or $Repin) -and ($List -or $Presets -or $Validate -or $New -or $Generate -or $Edit -or $Info -or $ProxyAccounts -or $DryRun)) {
     Fail '-NewIp и -Repin — только с -CheckProxy или при запуске личности'
 }
-$modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'CheckProxy', 'New', 'Generate', 'Edit', 'Info', 'Menu'
+$modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'CheckProxy', 'New', 'Generate', 'Edit', 'Info', 'Menu'
 $given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
 if ($given.Count -gt 1) {
     Warn ("указано несколько режимов (" + ($given -join ', ') + "): выполняется " + $given[0])
@@ -767,13 +781,34 @@ if ($given.Count -gt 1) {
 if ($List) {
     $summaries = @(Get-ProfileSummaries)
     if (-not $summaries) { Fail "в каталоге $ProfilesDir нет профилей (*.json)" }
+    $folders = Get-IdentityFolders
+    if ($PSBoundParameters.ContainsKey('Folder')) {
+        $want = ConvertTo-FolderName $Folder
+        $summaries = @($summaries | Where-Object { $(if ($folders.Contains($_.Name)) { $folders[$_.Name] } else { '' }) -ceq $want })
+        if (-not $summaries.Count -and -not $Json) { Fail $(if ($want) { "в папке «$want» личностей нет" } else { 'личностей без папки нет' }) }
+    }
     if ($Json) {
-        @($summaries | Select-Object Name, State, StateText, LangTag, TimeZone, OS, GPU,
+        @($summaries | Select-Object Name, @{ n = 'Folder'; e = { if ($folders.Contains($_.Name)) { $folders[$_.Name] } else { '' } } }, State, StateText, LangTag, TimeZone, OS, GPU,
             Screen, WebGlMode, WebGL2, Groups, WarnCount, Missing, Problem, Readable, Complete, StrictOk) |
             ConvertTo-Json -Depth 4
         return
     }
     Show-ProfileTable $summaries
+    $used = @(Get-FolderNames)
+    if ($used.Count -and -not $PSBoundParameters.ContainsKey('Folder')) {
+        Write-Host ('папки: ' + (@($used | ForEach-Object { $f = $_; '{0} ({1})' -f $f, @($folders.Keys | Where-Object { $folders[$_] -ceq $f }).Count }) -join ', ') + '  — список папки: -List -Folder "имя"') -ForegroundColor DarkGray
+    }
+    return
+}
+
+if ($ProxyLines) {
+    if (-not $Proxy -or -not $Proxy.Trim().StartsWith('@')) { Fail 'укажите -Proxy "@учётка country=id ..." (учётка из presets\proxy-accounts.json)' }
+    try {
+        $ref = ConvertFrom-ProxyRefText $Proxy
+        $lines = @(Get-ProxyStickyLines $ref.Account $ref.Values $(if ($Count) { $Count } else { 10 }) $LineFormat)
+    } catch { Fail $_.Exception.Message }
+    if ($Json) { ConvertTo-Json -InputObject $lines; return }
+    $lines | ForEach-Object { Write-Output $_ }
     return
 }
 
@@ -879,7 +914,8 @@ if ($ProxyAccounts) {
     $acc.Errors | ForEach-Object { Write-Host "ОШИБКА: $_" -ForegroundColor Red }
     foreach ($a in $acc.Accounts.Values) {
         Write-Host ("{0}: {1}" -f $a.Name, $(if ($a.Server) { $a.Server } else { '—' })) -ForegroundColor $(if ($a.Errors.Count) { 'Yellow' } else { 'Green' })
-        Write-Host "  логин: $($a.Username)$(if ($a.Ttl) { "  (ttl $($a.Ttl))" })"
+        if ($a.Provider) { Write-Host "  $($a.ProviderTitle)$(if (-not $a.Verified) { ' (синтаксис не проверен)' }) · логин $($a.Login) · $($a.Protocol)$(if ($a.Ttl) { " · сеанс $($a.Ttl) мин" })" }
+        else { Write-Host "  логин: $($a.Username)$(if ($a.Ttl) { "  (ttl $($a.Ttl))" })" }
         if ($a.Note) { Write-Host "  $($a.Note)" -ForegroundColor DarkGray }
         $a.Errors | ForEach-Object { Write-Host "  ! $_" -ForegroundColor Yellow }
     }
@@ -960,6 +996,21 @@ if ($New) {
         if ($spec.Username) { $p['username'] = $spec.Username; $p['password'] = $spec.Password }
         $p
     } else { $null }
+    if ($Count -gt 1) {
+        # Пачка по учётке: имена Profile-1..N.
+        if ($proxyValue -isnot [string]) { Fail 'пачка (-Count) — только через учётку: -Proxy "@учётка country=id"' }
+        $ref = ConvertFrom-ProxyRefText $proxyValue
+        $say = { param($t) if ($Json) { [Console]::Error.WriteLine($t) } else { Write-Host "  $t" -ForegroundColor DarkGray } }
+        try { $b = New-IdentityBatch -Account $ref.Account -Values $ref.Values -Count $Count -Prefix $Profile -Folder $Folder -Os $os -Progress $say }
+        catch { Fail $_.Exception.Message }
+        if ($Json) { $b | ConvertTo-Json -Depth 5; if ($b.Failed.Count) { exit 1 }; return }
+        foreach ($c in $b.Created) { Write-Host ("создана {0}: {1}{2}" -f $c.Name, $c.Ip, $(if ($c.Pin) { " · $($c.Pin)" })) -ForegroundColor Green }
+        foreach ($f in $b.Failed) { Write-Host ("не вышло {0}: {1}" -f $f.Name, $f.Error) -ForegroundColor Red }
+        $b.Warnings | ForEach-Object { Warn $_ }
+        Write-Host ("итог: создано {0} из {1}{2}" -f $b.Created.Count, $Count, $(if ($b.Folder) { ", папка «$($b.Folder)»" }))
+        if ($b.Failed.Count) { exit 1 }
+        return
+    }
     try {
         $r = New-GeneratedIdentity -Name $Profile -Os $os -Proxy $proxyValue -Country $Country -Locale $Locale `
             -DrawnScreen:$PresetScreen -Force:$Force -Progress { param($t) if (-not $Json) { Write-Host "  $t" -ForegroundColor DarkGray } }
@@ -971,6 +1022,7 @@ if ($New) {
         return
     }
     if (-not $r.Saved) { Fail ('не записано: ' + ($r.Summary.Errors -join '; ')) }
+    if ($Folder) { Set-IdentityFolder @($r.Name) $Folder }
     $r.Warnings | ForEach-Object { Warn $_ }
     Write-Host ("создана личность '{0}' ({1}{2})" -f $r.Name, $os, $(if ($r.Country) { ", $($r.Country)" })) -ForegroundColor Green
     Show-ProfileInfo (Get-IdentityPath $r.Name)

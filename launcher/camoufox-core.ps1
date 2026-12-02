@@ -22,6 +22,7 @@ $AddonsDir   = Join-Path $Root 'addons'
 $BrowserProfilesRoot = Join-Path $env:LOCALAPPDATA 'Camoufox\Profiles'
 $LastPath    = Join-Path $ProfilesDir '.last'
 $FavoritesPath = Join-Path $ProfilesDir '.favorites'   # избранные личности, по имени на строку
+$FoldersPath = Join-Path $ProfilesDir '.folders'       # папки личностей: JSON { "имя": "папка" }
 # Удалённые личности: файл и профиль браузера. Z: — общая папка VirtualBox,
 # корзины Windows на ней нет, поэтому своя папка на локальном диске.
 $TrashRoot   = Join-Path $env:LOCALAPPDATA 'Camoufox\Trash'
@@ -2700,6 +2701,72 @@ function Set-Favorite([string]$Name, [bool]$On) {
     Set-Favorites $list
 }
 
+# ---- папки личностей -----------------------------------------------------
+#
+# identities\.folders — JSON { "имя личности": "папка" }. Это метаданные, а не
+# подкаталоги: файлы личностей, профили браузера, ярлыки, .last, избранное и
+# журнал IP от папок не зависят. Пустых папок нет: папка есть, пока в ней кто-то есть.
+
+function ConvertTo-FolderName([string]$Name) {
+    $n = ([string]$Name -replace '\s+', ' ').Trim()
+    if ($n.Length -gt 60) { throw 'папка: не длиннее 60 знаков' }
+    if ($n -match '[\x00-\x1f]') { throw 'папка: без управляющих символов' }
+    return $n
+}
+
+# имя личности -> папка (только личности в папках).
+function Get-IdentityFolders {
+    $map = [ordered]@{}
+    if (-not (Test-Path -LiteralPath $FoldersPath)) { return $map }
+    try { $doc = ConvertTo-DeepHashtable (ConvertFrom-Json ([IO.File]::ReadAllText($FoldersPath, [Text.Encoding]::UTF8))) } catch { return $map }
+    if ($doc -isnot [System.Collections.IDictionary]) { return $map }
+    foreach ($k in $doc.Keys) { if ($doc[$k] -is [string] -and $doc[$k].Trim()) { $map[$k] = $doc[$k].Trim() } }
+    return $map
+}
+
+function Set-IdentityFoldersMap($Map) {
+    $sorted = [ordered]@{}
+    foreach ($k in @($Map.Keys | Sort-Object)) { if ($Map[$k]) { $sorted[$k] = $Map[$k] } }
+    if (-not $sorted.Count) { Remove-Item -LiteralPath $FoldersPath -Force -ErrorAction SilentlyContinue; return }
+    [void][IO.Directory]::CreateDirectory($ProfilesDir)
+    [IO.File]::WriteAllText($FoldersPath, (ConvertTo-IdentityText $sorted), (New-Object Text.UTF8Encoding($false)))
+}
+
+function Get-IdentityFolder([string]$Name) {
+    $map = Get-IdentityFolders
+    if ($map.Contains($Name)) { return $map[$Name] }
+    return ''
+}
+
+# Кладёт личности в папку; пустая папка — убрать из папок.
+function Set-IdentityFolder([string[]]$Names, [string]$Folder) {
+    $folder = ConvertTo-FolderName $Folder
+    $map = Get-IdentityFolders
+    foreach ($n in @($Names | Where-Object { $_ })) {
+        if ($folder) { $map[$n] = $folder } elseif ($map.Contains($n)) { $map.Remove($n) }
+    }
+    Set-IdentityFoldersMap $map
+}
+
+# Переименовывает папку (в существующую — сливает). Итог — сколько личностей перенесено.
+function Rename-IdentityFolder([string]$Old, [string]$New) {
+    $new = ConvertTo-FolderName $New
+    if (-not $new) { throw 'новое имя папки пустое' }
+    $map = Get-IdentityFolders
+    $moved = 0
+    foreach ($k in @($map.Keys)) { if ($map[$k] -ceq $Old) { $map[$k] = $new; $moved++ } }
+    if (-not $moved) { throw "папки «$Old» нет" }
+    Set-IdentityFoldersMap $map
+    return $moved
+}
+
+# Папки и сколько в них личностей (только существующие личности).
+function Get-FolderNames {
+    $map = Get-IdentityFolders
+    $names = @(Get-ProfileNames)
+    return @($map.Keys | Where-Object { $names -contains $_ } | ForEach-Object { $map[$_] } | Sort-Object -Unique)
+}
+
 # ---- ярлыки на рабочем столе -------------------------------------------
 
 function Get-ShortcutIdentity([string]$Arguments) {
@@ -2895,6 +2962,8 @@ function Rename-Identity([string]$Name, [string]$NewName) {
 
     $favorite = @(Get-Favorites) -ccontains $Name
     if ($favorite) { Set-Favorite $Name $false; Set-Favorite $NewName $true }
+    $folders = Get-IdentityFolders
+    if ($folders.Contains($Name)) { $f = $folders[$Name]; $folders.Remove($Name); $folders[$NewName] = $f; Set-IdentityFoldersMap $folders }
     if ((Get-LastProfile) -ceq $Name) { Set-LastProfile $NewName }
     $shortcuts = 0
     foreach ($shortcut in @(Get-IdentityShortcuts $Name)) {
@@ -2940,6 +3009,7 @@ function Remove-Identity([string]$Name) {
     Remove-Item -LiteralPath $path -Force
 
     Set-Favorite $Name $false
+    Set-IdentityFolder @($Name) ''
     if ((Get-LastProfile) -ceq $Name) { Remove-Item -LiteralPath $LastPath -Force -ErrorAction SilentlyContinue }
     $shortcuts = Remove-IdentityShortcuts $Name
     return [pscustomobject]@{ Trash = $trash; ProfileMoved = $profileMoved; Shortcuts = $shortcuts }
@@ -2948,3 +3018,5 @@ function Remove-Identity([string]$Name) {
 # Ротируемые прокси через учётки поставщиков: шаблон логина, метка сеанса,
 # привязка, журнал IP, проверка перед запуском.
 . (Join-Path $PSScriptRoot 'proxy-session.ps1')
+# Встроенные поставщики, учётки без ручного JSON, строки для копирования, пачка личностей.
+. (Join-Path $PSScriptRoot 'proxy-providers.ps1')

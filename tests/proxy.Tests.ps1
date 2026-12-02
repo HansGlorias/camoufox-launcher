@@ -227,13 +227,14 @@ Describe 'Вид отказа прокси' {
         Get-ProxyFailureKind 28 'curl: (28) Operation timed out after 15001 milliseconds' | Should Be 'timeout'
         Get-ProxyFailureKind 7 'curl: (7) Failed to connect to gw port 823' | Should Be 'down'
         Get-ProxyFailureKind 35 'curl: (35) schannel: failed' | Should Be 'other'
+        Get-ProxyFailureKind 97 'curl: (97) connection to proxy closed' | Should Be 'closed'
     }
 }
 
 Describe 'Подбор метки сеанса (сеть — моки)' {
     $ProxyAccountsFile = New-TestAccountsFile (Join-Path $TestDrive 'acc-s') ([ordered]@{
         di = [ordered]@{ server = 'http://gw.example.com:823'; username = $DiTemplate; password = 'pw'; ttl = 60 }
-    }) ([ordered]@{ maxTries = 4; onlineCheck = $false })
+    }) ([ordered]@{ maxTries = 4; onlineCheck = $false; noIpPauseSec = 0 })
     # Метка -> адрес выхода и что о нём «знают» базы.
     $script:FakeExits = @{}
     Mock Get-ProxyExitIp {
@@ -453,7 +454,7 @@ Describe 'Автопривязка: провайдер и регион с пер
     $AutoTemplate = 'user__cr.{country}[;state.{state}][;city.{city}][;asn.{asn}];sessid.{session};sessttl.{ttl}'
     $ProxyAccountsFile = New-TestAccountsFile (Join-Path $TestDrive 'acc-a') ([ordered]@{
         di = [ordered]@{ server = 'socks5://gw.example.com:824'; username = $AutoTemplate; password = 'pw'; ttl = 120 }
-    }) ([ordered]@{ maxTries = 4; onlineCheck = $false })
+    }) ([ordered]@{ maxTries = 4; onlineCheck = $false; pinProbes = 0; noIpPauseSec = 0 })
     $script:AutoExits = @{}
     Mock Get-ProxyExitIp {
         $x = $script:AutoExits[$Proxy.Label]
@@ -559,10 +560,10 @@ Describe 'Автопривязка: провайдер и регион с пер
         $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
         New-AutoIdentity $ProfilesDir 'a3' ([ordered]@{ country = 'id'; asn = '9340'; state = 'westjava' }) @('asn', 'state') `
             ([ordered]@{ country = 'ID'; asn = @(9340); region = 'West Java'; lat = -6.9; lon = 107.6; radiusKm = 75 })
-        $script:AutoExits = @{ 'auto00011' = 'response 503 NO_RAY'; 'auto00012' = (New-TestInfo '202.159.43.1' -Asn 9340 -Lat -6.92 -Lon 107.62 -Region 'West Java') }
+        $script:AutoExits = @{ 'auto00011' = 'response 503 NO_RAY'; 'auto00012' = 'response 503 NO_RAY'; 'auto00013' = (New-TestInfo '202.159.43.1' -Asn 9340 -Lat -6.92 -Lon 107.62 -Region 'West Java') }
         $s = Resolve-IdentityProxySession 'a3'
         $s.Ip | Should Be '202.159.43.1'
-        $s.Spec.Username | Should BeExactly 'user__cr.id;asn.9340;sessid.auto00012;sessttl.120'
+        $s.Spec.Username | Should BeExactly 'user__cr.id;asn.9340;sessid.auto00013;sessttl.120'
         $s.DroppedState | Should Be 'westjava'
         ($s.Warnings -join ' ') | Should Match 'state.westjava'
         $doc = Read-ProfileDocument (Join-Path $ProfilesDir 'a3.json')
@@ -656,6 +657,116 @@ Describe 'Автопривязка: провайдер и регион с пер
         $doc.Contains('proxyPin') | Should Be $false
         @($doc['proxy']['values'].Keys) | Should Be @('country')
         $doc['proxy'].Contains('learned') | Should Be $false
+    }
+}
+
+Describe 'Автопривязка держится: проверочные заходы, обрыв SOCKS, неподходящие сети' {
+    $AutoTemplate = 'user__cr.{country}[;state.{state}][;city.{city}][;asn.{asn}];sessid.{session};sessttl.{ttl}'
+    $ProxyAccountsFile = New-TestAccountsFile (Join-Path $TestDrive 'acc-h') ([ordered]@{
+        di = [ordered]@{ server = 'socks5://gw.example.com:824'; username = $AutoTemplate; password = 'pw'; ttl = 120 }
+    }) ([ordered]@{ maxTries = 5; onlineCheck = $false; pinProbes = 2; noIpPauseSec = 0 })
+    # Заходы подбора — по метке (HoldExits); проверочные заходы (своя случайная
+    # метка) — по фильтру в логине: HoldFilters[«asn.X;state.Y»] = сколько раз дать IP.
+    $script:HoldExits = @{}; $script:HoldFilters = @{}; $script:HoldLogins = @()
+    Mock Get-ProxyExitIp {
+        $script:HoldLogins += $Proxy.Username
+        $x = $script:HoldExits[$Proxy.Label]
+        if (-not $x) {
+            $key = (([regex]::Matches($Proxy.Username, '(state|asn)\.[^;]+') | ForEach-Object { $_.Value }) -join ';')
+            $left = [int]$script:HoldFilters[$key]
+            if ($left -gt 0) { $script:HoldFilters[$key] = $left - 1; return [pscustomobject]@{ Ip = '100.64.0.1'; Ms = 5; Service = 'mock'; IPv6 = $false } }
+            $ex = New-Object Exception 'curl: (97) connection to proxy closed'; $ex.Data['kind'] = 'closed'; throw $ex
+        }
+        if ($x -is [string]) { $ex = New-Object Exception $x; $ex.Data['kind'] = 'closed'; throw $ex }
+        [pscustomobject]@{ Ip = $x.Ip; Ms = 5; Service = 'mock'; IPv6 = $false }
+    }
+    Mock Get-ProxyIpInfo {
+        foreach ($v in $script:HoldExits.Values) { if ($v -isnot [string] -and $v.Ip -eq $Ip) { return $v } }
+        throw "в тесте нет адреса $Ip"
+    }
+    function New-HoldIdentity([string]$Dir, [string]$Name, $Values, $Learned, $Pin) {
+        [void][IO.Directory]::CreateDirectory($Dir)
+        $p = [ordered]@{ account = 'di'; values = $Values }
+        if ($Learned) { $p['learned'] = @($Learned) }
+        $p['sessionId'] = 'hold0001'; $p['n'] = 1
+        $doc = [ordered]@{ proxy = $p }
+        if ($Pin) { $doc['proxyPin'] = $Pin }
+        $doc['config'] = [ordered]@{ timezone = 'Asia/Jakarta' }
+        [IO.File]::WriteAllText((Join-Path $Dir "$Name.json"), (ConvertTo-IdentityText $doc))
+    }
+
+    It 'мелкий провайдер под фильтром не держится — привязка не на него, а на следующий IP' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-h1'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-HoldIdentity $ProfilesDir 'h1' ([ordered]@{ country = 'id' })
+        $script:HoldExits = @{
+            'hold00011' = (New-TestInfo '103.10.1.1' -Asn 152396 -Region 'Banten')
+            'hold00012' = (New-TestInfo '180.241.1.1' -Asn 7713 -Region 'Jakarta')
+        }
+        # AS152396 дал IP один раз из двух, AS7713 — оба.
+        $script:HoldFilters = @{ 'state.banten;asn.152396' = 1; 'asn.152396' = 0; 'state.jakarta;asn.7713' = 2 }
+        $s = Resolve-IdentityProxySession 'h1'
+        $s.Ip | Should Be '180.241.1.1'
+        $s.Learned['asn'] | Should Be '7713'
+        $s.Learned['state'] | Should Be 'jakarta'
+        ($s.Attempts[0].Problems -join ' ') | Should Match 'AS152396 под фильтром не держится: IP дали 1 из 2'
+    }
+    It 'под регион IP не держатся, под провайдера — держатся: закрепляется только провайдер' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-h2'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-HoldIdentity $ProfilesDir 'h2' ([ordered]@{ country = 'id' })
+        $script:HoldExits = @{ 'hold00011' = (New-TestInfo '180.241.2.2' -Asn 7713 -Region 'Bali') }
+        $script:HoldFilters = @{ 'state.bali;asn.7713' = 0; 'asn.7713' = 2 }
+        $s = Resolve-IdentityProxySession 'h2'
+        $s.Ip | Should Be '180.241.2.2'
+        @($s.Learned.Keys) | Should Be @('asn')
+        $doc = Read-ProfileDocument (Join-Path $ProfilesDir 'h2.json')
+        @($doc['proxy']['learned']) | Should Be @('asn')
+        $doc['proxyPin']['region'] | Should Be 'Bali'
+    }
+    It 'сеть университета или госучреждения новую привязку не получает' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-h3'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-HoldIdentity $ProfilesDir 'h3' ([ordered]@{ country = 'id' })
+        $uni = New-TestInfo '203.6.149.231' -Asn 55684 -Region 'Central Java'
+        $uni.AsnOrg = 'Universitas Sebelas Maret'
+        $gov = New-TestInfo '103.20.1.1' -Asn 64000 -Region 'Jakarta'
+        $gov.AsnOrg = 'Dinas Komunikasi dan Informatika Pemerintah Provinsi'
+        $script:HoldExits = @{ 'hold00011' = $uni; 'hold00012' = $gov; 'hold00013' = (New-TestInfo '180.241.3.3' -Asn 7713 -Region 'Jakarta') }
+        $script:HoldFilters = @{ 'state.jakarta;asn.7713' = 2 }
+        $s = Resolve-IdentityProxySession 'h3'
+        $s.Ip | Should Be '180.241.3.3'
+        ($s.Attempts[0].Problems -join ' ') | Should Match 'учебная сеть \(Universitas Sebelas Maret\)'
+        ($s.Attempts[1].Problems -join ' ') | Should Match 'госсеть'
+        Get-ProxyNetworkProblem (New-TestInfo '1.1.1.1') | Should BeNullOrEmpty
+        $h = New-TestInfo '1.1.1.2'; $h.AsnOrg = 'IDCloudHost Hosting'
+        Get-ProxyNetworkProblem $h | Should Match 'хостинг'
+    }
+    It 'SOCKS закрыл соединение под суженным фильтром — как 503: повтор, потом регион выпадает' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-h4'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-HoldIdentity $ProfilesDir 'h4' ([ordered]@{ country = 'id'; asn = '152396'; state = 'banten' }) @('asn', 'state') `
+            ([ordered]@{ country = 'ID'; asn = @(152396); region = 'Banten'; lat = -6.1; lon = 106.1; radiusKm = 75 })
+        $script:HoldExits = @{ 'hold00011' = 'curl: (97) connection to proxy closed'; 'hold00012' = 'curl: (97) connection to proxy closed'
+                               'hold00013' = (New-TestInfo '103.10.4.4' -Asn 152396 -Lat -6.12 -Lon 106.15 -Region 'Banten') }
+        $s = Resolve-IdentityProxySession 'h4'
+        $s.Ip | Should Be '103.10.4.4'
+        $s.DroppedState | Should Be 'banten'
+        $s.Spec.Username | Should BeExactly 'user__cr.id;asn.152396;sessid.hold00013;sessttl.120'
+    }
+    It 'обрыв SOCKS только по стране — не «нет IP», а следующая метка' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-h5'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-HoldIdentity $ProfilesDir 'h5' ([ordered]@{ country = 'id' })
+        $script:HoldExits = @{ 'hold00011' = 'curl: (97) connection to proxy closed'; 'hold00012' = 'curl: (97) connection to proxy closed'
+                               'hold00013' = (New-TestInfo '180.241.5.5' -Asn 7713 -Region 'Jakarta') }
+        $script:HoldFilters = @{ 'state.jakarta;asn.7713' = 2 }
+        (Resolve-IdentityProxySession 'h5').Ip | Should Be '180.241.5.5'
     }
 }
 

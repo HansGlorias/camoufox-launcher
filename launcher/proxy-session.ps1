@@ -30,7 +30,10 @@
     привязку и дописывает в фильтр asn и state (если они есть в шаблоне
     учётки, а личность их не задала сама) — список дописанного в proxy.learned.
     Дальше логин уже с ними, сверка — ASN и радиус. Регион, которого
-    поставщик не знает (503), выпадает, остаются ASN и радиус. «Перепривязать»
+    поставщик не знает (503 или обрыв SOCKS), выпадает, остаются ASN и радиус.
+    Перед закреплением — pinProbes быстрых заходов с asn+state: не все дали IP —
+    этот адрес не берётся; сети университетов, госучреждений, хостингов — тоже.
+    «Перепривязать»
     (-Repin) снимает дописанное и привязку и берёт заново, по возможности
     провайдера и регион, которых нет у других личностей.
 
@@ -58,7 +61,29 @@ $ProxyOptionDefaults = [ordered]@{
     journalDays   = 30     # сколько дней IP считается занятым другой личностью
     onlineCheck   = $true  # ip-api через прокси: город, дата-центр, мобильный
     rejectHosting = $true  # адрес дата-центра (ip-api hosting) — отбраковать
+    rejectNetworks = $true # новую привязку не брать на сеть университета, госучреждения, хостинга (по org/isp)
+    pinProbes     = 2      # автопривязка: столько быстрых заходов с asn+state, все должны дать IP
+    noIpPauseSec  = 2      # пауза перед повтором, когда под фильтр нет IP (503, SOCKS закрыл соединение)
     timeoutSec    = 15     # таймаут одного запроса через прокси
+}
+
+# Сети, на которые новая привязка не берётся (не домашний провайдер): по
+# названию сети и провайдера из DB-IP и ip-api. Ключ — что сказать.
+$ProxyBadNetworks = [ordered]@{
+    'учебная сеть'  = 'universit|universitas|institut|college|school|sekolah|madrasah|education|pendidikan|academ|akademi|politekni|polytechn|\bedu\b|\bstikom\b|\bstmik\b'
+    'госсеть'       = 'government|pemerintah|kementerian|ministry|kabupaten|\bpemkab\b|\bpemprov\b|\bpemkot\b|provinsi|\bdinas\b|\bgov\b|military|\bpolri\b|kepolisian|\btni\b'
+    'хостинг'       = 'hosting|data ?cent(er|re)|datacent|colocation|\bvps\b|dedicated server'
+}
+
+# Претензия к сети адреса для новой привязки или $null.
+function Get-ProxyNetworkProblem($Info) {
+    $names = @($Info.AsnOrg, $Info.Isp) | Where-Object { $_ } | Select-Object -Unique
+    $text = $names -join ' / '
+    if (-not $text) { return $null }
+    foreach ($k in $ProxyBadNetworks.Keys) {
+        if ($text -match "(?i)$($ProxyBadNetworks[$k])") { return "$k ($text): не домашний провайдер, привязку на неё не беру" }
+    }
+    return $null
 }
 
 # ---- шаблон логина ------------------------------------------------------
@@ -164,6 +189,7 @@ function Read-ProxyAccounts {
                     if (-not $ProxyOptionDefaults.Contains($k)) { $res.Errors += "options.${k}: такой настройки нет (есть: $(@($ProxyOptionDefaults.Keys) -join ', '))"; continue }
                     $def = $ProxyOptionDefaults[$k]
                     if ($def -is [bool]) { if ($opt[$k] -isnot [bool]) { $res.Errors += "options.${k}: true или false"; continue } }
+                    elseif ($k -in 'pinProbes', 'noIpPauseSec') { if (-not (Test-Number $opt[$k]) -or $opt[$k] -lt 0) { $res.Errors += "options.${k}: число, 0 или больше"; continue } }
                     elseif (-not (Test-Number $opt[$k]) -or $opt[$k] -le 0) { $res.Errors += "options.${k}: положительное число"; continue }
                     $res.Options[$k] = $opt[$k]
                 }
@@ -592,11 +618,40 @@ function Get-ProxyAutoValues($Ref, $Account, $Info) {
     $names = @(Get-ProxyTemplateNames (Get-ProxyAccountTemplateText $Account))
     if ($names -contains 'asn' -and -not $Ref.Values.Contains('asn') -and $null -ne $Info.Asn) { $add['asn'] = [string]$Info.Asn }
     $optional = @(Get-ProxyTemplateOptionalNames $Account.Username)
-    if ($optional -contains 'state' -and -not $Ref.Values.Contains('state') -and -not $Ref.Values.Contains('city') -and $Info.Region) {
+    # StateRejected: проверка привязки (Test-ProxyPinHolds) показала, что под этот регион IP не держатся.
+    $stateRejected = $Info.PSObject.Properties['StateRejected'] -and $Info.StateRejected
+    if ($optional -contains 'state' -and -not $stateRejected -and -not $Ref.Values.Contains('state') -and -not $Ref.Values.Contains('city') -and $Info.Region) {
         $tok = ConvertTo-ProxyRegionToken $Info.Region $Account.StateJoin
         if ($tok) { $add['state'] = $tok }
     }
     return $add
+}
+
+# Держится ли автопривязка: $Count быстрых заходов (свои метки) с фильтром
+# личности и тем, что автопривязка допишет ($Learn: asn, state). У мелких
+# провайдеров поставщик то даёт IP, то закрывает соединение — такую привязку не беру.
+# Итог: Ok, Got (сколько дали IP), Count, Errors.
+function Test-ProxyPinHolds($Ref, $Account, $Learn, [int]$Count, $Options) {
+    $vals = [ordered]@{}
+    foreach ($k in $Ref.Values.Keys) { $vals[$k] = $Ref.Values[$k] }
+    foreach ($k in $Learn.Keys) { $vals[$k] = $Learn[$k] }
+    $tmp = [pscustomobject]@{ Account = $Ref.Account; Values = $vals; Learned = @(); SessionId = (New-ProxySessionId); N = 0; Port = $null }
+    $got = 0; $errors = @(); $kinds = @()
+    for ($i = 1; $i -le $Count; $i++) {
+        $spec = Get-ProxyRefSpec $tmp $Account $i $null
+        try { [void](Get-ProxyExitIp $spec ([int]$Options['timeoutSec'])); $got++ }
+        catch {
+            $kinds += [string]$_.Exception.Data['kind']
+            $errors += $_.Exception.Message
+        }
+    }
+    return [pscustomobject]@{ Ok = ($got -eq $Count); Got = $got; Count = $Count; Errors = $errors; Kinds = $kinds }
+}
+
+# Фильтр личности уже сужен (asn, state, city…), а не только страна.
+function Test-ProxyRefNarrow($Ref) {
+    foreach ($k in $Ref.Values.Keys) { if ($k -notin 'country', 'ttl' -and [string]$Ref.Values[$k] -ne '') { return $true } }
+    return $false
 }
 
 # Привязки других личностей (имя и привязка) — для разнесения по провайдерам и регионам.
@@ -824,6 +879,9 @@ function Get-ProxyFailureKind([int]$Code, [string]$Text) {
     if ($Text -match 'response 407|ответил 407|\b407\b.*[Aa]uthentication|rejected by the SOCKS5|SOCKS5.*(auth|password)|authentication method') { return 'auth' }
     if ($Text -match 'NO_RAY|response 503|returned error: 503|ответил 503') { return 'noip' }
     if ($Code -eq 28 -or $Text -match 'timed out') { return 'timeout' }
+    # SOCKS-шлюз закрыл соединение (curl 97) — у DataImpulse так бывает, когда
+    # под фильтр (asn, state) нет живых IP. С фильтром подбор считает это noip.
+    if ($Code -eq 97 -or $Text -match 'connection to proxy closed') { return 'closed' }
     if ($Code -in 5, 7) { return 'down' }
     return 'other'
 }
@@ -849,7 +907,7 @@ function Get-ProxyOnlineInfo($Proxy, [int]$TimeoutSec = 15) {
 function Get-ProxyIpInfo($Proxy, [string]$Ip, $Options) {
     $info = [pscustomobject]@{
         Ip = $Ip; Country = $null; TimeZone = $null; Lat = $null; Lon = $null
-        Asn = $null; AsnOrg = $null; AsnSource = $null; Region = $null; City = $null
+        Asn = $null; AsnOrg = $null; AsnSource = $null; Isp = $null; Region = $null; City = $null
         GeoLat = $null; GeoLon = $null; CoordSource = $null   # Lat/Lon — по ip-api, если он ответил; GeoLat/GeoLon — всегда GeoIP
         Hosting = $null; Mobile = $null; ProxyFlag = $null; OnlineIp = $null
         GeoError = $null; AsnError = $null; OnlineError = $null; GeoAgeDays = $null; AsnAgeDays = $null
@@ -870,7 +928,7 @@ function Get-ProxyIpInfo($Proxy, [string]$Ip, $Options) {
     if ($Options -and $Options['onlineCheck']) {
         try {
             $o = Get-ProxyOnlineInfo $Proxy ([int]$Options['timeoutSec'])
-            $info.Region = $o.Region; $info.City = $o.City; $info.Hosting = $o.Hosting; $info.Mobile = $o.Mobile; $info.ProxyFlag = $o.ProxyFlag; $info.OnlineIp = $o.Ip
+            $info.Region = $o.Region; $info.City = $o.City; $info.Isp = $o.Isp; $info.Hosting = $o.Hosting; $info.Mobile = $o.Mobile; $info.ProxyFlag = $o.ProxyFlag; $info.OnlineIp = $o.Ip
             if (-not $info.Country) { $info.Country = $o.Country; $info.TimeZone = $o.TimeZone }
             # Точка — по ip-api: тот же источник, что регион (и фильтр поставщика по региону).
             if ((Test-Number $o.Lat) -and (Test-Number $o.Lon)) { $info.Lat = $o.Lat; $info.Lon = $o.Lon; $info.CoordSource = 'ip-api' }
@@ -929,26 +987,39 @@ function Find-ProxySession {
         catch {
             $kind = [string]$_.Exception.Data['kind']
             $msg = $_.Exception.Message
+            # SOCKS закрыл соединение при суженном фильтре — под фильтр нет живых IP (как 503).
+            if ($kind -eq 'closed') { $kind = if (Test-ProxyRefNarrow $Ref) { 'noip' } else { 'other' } }
             $attempts += [pscustomobject]@{ N = $n; Port = $port; Label = $spec.Label; Ip = $null; Problems = @($msg) }
             Invoke-WithProxyJournalLock { Add-ProxyJournalEntry (New-ProxyJournalEntry $Name $Ref.SessionId $spec.Label $Account.Name $null $false $msg $port) }
             & $say "  $msg"
-            # Регион из автопривязки поставщик не знает (или под него нет IP) —
-            # выкидываю его из логина: дальше держат провайдер и радиус.
-            if ($kind -eq 'noip' -and $Ref.Values.Contains('state') -and @($Ref.Learned) -contains 'state') {
-                $droppedState = $Ref.Values['state']
-                $Ref.Values.Remove('state')
-                & $say "  регион state.$droppedState поставщик не принял (503): дальше без него, сверка по провайдеру и радиусу"
-                $n++
-                continue
+            if ($kind -eq 'noip') {
+                $noIp++
+                # Первый раз — короткая пауза и повтор: живые IP под фильтр бывают не каждую секунду.
+                if ($noIp -eq 1 -and $try -lt $max) {
+                    $pause = [double]$Options['noIpPauseSec']
+                    & $say "  под фильтр «$(Format-ProxyRefText $Ref)» сейчас нет IP: повтор$(if ($pause -gt 0) { " через $pause с" })"
+                    if ($pause -gt 0) { Start-Sleep -Milliseconds ([int]($pause * 1000)) }
+                    $n++
+                    continue
+                }
+                # Регион из автопривязки поставщик не знает (или под него нет IP) —
+                # выкидываю его из логина: дальше держат провайдер и радиус.
+                if ($Ref.Values.Contains('state') -and @($Ref.Learned) -contains 'state') {
+                    $droppedState = $Ref.Values['state']
+                    $Ref.Values.Remove('state')
+                    $noIp = 0
+                    & $say "  регион state.$droppedState поставщик не принял (503 или закрыл соединение): дальше без него, сверка по провайдеру и радиусу"
+                    $n++
+                    continue
+                }
             }
             $stop = switch ($kind) {
                 'auth' { "учётка '$($Account.Name)': прокси не принял логин или пароль (407). Сверьте логин, пароль и шаблон с кабинетом поставщика" }
                 'down' { "учётка '$($Account.Name)': шлюз $($Account.Host.Host):$($Account.Host.Port) не отвечает ($msg)" }
                 'noip' {
-                    $noIp++
                     if ($noIp -ge 2) {
-                        if (@($Ref.Learned) -contains 'asn') { "провайдер AS$($Ref.Values['asn']) из автопривязки у поставщика сейчас не выдаётся (503 NO_RAY, фильтр «$(Format-ProxyRefText $Ref)»). Подождите или «Перепривязать» — возьмётся другой провайдер" }
-                        else { "у поставщика нет IP под фильтр «$(Format-ProxyRefText $Ref)» (503 NO_RAY). Ослабьте фильтр: уберите город или ASN" }
+                        if (@($Ref.Learned) -contains 'asn') { "провайдер AS$($Ref.Values['asn']) из автопривязки у поставщика сейчас не выдаётся (503 NO_RAY или шлюз закрыл соединение, фильтр «$(Format-ProxyRefText $Ref)»). Подождите или «Перепривязать» — возьмётся другой провайдер" }
+                        else { "у поставщика нет IP под фильтр «$(Format-ProxyRefText $Ref)» (503 NO_RAY или шлюз закрыл соединение). Ослабьте фильтр: уберите город или ASN" }
                     }
                 }
             }
@@ -961,6 +1032,35 @@ function Find-ProxySession {
         if ($Options['rejectHosting'] -and $info.Hosting) { $problems += 'адрес дата-центра (ip-api: hosting)' }
         if ($info.OnlineIp -and $info.OnlineIp -ne $exit.Ip) {
             $problems += "второй запрос ушёл с другого IP ($($info.OnlineIp)): сеанс не липкий, проверьте {session} в шаблоне учётки"
+        }
+        # Новая привязка (в ней ещё нет провайдера): сеть должна быть домашней, а с
+        # автопривязкой — провайдер и регион должны держаться под фильтром.
+        $fresh = -not ($Pin -and @(@($Pin.Asn) | Where-Object { $null -ne $_ }).Count)
+        if ($fresh -and -not $problems.Count -and $Options['rejectNetworks']) {
+            $np = Get-ProxyNetworkProblem $info
+            if ($np) { $problems += $np }
+        }
+        if ($fresh -and -not $problems.Count -and $Options['autoPin'] -and [int]$Options['pinProbes'] -gt 0 -and -not $portMode) {
+            $learn = Get-ProxyAutoValues $Ref $Account $info
+            if ($learn.Contains('asn')) {
+                $cnt = [int]$Options['pinProbes']
+                $probe = Test-ProxyPinHolds $Ref $Account $learn $cnt $Options
+                if (-not $probe.Ok -and $learn.Contains('state')) {
+                    # Под регион IP не держатся — может, держится один провайдер.
+                    $asnOnly = [ordered]@{ asn = $learn['asn'] }
+                    $probe2 = Test-ProxyPinHolds $Ref $Account $asnOnly $cnt $Options
+                    if ($probe2.Ok) {
+                        $info | Add-Member -NotePropertyName StateRejected -NotePropertyValue $true -Force
+                        & $say "  под регион state.$($learn['state']) IP не держатся ($($probe.Got) из $cnt), закрепляю только провайдера AS$($learn['asn'])"
+                        $probe = $probe2
+                    }
+                }
+                if (-not $probe.Ok) {
+                    $problems += "провайдер AS$($learn['asn']) под фильтром не держится: IP дали $($probe.Got) из $cnt заходов, привязку на него не беру"
+                } elseif (-not $info.PSObject.Properties['StateRejected']) {
+                    & $say "  провайдер AS$($learn['asn']) держится: $cnt из $cnt заходов с фильтром дали IP"
+                }
+            }
         }
         $owners = @()
         $deferred = $false

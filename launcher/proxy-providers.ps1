@@ -93,8 +93,11 @@ function Read-ProxyAccountsDocument {
     return $doc
 }
 
+# Пишется только по явному действию пользователя (сохранить или удалить учётку);
+# прежний файл перед записью — в proxy-accounts.json.bak.
 function Write-ProxyAccountsDocument($Doc) {
     [void][IO.Directory]::CreateDirectory((Split-Path $ProxyAccountsFile))
+    if (Test-Path -LiteralPath $ProxyAccountsFile) { Copy-Item -LiteralPath $ProxyAccountsFile -Destination "$ProxyAccountsFile.bak" -Force }
     $tmp = "$ProxyAccountsFile.tmp"
     [IO.File]::WriteAllText($tmp, (ConvertTo-IdentityText $Doc), (New-Object Text.UTF8Encoding($false)))
     Move-Item -LiteralPath $tmp -Destination $ProxyAccountsFile -Force

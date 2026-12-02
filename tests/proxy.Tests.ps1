@@ -658,3 +658,84 @@ Describe 'Автопривязка: провайдер и регион с пер
         $doc['proxy'].Contains('learned') | Should Be $false
     }
 }
+
+Describe 'Привязка: базы координат расходятся (Telkom: ip-api — Медан, GeoIP — Джакарта)' {
+    # Сведения как у Get-ProxyIpInfo с ответом ip-api: Lat/Lon — ip-api, GeoLat/GeoLon — GeoIP.
+    function New-SplitInfo([string]$Ip, [double]$Lat, [double]$Lon, [double]$GeoLat, [double]$GeoLon, [string]$Region = 'North Sumatra', [string]$Source = 'ip-api') {
+        $i = New-TestInfo $Ip -Lat $Lat -Lon $Lon -Region $Region
+        $i | Add-Member -NotePropertyName GeoLat -NotePropertyValue $GeoLat
+        $i | Add-Member -NotePropertyName GeoLon -NotePropertyValue $GeoLon
+        $i | Add-Member -NotePropertyName CoordSource -NotePropertyValue $Source
+        return $i
+    }
+    $medanByApi = New-SplitInfo '110.137.9.59' 3.595 98.672 -6.21 106.85
+    $oldPin = ConvertTo-ProxyPin ([ordered]@{ country = 'ID'; asn = @(7713); lat = 2.9595; lon = 99.0687; radiusKm = 75 })
+
+    It 'новая привязка запоминает источник точки; текст туда и обратно' {
+        $pin = New-ProxyPinFromInfo $medanByApi $null 75
+        $pin.CoordSource | Should Be 'ip-api'
+        $pin.Lat | Should Be 3.595
+        (ConvertFrom-ProxyPinText (Format-ProxyPinText $pin)).CoordSource | Should Be 'ip-api'
+        (ConvertFrom-ProxyPin $pin)['coordSource'] | Should Be 'ip-api'
+        { ConvertTo-ProxyPin ([ordered]@{ lat = 1; lon = 1; coordSource = 'maxmind' }) } | Should Throw
+    }
+    It 'точка привязки по ip-api сверяется с ip-api, а не с GeoIP (раньше было «1336 км»)' {
+        $pin = New-ProxyPinFromInfo (New-SplitInfo '180.241.90.249' 3.5952 98.6722 2.9595 99.0687) $null 75
+        @(Test-ProxyPin $pin $medanByApi).Count | Should Be 0
+    }
+    It 'старая привязка без источника — по GeoIP; регион ip-api совпал с закреплённым state — не отбраковывать' {
+        # 36.82.47.245: GeoIP Медан, точка привязки — Пематангсиантар, 84 км.
+        $i = New-SplitInfo '36.82.47.245' 3.595 98.672 3.60 98.67
+        $problems = @(Test-ProxyPin $oldPin $i 75)
+        ($problems -join ' ') | Should Match 'точка по GeoIP'
+        @(Test-ProxyPin $oldPin $i 75 'northsumatra').Count | Should Be 0
+        $withRegion = ConvertTo-ProxyPin ([ordered]@{ country = 'ID'; asn = @(7713); region = 'North Sumatra'; lat = 2.9595; lon = 99.0687; radiusKm = 75 })
+        @(Test-ProxyPin $withRegion $i 75).Count | Should Be 0
+    }
+    It 'другой регион и далеко — отбраковка с указанием источника' {
+        $pin = New-ProxyPinFromInfo $medanByApi $null 75
+        $jakarta = New-SplitInfo '36.68.1.1' -6.2 106.8 -6.2 106.8 'Jakarta'
+        (@(Test-ProxyPin $pin $jakarta 75 'northsumatra') -join ' ') | Should Match 'км от привязки.*точка по ip-api'
+    }
+    It 'ip-api не ответил — сверка по тому, что есть (GeoIP), с пометкой' {
+        $pin = New-ProxyPinFromInfo $medanByApi $null 75
+        $geoOnly = New-SplitInfo '110.137.9.59' -6.21 106.85 -6.21 106.85 '' 'GeoIP'
+        $geoOnly.Region = $null
+        (@(Test-ProxyPin $pin $geoOnly 75) -join ' ') | Should Match 'точка по GeoIP'
+    }
+
+    $ProxyAccountsFile = New-TestAccountsFile (Join-Path $TestDrive 'acc-geo') ([ordered]@{
+        di = [ordered]@{ server = 'socks5://gw.example.com:824'; username = 'user__cr.{country}[;state.{state}][;asn.{asn}];sessid.{session}'; password = 'pw' }
+    }) ([ordered]@{ maxTries = 3; onlineCheck = $false })
+    $script:GeoExits = @{}
+    Mock Get-ProxyExitIp { [pscustomobject]@{ Ip = $script:GeoExits[$Proxy.Label].Ip; Ms = 5; Service = 'mock'; IPv6 = $false } }
+    Mock Get-ProxyIpInfo { foreach ($v in $script:GeoExits.Values) { if ($v.Ip -eq $Ip) { return $v } } }
+
+    It 'старая привязка: точка пересчитывается по ip-api при удачной проверке, журнал пишет источник' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-geo'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        [void][IO.Directory]::CreateDirectory($ProfilesDir)
+        $doc = [ordered]@{
+            proxy = [ordered]@{ account = 'di'; values = [ordered]@{ country = 'id'; asn = '7713'; state = 'northsumatra' }; learned = @('asn', 'state'); sessionId = 'geo00001'; n = 1 }
+            proxyPin = [ordered]@{ country = 'ID'; asn = @(7713); lat = 2.9595; lon = 99.0687; radiusKm = 75; timezone = 'Asia/Jakarta' }
+            config = [ordered]@{ timezone = 'Asia/Jakarta' }
+        }
+        [IO.File]::WriteAllText((Join-Path $ProfilesDir 'g1.json'), (ConvertTo-IdentityText $doc))
+        $script:GeoExits = @{ 'geo000011' = (New-SplitInfo '36.82.47.245' 3.595 98.672 3.60 98.67) }
+        $s = Resolve-IdentityProxySession 'g1'
+        $s.Ip | Should Be '36.82.47.245'
+        $s.PointMoved | Should Match '2\.9595'
+        ($s.Warnings -join ' ') | Should Match 'пересчитана по ip-api'
+        $pin = (Read-ProfileDocument (Join-Path $ProfilesDir 'g1.json'))['proxyPin']
+        $pin['coordSource'] | Should Be 'ip-api'
+        $pin['lat'] | Should Be 3.595
+        $pin['region'] | Should Be 'North Sumatra'
+        $e = @(Read-ProxyJournal 0 $ProxyJournalPath)[-1]
+        $e.geo | Should Be 'ip-api'
+        $e.region | Should Be 'North Sumatra'
+        # Дальше IP, у которого GeoIP — Джакарта, а ip-api — Медан, подходит.
+        $script:GeoExits = @{ 'geo000012' = $medanByApi }
+        (Resolve-IdentityProxySession 'g1' -NewIp).Ip | Should Be '110.137.9.59'
+    }
+}

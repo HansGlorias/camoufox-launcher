@@ -89,6 +89,8 @@ Describe 'Учётки без ручного JSON' {
         [IO.File]::WriteAllText((Join-Path $ProfilesDir 'u1.json'), (ConvertTo-IdentityText $doc))
         [void](Save-ProxyAccount 'di' (New-ProxyAccountValue @{ Provider = 'dataimpulse'; Login = 'abc'; Password = 'new-pw'; Protocol = 'socks5' }))
         (Get-IdentityProxySession 'u1' 1 '1.2.3.4' $false $null).Spec.Password | Should Be 'new-pw'
+        # Перед записью — копия прежнего файла.
+        (Read-ProfileDocument "$ProxyAccountsFile.bak")['accounts']['di']['protocol'] | Should Be 'http'
         @(Get-ProxyAccountUsers 'di') | Should Be @('u1')
         { Remove-ProxyAccount 'di' } | Should Throw 'u1'
         Remove-ProxyAccount 'own'

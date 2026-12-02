@@ -422,7 +422,7 @@ function Test-ProxyInputText([string]$Text) {
 function ConvertTo-ProxyPin($Value) {
     if ($null -eq $Value) { return $null }
     if ($Value -isnot [System.Collections.IDictionary]) { throw 'proxyPin должен быть объектом' }
-    $pin = [pscustomobject]@{ Country = $null; Asn = @(); Region = $null; City = $null; Lat = $null; Lon = $null; RadiusKm = $null; TimeZone = $null }
+    $pin = [pscustomobject]@{ Country = $null; Asn = @(); Region = $null; City = $null; Lat = $null; Lon = $null; RadiusKm = $null; TimeZone = $null; CoordSource = $null }
     foreach ($k in $Value.Keys) {
         $v = $Value[$k]
         switch -CaseSensitive ($k) {
@@ -440,12 +440,13 @@ function ConvertTo-ProxyPin($Value) {
                 $pin.Asn = $list
             }
             'region' { if ($v -isnot [string]) { throw 'proxyPin.region должен быть строкой' }; $pin.Region = $v }
+            'coordSource' { if ($v -notin 'ip-api', 'GeoIP') { throw 'proxyPin.coordSource: ip-api или GeoIP (откуда точка)' }; $pin.CoordSource = $v }
             'city' { if ($v -isnot [string]) { throw 'proxyPin.city должен быть строкой' }; $pin.City = $v }
             'lat' { if (-not (Test-Number $v) -or $v -lt -90 -or $v -gt 90) { throw 'proxyPin.lat: широта -90..90' }; $pin.Lat = [double]$v }
             'lon' { if (-not (Test-Number $v) -or $v -lt -180 -or $v -gt 180) { throw 'proxyPin.lon: долгота -180..180' }; $pin.Lon = [double]$v }
             'radiusKm' { if (-not (Test-Number $v) -or $v -le 0) { throw 'proxyPin.radiusKm: положительное число' }; $pin.RadiusKm = [double]$v }
             'timezone' { if ($v -isnot [string] -or -not $v) { throw 'proxyPin.timezone: пояс вида Asia/Jakarta' }; $pin.TimeZone = $v }
-            default { throw "proxyPin: неизвестное поле '$k' (есть country, asn, region, city, lat, lon, radiusKm, timezone)" }
+            default { throw "proxyPin: неизвестное поле '$k' (есть country, asn, region, city, lat, lon, radiusKm, timezone, coordSource)" }
         }
     }
     if (($null -eq $pin.Lat) -ne ($null -eq $pin.Lon)) { throw 'proxyPin: lat и lon задаются вместе' }
@@ -459,6 +460,7 @@ function ConvertFrom-ProxyPin($Pin) {
     if ($Pin.Region) { $o['region'] = $Pin.Region }
     if ($Pin.City) { $o['city'] = $Pin.City }
     if ($null -ne $Pin.Lat) { $o['lat'] = [math]::Round($Pin.Lat, 4); $o['lon'] = [math]::Round($Pin.Lon, 4) }
+    if ($null -ne $Pin.Lat -and $Pin.CoordSource) { $o['coordSource'] = $Pin.CoordSource }
     if ($null -ne $Pin.RadiusKm) { $o['radiusKm'] = $Pin.RadiusKm }
     if ($Pin.TimeZone) { $o['timezone'] = $Pin.TimeZone }
     return $o
@@ -489,6 +491,7 @@ function Format-ProxyPinText($Pin) {
     if ($Pin.Country) { $parts += "country=$($Pin.Country)" }
     if (@($Pin.Asn).Count) { $parts += 'asn=' + (@($Pin.Asn) -join ',') }
     if ($null -ne $Pin.Lat) { $parts += 'near={0},{1}' -f ([math]::Round($Pin.Lat, 4)).ToString($inv), ([math]::Round($Pin.Lon, 4)).ToString($inv) }
+    if ($null -ne $Pin.Lat -and $Pin.CoordSource) { $parts += "src=$($Pin.CoordSource)" }
     if ($null -ne $Pin.RadiusKm) { $parts += 'radius=' + $Pin.RadiusKm.ToString($inv) }
     if ($Pin.TimeZone) { $parts += "tz=$($Pin.TimeZone)" }
     if ($Pin.Region) { $parts += 'region=' + $Pin.Region.Replace(' ', '_') }
@@ -517,7 +520,8 @@ function ConvertFrom-ProxyPinText([string]$Text) {
             { $_ -in 'tz', 'timezone' } { $o['timezone'] = $v }
             'region' { $o['region'] = $v.Replace('_', ' ') }
             'city' { $o['city'] = $v.Replace('_', ' ') }
-            default { throw "привязка: неизвестный ключ '$k' (есть country, asn, near, radius, tz, region, city)" }
+            { $_ -in 'src', 'source' } { $o['coordSource'] = $(if ($v -ieq 'geoip') { 'GeoIP' } else { $v.ToLowerInvariant() }) }
+            default { throw "привязка: неизвестный ключ '$k' (есть country, asn, near, radius, src, tz, region, city)" }
         }
     }
     return ConvertTo-ProxyPin $o
@@ -544,9 +548,23 @@ function New-ProxyPinFromInfo($Info, $Values, [double]$RadiusKm) {
     # Регион — от ip-api (в GeoIP camoucore его нет): для разнесения личностей и подписи.
     if ($Info.Region) { $o['region'] = [string]$Info.Region }
     if ($Values -and $Values['city']) { $o['city'] = [string]$Values['city'] }
-    if ((Test-Number $Info.Lat) -and (Test-Number $Info.Lon)) { $o['lat'] = [double]$Info.Lat; $o['lon'] = [double]$Info.Lon; $o['radiusKm'] = $RadiusKm }
+    if ((Test-Number $Info.Lat) -and (Test-Number $Info.Lon)) {
+        $o['lat'] = [double]$Info.Lat; $o['lon'] = [double]$Info.Lon; $o['radiusKm'] = $RadiusKm
+        $o['coordSource'] = $(if ($Info.CoordSource) { $Info.CoordSource } else { 'GeoIP' })
+    }
     if ($Info.TimeZone) { $o['timezone'] = $Info.TimeZone }
     return ConvertTo-ProxyPin $o
+}
+
+# Координаты адреса из того же источника, что точка привязки: базы сильно
+# расходятся (Telkom: ip-api — Медан, GeoIP — Джакарта, 1300+ км). Привязка без
+# источника — старая, по GeoIP. Нет такого источника — что есть (с пометкой).
+function Get-ProxyInfoPoint($Info, $Pin) {
+    $want = if ($Pin -and $Pin.CoordSource) { $Pin.CoordSource } else { 'GeoIP' }
+    if ($want -eq 'GeoIP' -and (Test-Number $Info.GeoLat) -and (Test-Number $Info.GeoLon)) { return [pscustomobject]@{ Lat = [double]$Info.GeoLat; Lon = [double]$Info.GeoLon; Source = 'GeoIP' } }
+    if (-not (Test-Number $Info.Lat) -or -not (Test-Number $Info.Lon)) { return $null }
+    $src = if ($Info.CoordSource) { $Info.CoordSource } else { 'GeoIP' }
+    return [pscustomobject]@{ Lat = [double]$Info.Lat; Lon = [double]$Info.Lon; Source = $src }
 }
 
 # Регион ip-api -> токен для логина: 'West Java' -> 'westjava' (нижний регистр,
@@ -621,7 +639,7 @@ function Get-GeoDistanceKm([double]$Lat1, [double]$Lon1, [double]$Lat2, [double]
 }
 
 # Что в адресе не сходится с привязкой (строки); ничего — сходится. Звать как @(Test-ProxyPin ...).
-function Test-ProxyPin($Pin, $Info, $DefaultRadiusKm = 75) {
+function Test-ProxyPin($Pin, $Info, $DefaultRadiusKm = 75, [string]$State) {
     $problems = @()
     if (-not $Pin) { return }
     if ($Pin.Country) {
@@ -640,11 +658,17 @@ function Test-ProxyPin($Pin, $Info, $DefaultRadiusKm = 75) {
         }
     }
     if ($null -ne $Pin.Lat) {
-        if (-not (Test-Number $Info.Lat) -or -not (Test-Number $Info.Lon)) { $problems += 'координаты не определились' }
+        $pt = Get-ProxyInfoPoint $Info $Pin
+        if (-not $pt) { $problems += 'координаты не определились' }
         else {
             $radius = if ($null -ne $Pin.RadiusKm) { $Pin.RadiusKm } else { $DefaultRadiusKm }
-            $d = Get-GeoDistanceKm $Pin.Lat $Pin.Lon $Info.Lat $Info.Lon
-            if ($d -gt $radius) { $problems += ('в {0:N0} км от привязки{1} (допуск {2} км)' -f $d, $(if ($Pin.City) { " ($($Pin.City))" } else { '' }), $radius) }
+            $d = Get-GeoDistanceKm $Pin.Lat $Pin.Lon $pt.Lat $pt.Lon
+            # Регион ip-api совпал с закреплённым (в привязке или state фильтра) —
+            # расхождение баз по точке не повод отбраковать.
+            $sameRegion = $Info.Region -and (($Pin.Region -and $Info.Region -eq $Pin.Region) -or ($State -and (ConvertTo-ProxyRegionToken $Info.Region) -eq $State))
+            if ($d -gt $radius -and -not $sameRegion) {
+                $problems += ('в {0:N0} км от привязки{1} (допуск {2} км, точка по {3})' -f $d, $(if ($Pin.City) { " ($($Pin.City))" } elseif ($Pin.Region) { " ($($Pin.Region))" } else { '' }), $radius, $pt.Source)
+            }
         }
     }
     return $problems
@@ -714,6 +738,8 @@ function New-ProxyJournalEntry([string]$Name, [string]$SessionId, [string]$Label
         if ($Info.AsnOrg) { $e['org'] = $Info.AsnOrg }
         if ($Info.Country) { $e['cc'] = $Info.Country }
         if ($Info.City) { $e['city'] = $Info.City }
+        if ($Info.Region) { $e['region'] = $Info.Region }
+        if ((Test-Number $Info.Lat) -and (Test-Number $Info.Lon)) { $e['ll'] = '{0:0.####},{1:0.####}' -f [double]$Info.Lat, [double]$Info.Lon; $e['geo'] = $(if ($Info.CoordSource) { $Info.CoordSource } else { 'GeoIP' }) }
     }
     $e['ok'] = $Ok
     if ($Why) { $e['why'] = $Why }
@@ -824,6 +850,7 @@ function Get-ProxyIpInfo($Proxy, [string]$Ip, $Options) {
     $info = [pscustomobject]@{
         Ip = $Ip; Country = $null; TimeZone = $null; Lat = $null; Lon = $null
         Asn = $null; AsnOrg = $null; AsnSource = $null; Region = $null; City = $null
+        GeoLat = $null; GeoLon = $null; CoordSource = $null   # Lat/Lon — по ip-api, если он ответил; GeoLat/GeoLon — всегда GeoIP
         Hosting = $null; Mobile = $null; ProxyFlag = $null; OnlineIp = $null
         GeoError = $null; AsnError = $null; OnlineError = $null; GeoAgeDays = $null; AsnAgeDays = $null
     }
@@ -831,7 +858,10 @@ function Get-ProxyIpInfo($Proxy, [string]$Ip, $Options) {
         try {
             $l = Invoke-CamoucoreBridge 'lookup' @{ ip = $Ip; asnDb = $AsnDbPath } 120
             if ($l['geoError']) { $info.GeoError = $l['geoError'] }
-            else { $info.Country = $l['country']; $info.TimeZone = $l['timezone']; $info.Lat = $l['latitude']; $info.Lon = $l['longitude'] }
+            else {
+                $info.Country = $l['country']; $info.TimeZone = $l['timezone']; $info.Lat = $l['latitude']; $info.Lon = $l['longitude']
+                $info.GeoLat = $l['latitude']; $info.GeoLon = $l['longitude']; $info.CoordSource = 'GeoIP'
+            }
             if ($null -ne $l['asn']) { $info.Asn = [int64]$l['asn']; $info.AsnOrg = $l['asnOrg']; $info.AsnSource = 'DB-IP' }
             if ($l['asnError']) { $info.AsnError = $l['asnError'] }
             $info.GeoAgeDays = $l['dbAgeDays']; $info.AsnAgeDays = $l['asnDbAgeDays']
@@ -841,7 +871,9 @@ function Get-ProxyIpInfo($Proxy, [string]$Ip, $Options) {
         try {
             $o = Get-ProxyOnlineInfo $Proxy ([int]$Options['timeoutSec'])
             $info.Region = $o.Region; $info.City = $o.City; $info.Hosting = $o.Hosting; $info.Mobile = $o.Mobile; $info.ProxyFlag = $o.ProxyFlag; $info.OnlineIp = $o.Ip
-            if (-not $info.Country) { $info.Country = $o.Country; $info.TimeZone = $o.TimeZone; $info.Lat = $o.Lat; $info.Lon = $o.Lon }
+            if (-not $info.Country) { $info.Country = $o.Country; $info.TimeZone = $o.TimeZone }
+            # Точка — по ip-api: тот же источник, что регион (и фильтр поставщика по региону).
+            if ((Test-Number $o.Lat) -and (Test-Number $o.Lon)) { $info.Lat = $o.Lat; $info.Lon = $o.Lon; $info.CoordSource = 'ip-api' }
             if ($null -eq $info.Asn -and $null -ne $o.Asn) { $info.Asn = $o.Asn; $info.AsnOrg = $o.AsnOrg; $info.AsnSource = 'ip-api' }
         } catch { $info.OnlineError = $_.Exception.Message }
     }
@@ -925,7 +957,7 @@ function Find-ProxySession {
             continue
         }
         $info = Get-ProxyIpInfo $spec $exit.Ip $Options
-        $problems = @(Test-ProxyPin $Pin $info $Options['radiusKm'])
+        $problems = @(Test-ProxyPin $Pin $info $Options['radiusKm'] ([string]$Ref.Values['state']))
         if ($Options['rejectHosting'] -and $info.Hosting) { $problems += 'адрес дата-центра (ip-api: hosting)' }
         if ($info.OnlineIp -and $info.OnlineIp -ne $exit.Ip) {
             $problems += "второй запрос ушёл с другого IP ($($info.OnlineIp)): сеанс не липкий, проверьте {session} в шаблоне учётки"
@@ -1056,6 +1088,15 @@ function Resolve-IdentityProxySession {
         $owners = if ($Repin) { @($found.Owners) } else { @(Get-ProxyPinOwners @(Get-OtherProxyPins $Name) $newPin $options['radiusKm']) }
     }
     if ($Repin -and -not $found.Ok) { $ref.Values = $keepValues; $ref.Learned = $keepLearned }
+    # Старая привязка с точкой по GeoIP, а ip-api ответил — точка пересчитывается
+    # по ip-api (тому же источнику, что регион), дальше сверка по нему.
+    $pointMoved = $null
+    if ($found.Ok -and $pinSaved -and $null -ne $pinSaved.Lat -and $pinSaved.CoordSource -ne 'ip-api' -and $found.Info.CoordSource -eq 'ip-api') {
+        $pointMoved = '{0:0.####}, {1:0.####} → {2:0.####}, {3:0.####}' -f $pinSaved.Lat, $pinSaved.Lon, [double]$found.Info.Lat, [double]$found.Info.Lon
+        $pinSaved.Lat = [double]$found.Info.Lat; $pinSaved.Lon = [double]$found.Info.Lon; $pinSaved.CoordSource = 'ip-api'
+        if (-not $pinSaved.Region -and $found.Info.Region) { $pinSaved.Region = $found.Info.Region }
+        $newPin = $pinSaved
+    }
     $changed = $sidNew -or $found.N -ne $ref.N -or $newPin -or ($found.Port -and $found.Port -ne $ref.Port) -or $found.DroppedState
     $ref.N = $found.N
     if ($found.Port) { $ref.Port = [int]$found.Port }
@@ -1070,6 +1111,7 @@ function Resolve-IdentityProxySession {
                        else { "провайдер и регион ($what) — как у $(Format-IdentityNameList $owners): чтобы развести, «Перепривязать» (-Repin)" })
     }
     if ($found.DroppedState) { $warnings += "регион state.$($found.DroppedState) поставщик не принял (503): он убран из фильтра, держат провайдер и радиус" }
+    if ($pointMoved) { $warnings += "точка привязки пересчитана по ip-api (была по GeoIP): $pointMoved" }
     $info = $found.Info
     if ($info.AsnError) { $warnings += $info.AsnError }
     if ($info.GeoError) { $warnings += "GeoIP: $($info.GeoError)" }
@@ -1081,7 +1123,7 @@ function Resolve-IdentityProxySession {
     return [pscustomobject]@{
         Name = $Name; Spec = $found.Spec; Ip = $found.Exit.Ip; IPv6 = $found.Exit.IPv6; Ms = $found.Exit.Ms
         Label = $found.Spec.Label; N = $found.N; Port = $found.Port; Info = $info
-        Pin = $(if ($pinSaved) { $pinSaved } else { $newPin }); PinCreated = [bool]$newPin
+        Pin = $(if ($pinSaved) { $pinSaved } else { $newPin }); PinCreated = [bool]$newPin -and -not $pointMoved; PointMoved = $pointMoved
         Warnings = $warnings; Attempts = $found.Attempts
         Values = $usedValues; Learned = $learnedNow; Owners = $owners; DroppedState = $found.DroppedState; Repinned = [bool]$Repin
         Filter = (Format-ProxyRefText $ref)

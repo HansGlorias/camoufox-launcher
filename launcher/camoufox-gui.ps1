@@ -16,7 +16,9 @@
     пресетов, seed, предпросмотр. «Пресеты железа» — список, исключение из
     жребия, свои пресеты (presets\my-presets.json). «Движок» — версии, архив
     релизов, загрузка, генератор. Карточка «Прокси» в обзоре личности: задать,
-    проверить, вписать пояс/гео/WebRTC. Долгое — фоновые задачи camoufox-task.ps1.
+    проверить, вписать пояс/гео/WebRTC; для прокси через учётку — сеанс,
+    привязка, «Сменить IP», журнал IP, а запуск идёт после фоновой проверки IP.
+    Долгое — фоновые задачи camoufox-task.ps1.
 
     Ключи:
       -Exe <путь>          движок, как у launch-camoufox.ps1
@@ -781,9 +783,26 @@ function Start-CurrentIdentity {
         $script:Ui.Tabs.SelectedIndex = 1
         return
     }
+    # Прокси через учётку: сначала IP этого захода (метка сеанса, ASN, привязка,
+    # журнал) — в фоне, это секунды на попытку; запуск — по готовности.
+    if ($plan.Summary.ProxyRef) {
+        if (Test-TaskRunning "proxy:$name") { Set-Status "Для «$name» уже идёт проверка прокси" 'warn'; return }
+        $script:ProxyResults.Remove($name)
+        if (Start-BackgroundTask "proxy:$name" 'proxy-check' @{ name = $name } 'Complete-ProxyLaunch' $name) {
+            Set-Status "«$name»: подбираю IP через учётку $($plan.Summary.ProxyRef.Account)…"
+            if ($script:Current -and $script:Current.Name -eq $name) { Show-Overview $script:Current }
+        }
+        return
+    }
+    Start-PlannedIdentity $plan
+}
+
+# Запуск по готовому плану (после проверки прокси — тоже сюда).
+function Start-PlannedIdentity($Plan) {
+    $name = $Plan.Name
     $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
     try {
-        $launch = Start-IdentityBrowser $plan @()
+        $launch = Start-IdentityBrowser $Plan @()
     } catch {
         Set-Status ("'$name' не запущена: " + $_.Exception.Message) 'err'
         [void][System.Windows.MessageBox]::Show($_.Exception.Message, "Camoufox: $name", 'OK', 'Error')
@@ -797,6 +816,7 @@ function Start-CurrentIdentity {
         $message += ' · запущена версия с диска, правка в редакторе не сохранена'
         $tone = 'warn'
     }
+    if ($Plan.ProxySession) { $message += " · IP $($Plan.ProxySession.Ip), сеанс $($Plan.ProxySession.Label)" }
     if ($script:WarnLog.Count) {
         $message += " · предупреждения: " + ($script:WarnLog -join '; ')
         $tone = 'warn'
@@ -2051,7 +2071,57 @@ function New-ProxyCard($s) {
     $tone = ''
     $buttons = New-Object System.Windows.Controls.WrapPanel
     $buttons.Margin = '0,8,0,0'
-    if ($s.Proxy) {
+    $afterButtons = @()
+    $running = Test-TaskRunning "proxy:$name"
+    if ($s.ProxyRef) {
+        # Ротируемый прокси через учётку: IP новый на каждом заходе, держатся
+        # страна, провайдер и район (привязка).
+        $ref = $s.ProxyRef
+        $acc = (Read-ProxyAccounts).Accounts[$ref.Account]
+        $rows += @{ K = 'Учётка'; V = ('{0}{1}' -f $ref.Account, $(if ($acc -and $acc.Server) { " · $($acc.Server)" } else { '' })) }
+        $rows += @{ K = 'Фильтр'; V = $(if ($ref.Values.Count) { (@($ref.Values.Keys | ForEach-Object { "$_=$($ref.Values[$_])" }) -join ' ') } else { 'нет (любой IP учётки)' }); Mono = $true }
+        $rows += @{ K = 'Сеанс'; V = $(if ($ref.SessionId) { "$(Get-ProxySessionLabel $ref.SessionId $ref.N) (заход № $($ref.N))" } else { 'метка появится при первой проверке' }); Mono = $true }
+        $pinText = if ($s.ProxyPin) { Format-ProxyPin $s.ProxyPin (Read-ProxyAccounts).Options['radiusKm'] } else { 'ещё нет — запомнится при первой удачной проверке' }
+        $rows += @{ K = 'Привязка'; V = $pinText }
+        if ($s.ProxyRefError) { $rows += New-Text $s.ProxyRefError 'ErrBrush' 12.5; $tone = 'err' }
+        $journal = @(Get-IdentityProxyJournal $name $ref.SessionId 5)
+        $lastOk = @($journal | Where-Object { $_.ok }) | Select-Object -First 1
+        $rows += @{ K = 'Последний IP'; V = $(if ($lastOk) { '{0} · {1}{2}' -f $lastOk.ip, $(if ($lastOk.asn) { "AS$($lastOk.asn) " }), $lastOk.t } else { 'ещё не было' }); Mono = $true }
+        if ($running) { $rows += New-Text ('Проверяю… ' + (Get-TaskLastLine "proxy:$name")) 'DimBrush' 12 }
+        $btn = New-Button $(if ($running) { 'Проверяю…' } else { 'Проверить прокси' }) ([string][char]0xE9D9) { param($n) Start-ProxyCheck $n } $name 'BtnPrimary'
+        $btn.IsEnabled = -not $running
+        $btn.ToolTip = 'Подбирает IP так же, как перед запуском: метка сеанса, страна, пояс, провайдер, расстояние до привязки, журнал IP'
+        $btn.Margin = '0,0,8,6'
+        [void]$buttons.Children.Add($btn)
+        $newIp = New-Button 'Сменить IP' ([string][char]0xE72C) { param($n) Start-ProxyCheck $n -NewIp } $name
+        $newIp.IsEnabled = -not $running
+        $newIp.ToolTip = 'Следующая метка сеанса (n + 1) и проверка. Открытый браузер останется на прежнем IP до перезапуска.'
+        $newIp.Margin = '0,0,8,6'
+        [void]$buttons.Children.Add($newIp)
+        $pinBtn = New-Button 'Привязка…' ([string][char]0xE707) { param($n) Edit-IdentityProxyPin $n } $name
+        $pinBtn.Margin = '0,0,8,6'
+        [void]$buttons.Children.Add($pinBtn)
+        $edit = New-Button 'Изменить…' ([string][char]0xE70F) { param($n) Edit-IdentityProxy $n } $name
+        $edit.Margin = '0,0,8,6'
+        [void]$buttons.Children.Add($edit)
+        $accBtn = New-Button 'Учётки…' ([string][char]0xE77B) { Open-ProxyAccountsFile } $null 'BtnGhost'
+        $accBtn.Margin = '0,0,8,6'
+        [void]$buttons.Children.Add($accBtn)
+        [void]$buttons.Children.Add((New-Button 'Убрать' ([string][char]0xE711) { param($n) Remove-IdentityProxyUi $n } $name 'BtnGhost'))
+        # Журнал — под кнопками (их добавляет общий код ниже).
+        if ($journal.Count) {
+            $head = New-Text 'Журнал IP (новые сверху)' 'DimBrush' 12
+            $head.Margin = '0,6,0,2'
+            $afterButtons += $head
+            foreach ($e in $journal) {
+                $line = '{0} {1} {2}{3}' -f ([string]$e.t).Substring(5, 11), $(if ($e.ok) { '+' } else { '−' }), $(if ($e.ip) { $e.ip } else { '—' }),
+                    $(if ($e.ok) { $(if ($e.asn) { " AS$($e.asn)" } else { '' }) } else { " · $($e.why)" })
+                $t = New-Text $line $(if ($e.ok) { 'TextBrush' } else { 'DimBrush' }) 12 -Mono
+                $t.ToolTip = [string]$e.why
+                $afterButtons += $t
+            }
+        }
+    } elseif ($s.Proxy) {
         $rows += @{ K = 'Адрес'; V = $s.ProxyText; Mono = $true }
         $rows += @{ K = 'Логин'; V = $(if ($s.Proxy.Username) { 'есть, передаёт расширение лаунчера' } else { 'без логина' }) }
         $check = $s.ProxyCheck
@@ -2072,9 +2142,15 @@ function New-ProxyCard($s) {
         [void]$buttons.Children.Add((New-Button 'Убрать' ([string][char]0xE711) { param($n) Remove-IdentityProxyUi $n } $name 'BtnGhost'))
     } else {
         $rows += 'Нет: браузер ходит напрямую (или через VPN машины). WebRTC выключен.'
-        [void]$buttons.Children.Add((New-Button 'Задать прокси…' ([string][char]0xE710) { param($n) Edit-IdentityProxy $n } $name))
+        $set = New-Button 'Задать прокси…' ([string][char]0xE710) { param($n) Edit-IdentityProxy $n } $name
+        $set.Margin = '0,0,8,0'
+        [void]$buttons.Children.Add($set)
+        $accBtn = New-Button 'Учётки…' ([string][char]0xE77B) { Open-ProxyAccountsFile } $null 'BtnGhost'
+        $accBtn.ToolTip = 'Учётки поставщиков ротируемых прокси (presets\proxy-accounts.json): шлюз, пароль, шаблон логина'
+        [void]$buttons.Children.Add($accBtn)
     }
     $rows += $buttons
+    $rows += $afterButtons
 
     $r = $script:ProxyResults[$name]
     if ($r) {
@@ -2085,6 +2161,18 @@ function New-ProxyCard($s) {
         } else {
             $d = $r['data']
             $rows += @{ K = 'Выход'; V = ('{0} · {1} мс' -f $d['Ip'], $d['Ms']); Mono = $true }
+            if ($d['IsRef']) {
+                $i = $d['Info']
+                $rows += @{ K = 'Провайдер'; V = $(if ($null -ne $i['Asn']) { "AS$($i['Asn']) $($i['AsnOrg'])$(if ($i['AsnSource'] -eq 'ip-api') { ' (по ip-api)' })" } else { 'не определился' }) }
+                $flags = @()
+                if ($i['City']) { $flags += "ip-api: $($i['City'])" }
+                if ($i['Mobile']) { $flags += 'мобильный' }
+                if ($i['Hosting']) { $flags += 'дата-центр' }
+                if ($flags.Count) { $rows += @{ K = 'Онлайн'; V = ($flags -join ' · ') } }
+                if ($d['PinCreated']) { $rows += New-Text ('Привязка запомнена: ' + $d['Pin']) 'OkBrush' 12.5 }
+                foreach ($w in @($d['Warnings'] | Where-Object { $_ })) { $rows += New-Text "! $w" 'WarnBrush' 12.5 }
+                if (@($d['Attempts']).Count -gt 1) { foreach ($a in @($d['Attempts'])) { $rows += @{ NoLabel = $true; V = "· $a"; Mono = $true } } }
+            }
             if ($d['Geo']) {
                 $g = $d['Geo']
                 $rows += @{ K = 'Страна, пояс'; V = ('{0} · {1}' -f $g['country'], $g['timezone']) }
@@ -2095,29 +2183,53 @@ function New-ProxyCard($s) {
                 $rows += New-Text 'С личностью не сходится:' 'WarnBrush' 12.5
                 foreach ($line in $diff) { $rows += @{ NoLabel = $true; V = "· $line"; Mono = $true } }
                 $apply = New-Button 'Вписать в личность' ([string][char]0xE74E) { param($n) Start-ProxyApply $n } $name 'BtnPrimary'
-                $apply.ToolTip = 'Пояс, координаты и WebRTC-адрес — по выходу прокси. Язык не меняется.'
+                $apply.ToolTip = $(if ($d['IsRef']) { 'Пояс и координаты — по выходу прокси (WebRTC лаунчер ставит при каждом запуске). Язык не меняется.' } else { 'Пояс, координаты и WebRTC-адрес — по выходу прокси. Язык не меняется.' })
                 $apply.Margin = '0,6,0,0'
                 $apply.HorizontalAlignment = 'Left'
                 $rows += $apply
                 if ($tone -ne 'err') { $tone = 'warn' }
             } else {
-                $rows += New-Text 'Пояс, координаты и WebRTC совпадают с выходом прокси.' 'OkBrush' 12.5
+                $rows += New-Text $(if ($d['IsRef']) { 'IP подходит: страна, пояс, провайдер и район — как в привязке.' } else { 'Пояс, координаты и WebRTC совпадают с выходом прокси.' }) 'OkBrush' 12.5
             }
         }
     }
     return New-Card 'Прокси' $rows $tone
 }
 
-function Start-ProxyCheck([string]$Name) {
+function Start-ProxyCheck([string]$Name, [switch]$NewIp) {
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON: проверка пишет метку сеанса в личность' 'warn'; return }
     $script:ProxyResults.Remove($Name)
-    if (Start-BackgroundTask "proxy:$Name" 'proxy-check' @{ name = $Name } 'Complete-ProxyCheck' $Name) {
-        Set-Status "Проверяю прокси «$Name»…"
+    if (Start-BackgroundTask "proxy:$Name" 'proxy-check' @{ name = $Name; newIp = [bool]$NewIp } 'Complete-ProxyCheck' $Name) {
+        Set-Status $(if ($NewIp) { "«$Name»: беру следующую метку сеанса…" } else { "Проверяю прокси «$Name»…" })
         if ($script:Current -and $script:Current.Name -eq $Name) { Show-Overview $script:Current }
     }
 }
 
+# Проверка перед запуском закончилась: удача — запуск с этим сеансом.
+function Complete-ProxyLaunch($Result, $Name) {
+    $script:ProxyResults[$Name] = $Result
+    # Проверка могла записать в личность метку сеанса и привязку; выбор в списке не трогаем.
+    Import-Summaries $(if ($script:Current) { $script:Current.Name } else { $Name })
+    if (-not $Result['ok']) {
+        Set-Status "«$Name» не запущена: $(($Result['error'] -split "`r?`n")[0])" 'err'
+        return
+    }
+    $d = $Result['data']
+    if ($script:Running[$Name]) { Set-Status "«$Name» уже запущена" 'warn'; return }
+    $script:WarnLog.Clear()
+    try { $session = Get-IdentityProxySession $Name ([int]$d['N']) ([string]$d['Ip']) ([bool]$d['IPv6']) }
+    catch { Set-Status "«$Name» не запущена: $($_.Exception.Message)" 'err'; return }
+    $session | Add-Member -NotePropertyName Info -NotePropertyValue $d['Info']
+    $plan = Get-LaunchPlan (Get-IdentityPath $Name) $session
+    if ($plan.Summary.Errors.Count) { Set-Status ("«$Name» не запущена: " + $plan.Summary.Errors[0]) 'err'; return }
+    foreach ($w in @($d['Warnings'] | Where-Object { $_ })) { [void]$script:WarnLog.Add([string]$w) }
+    Start-PlannedIdentity $plan
+}
+
 function Complete-ProxyCheck($Result, $Name) {
     $script:ProxyResults[$Name] = $Result
+    # Проверка могла записать в личность метку сеанса и привязку; выбор в списке не трогаем.
+    Import-Summaries $(if ($script:Current) { $script:Current.Name } else { $Name })
     if ($Result['ok']) {
         $d = $Result['data']
         $diff = @($d['Diff'] | Where-Object { $_ }).Count
@@ -2140,14 +2252,19 @@ function Edit-IdentityProxy([string]$Name) {
     if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
     $s = Get-ProfileSummary (Get-IdentityPath $Name)
     $current = ''
-    if ($s.Proxy) {
+    if ($s.ProxyRef) { $current = Format-ProxyRefText $s.ProxyRef }
+    elseif ($s.Proxy) {
         $current = '{0}://' -f $s.Proxy.Scheme
         if ($s.Proxy.Username) { $current += [uri]::EscapeDataString($s.Proxy.Username) + ':' + [uri]::EscapeDataString($s.Proxy.Password) + '@' }
         $current += $(if ($s.Proxy.Host -match ':') { "[$($s.Proxy.Host)]" } else { $s.Proxy.Host }) + ":$($s.Proxy.Port)"
     }
+    $accounts = Read-ProxyAccounts
+    $have = @($accounts.Accounts.Keys)
+    $accText = if ($have.Count) { "Учётки: $($have -join ', ') (кнопка «Учётки…»)." } else { 'Учёток пока нет: «Учётки…» создаст presets\proxy-accounts.json из образца.' }
     $answer = Show-Dialog -Title "Прокси «$Name»" -WithInput -InputText $current -Buttons @('Сохранить', 'Отмена') `
-        -Message 'socks5://логин:пароль@хост:порт или http://логин:пароль@хост:порт. Без логина — просто socks5://хост:порт. После сохранения проверьте прокси: пояс и WebRTC возьмутся по его выходу.' `
-        -Validate { param($text) if (-not $text.Trim()) { return '' }; try { [void](ConvertTo-ProxySpec $text.Trim()); return $null } catch { return $_.Exception.Message } }
+        -Message ("Постоянный прокси: socks5://логин:пароль@хост:порт или http://… Без логина — socks5://хост:порт.`n" +
+                  "Ротируемый через учётку поставщика: @учётка и фильтр, например @dataimpulse country=id city=jakarta asn=7713. Тогда IP подбирается перед каждым запуском, а страна, провайдер и район держатся привязкой. $accText") `
+        -Validate { param($text) if (-not $text.Trim()) { return '' }; return (Test-ProxyInputText $text) }
     if ($answer.Index -ne 0) { return }
     $saved = Set-IdentityProxy $Name $answer.Text
     if (-not $saved.Saved) { Set-Status ('Не записано: ' + ($saved.Summary.Errors -join '; ')) 'err'; return }
@@ -2156,10 +2273,33 @@ function Edit-IdentityProxy([string]$Name) {
     Set-Status "«$Name»: прокси сохранён — проверьте его кнопкой «Проверить прокси»" 'ok'
 }
 
+# Привязка ротируемого прокси: правка текстом, пусто — сбросить (запомнится заново).
+function Edit-IdentityProxyPin([string]$Name) {
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
+    $s = Get-ProfileSummary (Get-IdentityPath $Name)
+    $answer = Show-Dialog -Title "Привязка прокси «$Name»" -WithInput -InputText (Format-ProxyPinText $s.ProxyPin) -Buttons @('Сохранить', 'Отмена') `
+        -Message ("Что держится от захода к заходу, хотя IP каждый раз новый: country=ID (страна), asn=7713 или asn=4775,132199 (провайдер), near=широта,долгота и radius=км (район: так надёжнее названия города — GeoIP путает, например, Кесон-Сити и Макати), tz=Asia/Jakarta (пояс), city=Jakarta (подпись).`n" +
+                  'Пусто — сбросить: привязка запомнится заново при следующей удачной проверке.') `
+        -Validate { param($text) if (-not $text.Trim()) { return $null }; try { [void](ConvertFrom-ProxyPinText $text.Trim()); return $null } catch { return $_.Exception.Message } }
+    if ($answer.Index -ne 0) { return }
+    $saved = Set-IdentityProxyPin $Name $answer.Text
+    if (-not $saved.Saved) { Set-Status ('Не записано: ' + ($saved.Summary.Errors -join '; ')) 'err'; return }
+    $script:ProxyResults.Remove($Name)
+    Import-Summaries $Name
+    Set-Status $(if ($answer.Text.Trim()) { "«$Name»: привязка сохранена" } else { "«$Name»: привязка сброшена, запомнится при следующей проверке" }) 'ok'
+}
+
+# Учётки поставщиков — в Блокноте; нет файла — из образца examples\.
+function Open-ProxyAccountsFile {
+    $path = Initialize-ProxyAccountsFile
+    Start-Process notepad.exe -ArgumentList ('"' + $path + '"')
+    Set-Status 'Учётки прокси открыты в Блокноте: впишите логин, пароль и шаблон из кабинета поставщика, сохраните. Синтаксис поставщиков в образце — пример, сверьте с кабинетом.' 'ok'
+}
+
 function Remove-IdentityProxyUi([string]$Name) {
     if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
     $answer = Show-Dialog -Title "Убрать прокси у «$Name»?" -Buttons @('Убрать', 'Отмена') -Danger `
-        -Message 'Браузер этой личности пойдёт напрямую (или через VPN машины), WebRTC выключится. Пояс, координаты и webrtc:ipv4 в личности останутся — поправьте их сами, если нужно.'
+        -Message 'Браузер этой личности пойдёт напрямую (или через VPN машины), WebRTC выключится. Пояс, координаты и webrtc:ipv4 в личности останутся — поправьте их сами, если нужно. Привязка прокси удаляется, журнал IP остаётся.'
     if ($answer.Index -ne 0) { return }
     $saved = Set-IdentityProxy $Name ''
     if (-not $saved.Saved) { Set-Status ('Не записано: ' + ($saved.Summary.Errors -join '; ')) 'err'; return }
@@ -2393,7 +2533,7 @@ function Test-CamouForm {
     $ui = $script:Ui
     $res = @{ Proxy = $null; Country = $null }
     $text = $ui.GenProxy.Text.Trim()
-    if ($text) { try { [void](ConvertTo-ProxySpec $text) } catch { $res.Proxy = $_.Exception.Message } }
+    if ($text) { $res.Proxy = Test-ProxyInputText $text }
     $c = $ui.GenCountry.Text.Trim()
     if ($c -and $c -notmatch '^[A-Za-z]{2}$') { $res.Country = 'Две латинские буквы кода страны: ID, KZ, DE…' }
     if (-not $text -and -not $c) { $res.Country = 'Без прокси укажите страну — для кого рисовать.' }
@@ -2503,8 +2643,19 @@ function Start-GeoipUpdate {
     if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
 }
 
+function Start-AsnUpdate {
+    if (Start-BackgroundTask 'runtime' 'runtime' @{ args = @('-UpdateAsn') } 'Complete-RuntimeInstall' @{ asn = $true; Title = 'Обновление базы ASN' }) {
+        Set-Status 'Качаю базу ASN (DB-IP ASN Lite, ~5 МБ)…'
+    }
+    if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
+}
+
 function Complete-RuntimeInstall($Result, $Context) {
-    if ($Context -and $Context['geoip']) {
+    if ($Context -and $Context['asn']) {
+        if ($Result['ok']) { Set-Status 'База ASN обновлена' 'ok' }
+        else { Set-Status "База ASN не обновлена: $($Result['error'])" 'err' }
+    }
+    elseif ($Context -and $Context['geoip']) {
         if ($Result['ok']) { Set-Status 'База GeoIP обновлена' 'ok' }
         else { Set-Status "База GeoIP не обновлена: $($Result['error'])" 'err' }
     }
@@ -2666,6 +2817,12 @@ function Show-EnginePage {
             $age = [int]((Get-Date) - $mmdb[0].LastWriteTime).TotalDays
             '{0:yyyy-MM-dd} ({1} дн.){2}' -f $mmdb[0].LastWriteTime, $age, $(if ($age -gt 60) { ' — стоит обновить' } else { '' })
         } else { 'нет (скачается при первой проверке прокси)' }) }
+        # Провайдер по IP (ASN) для ротируемых прокси: DB-IP ASN Lite, ~5 МБ, раз в месяц.
+        $asnDate = Get-AsnDbDate
+        $rows += @{ K = 'База ASN'; V = $(if ($asnDate) {
+            $age = [int]((Get-Date) - $asnDate).TotalDays
+            '{0:yyyy-MM-dd} ({1} дн.){2}' -f $asnDate, $age, $(if ($age -gt 45) { ' — стоит обновить' } else { '' })
+        } else { 'нет — без неё провайдер прокси сверяется только онлайн (ip-api)' }) }
     } else { $rows += 'Не установлен: нужен для «Новая личность → По прокси» и «Проверить прокси» (страна, пояс).' }
     $running = Test-TaskRunning 'runtime'
     if ($running) { $rows += New-Text (Get-TaskLastLine 'runtime') 'DimBrush' 12 }
@@ -2676,9 +2833,14 @@ function Show-EnginePage {
     [void]$btns.Children.Add($b)
     if (Test-RuntimeReady) {
         $g = New-Button 'Обновить GeoIP' ([string][char]0xE72C) { Start-GeoipUpdate } $null
-        $g.ToolTip = 'Перекачать базу «страна и пояс по IP» (~120 МБ)'
+        $g.ToolTip = 'Перекачать базу «страна и пояс по IP» (~120 МБ) и базу ASN'
         $g.IsEnabled = -not $running
+        $g.Margin = '0,0,8,0'
         [void]$btns.Children.Add($g)
+        $a = New-Button 'Обновить базу ASN' ([string][char]0xE72C) { Start-AsnUpdate } $null
+        $a.ToolTip = 'DB-IP ASN Lite (~5 МБ): провайдер по IP для привязки ротируемых прокси'
+        $a.IsEnabled = -not $running
+        [void]$btns.Children.Add($a)
     }
     $rows += $btns
     [void]$panel.Children.Add((New-Card '' $rows $(if (Test-RuntimeReady) { '' } else { 'warn' })))

@@ -1,0 +1,352 @@
+﻿#Requires -Version 5.1
+<#
+    Тесты ротируемых прокси через учётки (launcher\proxy-session.ps1) на Pester 3.4:
+    шаблон логина, учётки, ссылка личности на учётку, привязка, журнал IP и
+    подбор метки сеанса (сеть заменена моками). Всё на диск — в TestDrive:.
+#>
+
+$CoreScript = Join-Path (Split-Path $PSScriptRoot) 'launcher\camoufox-core.ps1'
+. $CoreScript
+Initialize-CamoufoxEngine
+$HasEngine = [bool]($ExePath -and (Test-Path -LiteralPath $ExePath -PathType Leaf))
+
+$DiTemplate = 'user__cr.{country}[;city.{city}][;asn.{asn}];sessid.{session};sessttl.{ttl}'
+
+function New-TestAccountsFile([string]$Dir, $Accounts, $Options) {
+    [void][IO.Directory]::CreateDirectory($Dir)
+    $doc = [ordered]@{ accounts = $Accounts }
+    if ($Options) { $doc['options'] = $Options }
+    $path = Join-Path $Dir 'proxy-accounts.json'
+    [IO.File]::WriteAllText($path, (ConvertTo-Json $doc -Depth 10), (New-Object Text.UTF8Encoding($false)))
+    return $path
+}
+
+function New-TestInfo([string]$Ip, [string]$Country = 'ID', $Asn = 7713, [double]$Lat = -6.2087, [double]$Lon = 106.8455, [string]$Tz = 'Asia/Jakarta') {
+    return [pscustomobject]@{
+        Ip = $Ip; Country = $Country; TimeZone = $Tz; Lat = $Lat; Lon = $Lon; Asn = $Asn; AsnOrg = 'Telkom'
+        AsnSource = 'DB-IP'; City = 'Jakarta'; Hosting = $false; Mobile = $false; ProxyFlag = $false; OnlineIp = $Ip
+        GeoError = $null; AsnError = $null; OnlineError = $null
+    }
+}
+
+Describe 'Шаблон логина' {
+    $values = [ordered]@{ country = 'id'; city = 'jakarta'; asn = '7713'; session = 'ab12cd341'; ttl = '60' }
+    It 'подставляет все значения' {
+        Expand-ProxyTemplate $DiTemplate $values | Should BeExactly 'user__cr.id;city.jakarta;asn.7713;sessid.ab12cd341;sessttl.60'
+    }
+    It 'необязательная часть без значения выпадает целиком' {
+        $v = [ordered]@{ country = 'ph'; session = 'x1'; ttl = '30' }
+        Expand-ProxyTemplate $DiTemplate $v | Should BeExactly 'user__cr.ph;sessid.x1;sessttl.30'
+    }
+    It 'нет обязательного значения — ошибка с подсказкой' {
+        { Expand-ProxyTemplate $DiTemplate ([ordered]@{ session = 'x1'; ttl = '30' }) } | Should Throw '{country}'
+    }
+    It 'кривые скобки и подстановки' {
+        { Split-ProxyTemplate 'a[b' } | Should Throw
+        { Split-ProxyTemplate 'a]b' } | Should Throw
+        { Split-ProxyTemplate 'a[b[c]]' } | Should Throw
+        { Split-ProxyTemplate 'a{Country}' } | Should Throw
+        { Split-ProxyTemplate 'a{b' } | Should Throw
+    }
+    It 'имена подстановок' {
+        @(Get-ProxyTemplateNames $DiTemplate) | Should Be @('country', 'city', 'asn', 'session', 'ttl')
+    }
+    It 'метка сеанса: id + номер, только a-z0-9' {
+        $id = New-ProxySessionId
+        $id | Should Match '^[a-z0-9]{8}$'
+        Get-ProxySessionLabel $id 12 | Should BeExactly "${id}12"
+    }
+}
+
+Describe 'Учётки поставщиков' {
+    It 'годная учётка без ошибок, ttl по умолчанию из неё' {
+        $a = ConvertTo-ProxyAccount 'di' ([ordered]@{ server = 'http://gw.example.com:823'; username = $DiTemplate; password = 'pw'; ttl = 60 })
+        @($a.Errors).Count | Should Be 0
+        $a.Ttl | Should Be 60
+    }
+    It 'без {session}, с логином в server, незаполненная, лишнее поле — ошибки' {
+        (ConvertTo-ProxyAccount 'a' ([ordered]@{ server = 'http://h:1'; username = 'u-{country}' })).Errors -join ' ' | Should Match 'session'
+        (ConvertTo-ProxyAccount 'a' ([ordered]@{ server = 'http://u:p@h:1'; username = 'u{session}' })).Errors -join ' ' | Should Match 'username'
+        (ConvertTo-ProxyAccount 'a' ([ordered]@{ server = 'http://h:1'; username = 'ВАШ_ЛОГИН{session}' })).Errors -join ' ' | Should Match 'не заполнена'
+        (ConvertTo-ProxyAccount 'a' ([ordered]@{ server = 'http://h:1'; username = 'u{session}'; usename = 'x' })).Errors -join ' ' | Should Match 'usename'
+    }
+    It 'Read-ProxyAccounts: настройки поверх умолчаний, неизвестная настройка — ошибка файла' {
+        $ProxyAccountsFile = New-TestAccountsFile (Join-Path $TestDrive 'acc1') ([ordered]@{ di = [ordered]@{ server = 'http://h:1'; username = 'u{session}' } }) ([ordered]@{ maxTries = 3 })
+        $r = Read-ProxyAccounts
+        $r.Options['maxTries'] | Should Be 3
+        $r.Options['radiusKm'] | Should Be 50
+        @($r.Errors).Count | Should Be 0
+        $ProxyAccountsFile = New-TestAccountsFile (Join-Path $TestDrive 'acc2') ([ordered]@{}) ([ordered]@{ maxTry = 3 })
+        (Read-ProxyAccounts).Errors -join ' ' | Should Match 'maxTry'
+    }
+}
+
+Describe 'Прокси личности: учётка и старый формат' {
+    $ProxyAccountsFile = New-TestAccountsFile (Join-Path $TestDrive 'acc') ([ordered]@{
+        di = [ordered]@{ server = 'http://gw.example.com:823'; username = $DiTemplate; password = 'pw'; ttl = 60 }
+    })
+    It 'текст @учётка разбирается в ссылку' {
+        $r = ConvertFrom-ProxyRefText '@di Country=id city=jakarta asn=7713'
+        $r.Account | Should Be 'di'
+        $r.Values['country'] | Should Be 'id'
+        $r.N | Should Be 1
+        Format-ProxyRefText $r | Should BeExactly '@di country=id city=jakarta asn=7713'
+    }
+    It 'session задаёт лаунчер, пробелы и мусор — ошибка' {
+        { ConvertFrom-ProxyRefText '@di session=x' } | Should Throw
+        { ConvertFrom-ProxyRefText '@di city' } | Should Throw
+        { ConvertTo-ProxyRef ([ordered]@{ account = 'di'; values = [ordered]@{ city = 'quezon city' } }) } | Should Throw
+        { ConvertTo-ProxyRef ([ordered]@{ account = 'di'; n = 0 }) } | Should Throw
+        { ConvertTo-ProxyRef ([ordered]@{ account = 'di'; server = 'x' }) } | Should Throw
+    }
+    It 'логин собирается с меткой сеанса и ttl учётки' {
+        $ref = ConvertTo-ProxyRef ([ordered]@{ account = 'di'; values = [ordered]@{ country = 'id'; asn = 7713 }; sessionId = 'k3x9q2ab'; n = 4 })
+        $spec = Get-ProxyRefSpec $ref (Get-ProxyAccount 'di') $ref.N
+        $spec.Username | Should BeExactly 'user__cr.id;asn.7713;sessid.k3x9q2ab4;sessttl.60'
+        $spec.Password | Should Be 'pw'
+        $spec.Host | Should Be 'gw.example.com'
+        $spec.Label | Should Be 'k3x9q2ab4'
+    }
+    It 'нет учётки — предупреждение, а не ошибка личности; запуск без сеанса не идёт' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-ref'
+        [void][IO.Directory]::CreateDirectory($ProfilesDir)
+        $doc = [ordered]@{ proxy = [ordered]@{ account = 'nope'; values = [ordered]@{ country = 'id' } }; config = [ordered]@{ timezone = 'Asia/Jakarta' } }
+        $path = Join-Path $ProfilesDir 'r1.json'
+        [IO.File]::WriteAllText($path, (ConvertTo-IdentityText $doc))
+        $s = Get-ProfileSummary $path
+        @($s.Errors).Count | Should Be 0
+        ($s.Warnings -join ' ') | Should Match "учётки прокси 'nope' нет"
+        $plan = Get-LaunchPlan $path
+        if (-not $HasEngine) { $ExePath = $CoreScript }
+        { Start-IdentityBrowser $plan @() } | Should Throw 'после проверки IP'
+    }
+    It 'старый формат строкой и объектом работает как раньше' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-old'
+        [void][IO.Directory]::CreateDirectory($ProfilesDir)
+        $doc = [ordered]@{ proxy = 'socks5://u:p@1.2.3.4:1080'; config = [ordered]@{ 'webrtc:ipv4' = '1.2.3.4' } }
+        $path = Join-Path $ProfilesDir 'old1.json'
+        [IO.File]::WriteAllText($path, (ConvertTo-IdentityText $doc))
+        $s = Get-ProfileSummary $path
+        $s.ProxyRef | Should BeNullOrEmpty
+        $s.Proxy.Username | Should Be 'u'
+        $plan = Get-LaunchPlan $path
+        $plan.UserPrefs['network.proxy.socks'] | Should Be '1.2.3.4'
+        $plan.Config['webrtc:ipv4'] | Should Be '1.2.3.4'
+        @($plan.Config['addons']) -contains $plan.ProxyAddon | Should Be $true
+    }
+}
+
+Describe 'Привязка' {
+    $pin = ConvertTo-ProxyPin ([ordered]@{ country = 'ID'; asn = @(7713); lat = -6.2087; lon = 106.8455; radiusKm = 50; timezone = 'Asia/Jakarta' })
+    It 'сходится: та же страна, ASN, пояс, в радиусе' {
+        @(Test-ProxyPin $pin (New-TestInfo '36.68.1.1' -Lat -6.30 -Lon 106.90)).Count | Should Be 0
+    }
+    It 'не сходится: страна, ASN, пояс, расстояние' {
+        @(Test-ProxyPin $pin (New-TestInfo '1.1.1.1' -Country 'PH')) -join ' ' | Should Match 'страна PH'
+        @(Test-ProxyPin $pin (New-TestInfo '1.1.1.1' -Asn 23693)) -join ' ' | Should Match 'AS23693'
+        @(Test-ProxyPin $pin (New-TestInfo '1.1.1.1' -Tz 'Asia/Makassar')) -join ' ' | Should Match 'пояс'
+        # Сурабая — около 660 км от Джакарты.
+        @(Test-ProxyPin $pin (New-TestInfo '1.1.1.1' -Lat -7.2575 -Lon 112.7521)) -join ' ' | Should Match 'км от привязки'
+    }
+    It 'ASN не определился — не сходится, с подсказкой про базу' {
+        @(Test-ProxyPin $pin (New-TestInfo '1.1.1.1' -Asn $null)) -join ' ' | Should Match 'UpdateAsn'
+    }
+    It 'список ASN: Globe держит два' {
+        $globe = ConvertTo-ProxyPin ([ordered]@{ country = 'PH'; asn = @(4775, 132199) })
+        @(Test-ProxyPin $globe (New-TestInfo '1.1.1.1' -Country 'PH' -Asn 132199)).Count | Should Be 0
+    }
+    It 'Метро Манила: Кесон-Сити и Макати — в радиусе, Себу — нет' {
+        $mm = ConvertTo-ProxyPin ([ordered]@{ country = 'PH'; lat = 14.6760; lon = 121.0437; radiusKm = 30 })
+        @(Test-ProxyPin $mm (New-TestInfo '1.1.1.1' -Country 'PH' -Lat 14.5547 -Lon 121.0244)).Count | Should Be 0
+        @(Test-ProxyPin $mm (New-TestInfo '1.1.1.1' -Country 'PH' -Lat 10.3157 -Lon 123.8854)).Count | Should Be 1
+    }
+    It 'текст привязки туда и обратно' {
+        $p = ConvertFrom-ProxyPinText 'country=ph asn=AS4775,132199 near=14.676,121.0437 radius=30 tz=Asia/Manila city=Quezon_City'
+        $p.Country | Should Be 'PH'
+        @($p.Asn) | Should Be @(4775, 132199)
+        $p.City | Should Be 'Quezon City'
+        $again = ConvertFrom-ProxyPinText (Format-ProxyPinText $p)
+        Format-ProxyPinText $again | Should BeExactly (Format-ProxyPinText $p)
+        { ConvertFrom-ProxyPinText 'country=PHL' } | Should Throw
+        { ConvertFrom-ProxyPinText 'near=1' } | Should Throw
+    }
+    It 'привязка по первому адресу: ASN из фильтра личности важнее базы' {
+        $p = New-ProxyPinFromInfo (New-TestInfo '36.68.1.1' -Asn 17974) ([ordered]@{ asn = '7713' }) 40
+        @($p.Asn) | Should Be @(7713)
+        $p.RadiusKm | Should Be 40
+        $p.TimeZone | Should Be 'Asia/Jakarta'
+        (New-ProxyPinFromValues ([ordered]@{ country = 'jakarta' })) | Should BeNullOrEmpty
+        (New-ProxyPinFromValues ([ordered]@{ country = 'id'; asn = '7713' })).Country | Should Be 'ID'
+    }
+}
+
+Describe 'Журнал IP' {
+    $entries = @(
+        [pscustomobject]@{ t = '2026-12-01 10:00:00'; name = 'a'; sid = 'aaaa1111'; ip = '36.68.1.10'; ok = $true }
+        [pscustomobject]@{ t = '2026-12-01 11:00:00'; name = 'b'; sid = 'bbbb2222'; ip = '36.68.1.20'; ok = $true }
+        [pscustomobject]@{ t = '2026-12-01 12:00:00'; name = 'c'; sid = 'cccc3333'; ip = '36.70.5.5'; ok = $false }
+    )
+    It 'тот же IP у другой личности — занят' {
+        (Test-ProxyJournalCollision $entries 'x' 'xxxx0000' '36.68.1.10').Busy.name | Should Be 'a'
+    }
+    It 'свой IP (по имени или по sessionId после переименования) — не занят' {
+        (Test-ProxyJournalCollision $entries 'a' 'zzzz' '36.68.1.10').Busy | Should BeNullOrEmpty
+        (Test-ProxyJournalCollision $entries 'a-renamed' 'aaaa1111' '36.68.1.10').Busy | Should BeNullOrEmpty
+    }
+    It 'та же /24 — рядом, неудачная попытка не считается' {
+        $r = Test-ProxyJournalCollision $entries 'x' 'xxxx0000' '36.68.1.99'
+        $r.Busy | Should BeNullOrEmpty
+        @($r.Near | ForEach-Object { $_.name }) | Should Be @('a', 'b')
+        (Test-ProxyJournalCollision $entries 'x' 'xxxx0000' '36.70.5.5').Busy | Should BeNullOrEmpty
+    }
+    It 'запись и чтение, отсечка по дням' {
+        $path = Join-Path $TestDrive 'journal.log'
+        Add-ProxyJournalEntry ([ordered]@{ t = '2020-01-01 00:00:00'; name = 'old'; ip = '1.1.1.1'; ok = $true }) $path
+        Add-ProxyJournalEntry (New-ProxyJournalEntry 'n' 'sid00001' 'sid000011' 'di' (New-TestInfo '36.68.1.1') $true '') $path
+        [IO.File]::AppendAllText($path, '{"t": "2026-12-03 10:00:00", "name": "half')   # недописанная строка
+        @(Read-ProxyJournal 0 $path).Count | Should Be 2
+        $recent = @(Read-ProxyJournal 30 $path)
+        $recent.Count | Should Be 1
+        $recent[0].asn | Should Be 7713
+        $recent[0].city | Should Be 'Jakarta'
+    }
+    It 'подсеть IPv4 и IPv6' {
+        Get-IpPrefix '36.68.1.10' | Should Be '36.68.1.0/24'
+        Get-IpPrefix '2001:db8:1:2::5' | Should Be '2001:0db8:0001:0002::/64'
+        Get-IpPrefix 'nope' | Should BeNullOrEmpty
+    }
+}
+
+Describe 'Вид отказа прокси' {
+    It 'распознаёт 407, 503 NO_RAY, таймаут, недоступный шлюз' {
+        Get-ProxyFailureKind 56 'curl: (56) CONNECT tunnel failed, response 407' | Should Be 'auth'
+        Get-ProxyFailureKind 97 'curl: (97) User was rejected by the SOCKS5 server (1 1).' | Should Be 'auth'
+        Get-ProxyFailureKind 56 'curl: (56) CONNECT tunnel failed, response 503' | Should Be 'noip'
+        Get-ProxyFailureKind 22 'NO_RAY' | Should Be 'noip'
+        Get-ProxyFailureKind 28 'curl: (28) Operation timed out after 15001 milliseconds' | Should Be 'timeout'
+        Get-ProxyFailureKind 7 'curl: (7) Failed to connect to gw port 823' | Should Be 'down'
+        Get-ProxyFailureKind 35 'curl: (35) schannel: failed' | Should Be 'other'
+    }
+}
+
+Describe 'Подбор метки сеанса (сеть — моки)' {
+    $ProxyAccountsFile = New-TestAccountsFile (Join-Path $TestDrive 'acc-s') ([ordered]@{
+        di = [ordered]@{ server = 'http://gw.example.com:823'; username = $DiTemplate; password = 'pw'; ttl = 60 }
+    }) ([ordered]@{ maxTries = 4; onlineCheck = $false })
+    # Метка -> адрес выхода и что о нём «знают» базы.
+    $script:FakeExits = @{}
+    Mock Get-ProxyExitIp {
+        $label = $Proxy.Label
+        $x = $script:FakeExits[$label]
+        if ($x -is [string]) { $ex = New-Object Exception $x; $ex.Data['kind'] = $(if ($x -match '407') { 'auth' } elseif ($x -match '503') { 'noip' } else { 'timeout' }); throw $ex }
+        if (-not $x) { $x = New-TestInfo ('10.0.0.' + $label.Length) }
+        [pscustomobject]@{ Ip = $x.Ip; Ms = 5; Service = 'mock'; IPv6 = $false }
+    }
+    Mock Get-ProxyIpInfo {
+        foreach ($v in $script:FakeExits.Values) { if ($v -isnot [string] -and $v.Ip -eq $Ip) { return $v } }
+        return New-TestInfo $Ip
+    }
+
+    function New-RefIdentity([string]$Dir, [string]$Name, $Extra) {
+        [void][IO.Directory]::CreateDirectory($Dir)
+        $doc = [ordered]@{ proxy = [ordered]@{ account = 'di'; values = [ordered]@{ country = 'id'; asn = '7713' }; sessionId = 'sess0001'; n = 1 } }
+        if ($Extra) { foreach ($k in $Extra.Keys) { $doc[$k] = $Extra[$k] } }
+        $doc['config'] = [ordered]@{ timezone = 'Asia/Jakarta'; 'geolocation:latitude' = -6.2; 'geolocation:longitude' = 106.8 }
+        [IO.File]::WriteAllText((Join-Path $Dir "$Name.json"), (ConvertTo-IdentityText $doc))
+    }
+
+    It 'не тот провайдер и занятый IP — следующая метка; удача пишется в личность и журнал' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-s1'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-RefIdentity $ProfilesDir 'p1'
+        Add-ProxyJournalEntry (New-ProxyJournalEntry 'other' 'oooo0000' 'oooo00001' 'di' (New-TestInfo '36.68.9.9') $true '') $ProxyJournalPath
+        $script:FakeExits = @{
+            'sess00011' = (New-TestInfo '36.80.1.1' -Asn 17974)    # Telkomsel вместо IndiHome
+            'sess00012' = (New-TestInfo '36.68.9.9')                # IP другой личности
+            'sess00013' = (New-TestInfo '36.68.3.3' -Lat -6.25 -Lon 106.9)
+        }
+        $s = Resolve-IdentityProxySession 'p1'
+        $s.Ip | Should Be '36.68.3.3'
+        $s.N | Should Be 3
+        $s.Label | Should Be 'sess00013'
+        $s.Spec.Username | Should BeExactly 'user__cr.id;asn.7713;sessid.sess00013;sessttl.60'
+        $s.PinCreated | Should Be $true
+        $doc = Read-ProfileDocument (Join-Path $ProfilesDir 'p1.json')
+        $doc['proxy']['n'] | Should Be 3
+        $doc['proxyPin']['country'] | Should Be 'ID'
+        @($doc['proxyPin']['asn']) | Should Be @(7713)
+        @($doc.Keys)[1] | Should Be 'proxyPin'
+        $j = @(Read-ProxyJournal 0 $ProxyJournalPath | Where-Object { $_.name -eq 'p1' })
+        @($j | ForEach-Object { $_.ok }) | Should Be @($false, $false, $true)
+        $j[1].why | Should Match 'уже был у личности «other»'
+
+        # Запуск: логин этого захода в расширение, IP — в WebRTC.
+        $plan = Get-LaunchPlan (Join-Path $ProfilesDir 'p1.json') $s
+        $plan.Config['webrtc:ipv4'] | Should Be '36.68.3.3'
+        $plan.UserPrefs['network.proxy.http'] | Should Be 'gw.example.com'
+        @($plan.Config['addons']) -contains $plan.ProxyAddon | Should Be $true
+        $plan.Summary.Proxy.Username | Should Match 'sessid\.sess00013;'
+    }
+    It 'повторный запуск на той же метке ничего не пишет в личность; -NewIp берёт следующую' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-s2'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-RefIdentity $ProfilesDir 'p2' ([ordered]@{ proxyPin = [ordered]@{ country = 'ID'; asn = @(7713) } })
+        $script:FakeExits = @{ 'sess00011' = (New-TestInfo '36.68.4.4'); 'sess00012' = (New-TestInfo '36.68.4.5') }
+        $before = (Get-Item (Join-Path $ProfilesDir 'p2.json')).LastWriteTimeUtc
+        (Resolve-IdentityProxySession 'p2').Ip | Should Be '36.68.4.4'
+        (Get-Item (Join-Path $ProfilesDir 'p2.json')).LastWriteTimeUtc | Should Be $before
+        $s = Resolve-IdentityProxySession 'p2' -NewIp
+        $s.Ip | Should Be '36.68.4.5'
+        (Read-ProfileDocument (Join-Path $ProfilesDir 'p2.json'))['proxy']['n'] | Should Be 2
+        $s.PinCreated | Should Be $false
+    }
+    It '407 — сразу ошибка без перебора; 503 дважды — нет IP под фильтр' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-s3'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-RefIdentity $ProfilesDir 'p3'
+        $script:FakeExits = @{ 'sess00011' = 'прокси не принял логин или пароль (407)' }
+        { Resolve-IdentityProxySession 'p3' } | Should Throw '407'
+        Assert-MockCalled Get-ProxyExitIp -Times 1 -Exactly -Scope It
+        $script:FakeExits = @{ 'sess00011' = 'response 503'; 'sess00012' = 'response 503' }
+        { Resolve-IdentityProxySession 'p3' } | Should Throw 'NO_RAY'
+    }
+    It 'за все попытки не нашлось — понятная ошибка, номер метки сдвинут' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-s4'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-RefIdentity $ProfilesDir 'p4'
+        $script:FakeExits = @{}
+        foreach ($i in 1..4) { $script:FakeExits["sess0001$i"] = New-TestInfo "36.80.0.$i" -Asn 17974 }
+        { Resolve-IdentityProxySession 'p4' } | Should Throw 'за 4 попыток'
+        (Read-ProfileDocument (Join-Path $ProfilesDir 'p4.json'))['proxy']['n'] | Should Be 5
+    }
+    It 'адрес дата-центра отбраковывается' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-s5'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-RefIdentity $ProfilesDir 'p5'
+        $dc = New-TestInfo '36.68.6.6'; $dc.Hosting = $true
+        $script:FakeExits = @{ 'sess00011' = $dc; 'sess00012' = (New-TestInfo '36.68.6.7') }
+        (Resolve-IdentityProxySession 'p5').Ip | Should Be '36.68.6.7'
+    }
+    It 'Set-IdentityProxy: @учётка сохраняет метку, другой фильтр сбрасывает привязку' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-s6'
+        New-RefIdentity $ProfilesDir 'p6' ([ordered]@{ proxyPin = [ordered]@{ country = 'ID' } })
+        $r = Set-IdentityProxy 'p6' '@di country=id asn=7713'
+        $r.Saved | Should Be $true
+        $d = Read-ProfileDocument (Join-Path $ProfilesDir 'p6.json')
+        $d['proxy']['sessionId'] | Should Be 'sess0001'
+        $d.Contains('proxyPin') | Should Be $true
+        [void](Set-IdentityProxy 'p6' '@di country=id city=jakarta asn=7713')
+        $d = Read-ProfileDocument (Join-Path $ProfilesDir 'p6.json')
+        $d.Contains('proxyPin') | Should Be $false
+        $d['proxy']['n'] | Should Be 1
+        [void](Set-IdentityProxy 'p6' 'socks5://1.2.3.4:1080')
+        $d = Read-ProfileDocument (Join-Path $ProfilesDir 'p6.json')
+        $d['proxy']['server'] | Should Be 'socks5://1.2.3.4:1080'
+        $d.Contains('proxyPin') | Should Be $false
+    }
+}

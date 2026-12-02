@@ -7,6 +7,9 @@
 
 Команды:
     geo        {"ip": "1.2.3.4"} -> страна, пояс, координаты, язык по базе GeoIP
+    lookup     {"ip": "1.2.3.4", "asnDb": путь | null} -> страна, пояс, координаты
+               (GeoIP) и ASN с организацией (DB-IP ASN Lite, runtime\\data\\asn);
+               ошибки баз — в geoError / asnError, а не кодом 1
     generate   {"exe": путь к camoufox.exe, "os": "windows", "ip": "1.2.3.4" | null,
                 "country": "ID" | null, "locale": "en-US,en" | null,
                 "preset": true | {...} | null,
@@ -124,6 +127,45 @@ def cmd_geo(req: dict) -> dict:
     }
 
 
+ASN_DB = RUNTIME / 'data' / 'asn' / 'dbip-asn-lite.mmdb'
+
+
+def cmd_lookup(req: dict) -> dict:
+    """Всё об адресе выхода, что знают локальные базы: GeoIP camoucore (страна,
+    пояс, координаты) и DB-IP ASN Lite (провайдер). Ошибка одной базы не мешает
+    другой: она уходит в geoError / asnError."""
+    ip = str(req['ip']).strip()
+    out = {'ip': ip}
+    try:
+        _redirect_geoip()
+        from camoucore.geolocation import get_geolocation
+
+        g = get_geolocation(ip)
+        out.update({'country': g.locale.region, 'timezone': g.timezone,
+                    'latitude': g.latitude, 'longitude': g.longitude, 'dbAgeDays': _geoip_age_days()})
+    except Exception as exc:
+        out['geoError'] = f'{type(exc).__name__}: {exc}'
+    db = Path(req.get('asnDb') or ASN_DB)
+    if not db.exists():
+        out['asnError'] = 'нет базы ASN (провайдер по IP): install-runtime.cmd -UpdateAsn или «Обновить базу ASN» в разделе «Движок»'
+        return out
+    try:
+        import time
+        import maxminddb
+
+        with maxminddb.open_database(str(db)) as reader:
+            rec = reader.get(ip) or {}
+            out['asnDbAgeDays'] = round((time.time() - reader.metadata().build_epoch) / 86400, 1)
+        if rec.get('autonomous_system_number') is not None:
+            out['asn'] = int(rec['autonomous_system_number'])
+            out['asnOrg'] = rec.get('autonomous_system_organization')
+        else:
+            out['asnError'] = f'адреса {ip} нет в базе ASN'
+    except Exception as exc:
+        out['asnError'] = f'база ASN: {type(exc).__name__}: {exc}'
+    return out
+
+
 def _decode_config(env: dict) -> dict:
     parts = []
     i = 1
@@ -238,7 +280,7 @@ def _all_default_addons():
     return list(DefaultAddons)
 
 
-COMMANDS = {'geo': cmd_geo, 'generate': cmd_generate, 'geoip-update': cmd_geoip_update}
+COMMANDS = {'geo': cmd_geo, 'lookup': cmd_lookup, 'generate': cmd_generate, 'geoip-update': cmd_geoip_update}
 
 
 def main() -> int:

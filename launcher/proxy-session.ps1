@@ -1,0 +1,842 @@
+﻿#Requires -Version 5.1
+<#
+    Ротируемые резидентские прокси с липкими сеансами. Подключается точкой в
+    конце camoufox-core.ps1, отдельно не запускается.
+
+    Учётки поставщиков (presets\proxy-accounts.json, в git не хранится): шлюз,
+    пароль и шаблон логина. Гео и сеанс у таких поставщиков задаются
+    параметрами в логине, поэтому личность ссылается на учётку и хранит только
+    свои значения:
+
+      "proxy": { "account": "dataimpulse", "values": { "country": "id", "asn": "7713" },
+                 "sessionId": "k3x9q2ab", "n": 4 }
+      "proxyPin": { "country": "ID", "asn": [7713], "lat": -6.2, "lon": 106.8,
+                    "radiusKm": 50, "timezone": "Asia/Jakarta", "city": "Jakarta" }
+
+    Шаблон логина: {country} {city} {asn} {ttl} {session} и любые свои {ключ}
+    из values личности. [ ... ] — необязательная часть: выпадает целиком, если
+    в ней пустое значение. {session} = sessionId личности + номер захода n
+    (только a-z0-9); «Сменить IP» = n + 1.
+
+    Перед каждым запуском (Resolve-IdentityProxySession): логин с меткой ->
+    адрес выхода -> страна, пояс, координаты (GeoIP camoucore) и ASN (DB-IP ASN
+    Lite), по желанию онлайн ip-api через тот же прокси (город, признак
+    дата-центра) -> сверка с привязкой и журналом IP. Не подошло — n + 1 и
+    заново, до maxTries попыток.
+
+    Журнал IP — identities\.proxy-journal.log (JSON-строки): лежит рядом с
+    личностями, в git не попадает, общий для VM и хоста на общей папке.
+#>
+
+$ProxyAccountsFile    = Join-Path $DataDir 'proxy-accounts.json'
+$ProxyAccountsExample = Join-Path $Root 'examples\proxy-accounts.example.json'
+$ProxyJournalPath     = Join-Path $ProfilesDir '.proxy-journal.log'
+$ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+$AsnDbPath            = Join-Path $Root 'runtime\data\asn\dbip-asn-lite.mmdb'
+# Только http: https у ip-api платный. Запрос идёт через прокси личности, так
+# что ip-api видит адрес выхода, а не машину.
+$ProxyOnlineUrl = 'http://ip-api.com/json/?fields=status,message,query,countryCode,city,lat,lon,timezone,as,isp,mobile,proxy,hosting'
+
+# Умолчания блока "options" файла учёток.
+$ProxyOptionDefaults = [ordered]@{
+    maxTries      = 5      # сколько меток перебрать, прежде чем сдаться
+    radiusKm      = 50     # допуск по координатам, если в привязке не задан свой
+    journalDays   = 30     # сколько дней IP считается занятым другой личностью
+    onlineCheck   = $true  # ip-api через прокси: город, дата-центр, мобильный
+    rejectHosting = $true  # адрес дата-центра (ip-api hosting) — отбраковать
+    timeoutSec    = 15     # таймаут одного запроса через прокси
+}
+
+# ---- шаблон логина ------------------------------------------------------
+
+# Части шаблона: @{ Text; Optional }. Ошибки разметки — исключением.
+function Split-ProxyTemplate([string]$Template) {
+    $parts = New-Object System.Collections.ArrayList
+    $buf = New-Object Text.StringBuilder
+    $inOpt = $false
+    foreach ($ch in $Template.ToCharArray()) {
+        if ($ch -eq [char]'[') {
+            if ($inOpt) { throw 'вложенные [ ] не поддерживаются' }
+            if ($buf.Length) { [void]$parts.Add(@{ Text = $buf.ToString(); Optional = $false }) }
+            [void]$buf.Clear(); $inOpt = $true; continue
+        }
+        if ($ch -eq [char]']') {
+            if (-not $inOpt) { throw 'лишняя ]' }
+            [void]$parts.Add(@{ Text = $buf.ToString(); Optional = $true })
+            [void]$buf.Clear(); $inOpt = $false; continue
+        }
+        [void]$buf.Append($ch)
+    }
+    if ($inOpt) { throw 'нет закрывающей ]' }
+    if ($buf.Length) { [void]$parts.Add(@{ Text = $buf.ToString(); Optional = $false }) }
+    foreach ($p in $parts) {
+        $rest = [regex]::Replace($p.Text, '\{[a-z][a-z0-9_]*\}', '')
+        if ($rest -match '[{}]') { throw "непонятная подстановка в '$($p.Text)': нужно {имя} латиницей в нижнем регистре" }
+    }
+    return $parts.ToArray()
+}
+
+function Get-ProxyTemplateNames([string]$Template) {
+    return @([regex]::Matches($Template, '\{([a-z][a-z0-9_]*)\}') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+}
+
+# Подставляет значения в шаблон. Пустое значение в [ ... ] убирает всю часть,
+# вне скобок — ошибка.
+function Expand-ProxyTemplate([string]$Template, $Values) {
+    $out = New-Object Text.StringBuilder
+    foreach ($p in @(Split-ProxyTemplate $Template)) {
+        $text = New-Object Text.StringBuilder
+        $pos = 0
+        $missing = @()
+        foreach ($m in [regex]::Matches($p.Text, '\{([a-z][a-z0-9_]*)\}')) {
+            [void]$text.Append($p.Text.Substring($pos, $m.Index - $pos))
+            $key = $m.Groups[1].Value
+            $v = if ($Values -and $Values.Contains($key) -and $null -ne $Values[$key]) { [string]$Values[$key] } else { '' }
+            if ($v -eq '') { $missing += $key }
+            [void]$text.Append($v)
+            $pos = $m.Index + $m.Length
+        }
+        [void]$text.Append($p.Text.Substring($pos))
+        if ($missing.Count) {
+            if ($p.Optional) { continue }
+            throw ('в шаблоне {0}, а значения нет (задайте его в личности: @учётка {1}=...)' -f (($missing | ForEach-Object { "{$_}" }) -join ', '), $missing[0])
+        }
+        [void]$out.Append($text.ToString())
+    }
+    return $out.ToString()
+}
+
+# Случайный id сеанса личности: поставщик видит его вместо имени личности.
+function New-ProxySessionId([int]$Length = 8) {
+    $chars = 'abcdefghijklmnopqrstuvwxyz0123456789'
+    $bytes = New-Object byte[] $Length
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    return -join ($bytes | ForEach-Object { $chars[$_ % $chars.Length] })
+}
+
+function Get-ProxySessionLabel([string]$SessionId, [int]$N) { return "$SessionId$N" }
+
+# ---- учётки --------------------------------------------------------------
+
+$script:ProxyAccountsCache = $null
+$script:ProxyAccountsKey = ''
+
+# Учётки и настройки из presets\proxy-accounts.json. Ошибки файла — в Errors,
+# ошибки отдельной учётки — в её Errors (остальные учётки работают).
+function Read-ProxyAccounts {
+    $key = $ProxyAccountsFile + '|' + (Get-FileStamp $ProxyAccountsFile)
+    if ($script:ProxyAccountsCache -and $script:ProxyAccountsKey -eq $key) { return $script:ProxyAccountsCache }
+    $res = [pscustomobject]@{
+        Path = $ProxyAccountsFile; Exists = $false; Accounts = [ordered]@{}
+        Options = (ConvertTo-DeepHashtable $ProxyOptionDefaults); Errors = @()
+    }
+    if (Test-Path -LiteralPath $ProxyAccountsFile) {
+        $res.Exists = $true
+        try {
+            $doc = Read-ProfileDocument $ProxyAccountsFile
+            if ($doc -isnot [System.Collections.IDictionary]) { throw 'нужен JSON-объект' }
+            $opt = $doc['options']
+            if ($null -ne $opt) {
+                if ($opt -isnot [System.Collections.IDictionary]) { throw 'options должен быть объектом' }
+                foreach ($k in $opt.Keys) {
+                    if (-not $ProxyOptionDefaults.Contains($k)) { $res.Errors += "options.${k}: такой настройки нет (есть: $(@($ProxyOptionDefaults.Keys) -join ', '))"; continue }
+                    $def = $ProxyOptionDefaults[$k]
+                    if ($def -is [bool]) { if ($opt[$k] -isnot [bool]) { $res.Errors += "options.${k}: true или false"; continue } }
+                    elseif (-not (Test-Number $opt[$k]) -or $opt[$k] -le 0) { $res.Errors += "options.${k}: положительное число"; continue }
+                    $res.Options[$k] = $opt[$k]
+                }
+            }
+            $accounts = $doc['accounts']
+            if ($null -eq $accounts) { $accounts = [ordered]@{} }
+            if ($accounts -isnot [System.Collections.IDictionary]) { throw 'accounts должен быть объектом { "имя": { ... } }' }
+            foreach ($name in $accounts.Keys) { $res.Accounts[$name] = ConvertTo-ProxyAccount $name $accounts[$name] }
+        } catch { $res.Errors += "$($_.Exception.Message)" }
+    }
+    $script:ProxyAccountsCache = $res
+    $script:ProxyAccountsKey = $key
+    return $res
+}
+
+function ConvertTo-ProxyAccount([string]$Name, $Value) {
+    $a = [pscustomobject]@{ Name = $Name; Server = $null; Username = ''; Password = ''; Ttl = $null; Note = $null; Errors = @(); Host = $null }
+    if ($Name -notmatch '^[\w.-]+$') { $a.Errors += "имя '$Name': латиница, цифры, точка, дефис" }
+    if ($Value -isnot [System.Collections.IDictionary]) { $a.Errors += 'нужен объект { server, username, password }'; return $a }
+    foreach ($k in $Value.Keys) {
+        if ($k -notin 'server', 'username', 'password', 'ttl', 'note', 'provider' -and -not $k.StartsWith('_')) {
+            $a.Errors += "неизвестное поле '$k' (есть server, username, password, ttl, note)"
+        }
+    }
+    $a.Note = $Value['note']
+    $server = $Value['server']
+    if ($server -isnot [string] -or -not $server.Trim()) { $a.Errors += 'нет server (вида http://хост:порт)' }
+    else {
+        try {
+            $spec = ConvertTo-ProxySpec $server.Trim()
+            if ($spec.Username) { $a.Errors += 'логин — в username, не в server' }
+            $a.Server = $server.Trim(); $a.Host = $spec
+        } catch { $a.Errors += "$($_.Exception.Message)" }
+    }
+    foreach ($f in 'username', 'password') {
+        $t = $Value[$f]
+        if ($null -eq $t) { $t = '' }
+        if ($t -isnot [string]) { $a.Errors += "$f должен быть строкой"; continue }
+        try { [void](Split-ProxyTemplate $t) } catch { $a.Errors += "${f}: $($_.Exception.Message)" }
+        if ($f -eq 'username') { $a.Username = $t } else { $a.Password = $t }
+    }
+    if (-not $a.Username) { $a.Errors += 'нет username (шаблон логина)' }
+    if (($a.Username + $a.Password) -match 'ВАШ_') { $a.Errors += 'учётка не заполнена: замените ВАШ_ЛОГИН и ВАШ_ПАРОЛЬ своими из кабинета' }
+    $names = @(Get-ProxyTemplateNames ($a.Username + ' ' + $a.Password))
+    if ($names -notcontains 'session') {
+        $a.Errors += 'в шаблоне нет {session}: без метки сеанса IP менялся бы на каждом запросе'
+    }
+    $ttl = $Value['ttl']
+    if ($null -ne $ttl) {
+        if (-not (Test-Number $ttl) -or $ttl -le 0) { $a.Errors += 'ttl: положительное число (единицы — как у поставщика)' } else { $a.Ttl = $ttl }
+    }
+    return $a
+}
+
+function Get-ProxyAccount([string]$Name) {
+    $all = Read-ProxyAccounts
+    if (-not $all.Exists) { throw "нет файла учёток прокси presets\proxy-accounts.json (образец: examples\proxy-accounts.example.json)" }
+    if ($all.Errors.Count) { throw ('presets\proxy-accounts.json: ' + ($all.Errors -join '; ')) }
+    if (-not $all.Accounts.Contains($Name)) {
+        $have = @($all.Accounts.Keys)
+        throw ("учётки прокси '$Name' нет в presets\proxy-accounts.json" + $(if ($have.Count) { " (есть: $($have -join ', '))" } else { '' }))
+    }
+    $a = $all.Accounts[$Name]
+    if ($a.Errors.Count) { throw "учётка прокси '$Name': $($a.Errors -join '; ')" }
+    return $a
+}
+
+# ---- прокси личности через учётку ----------------------------------------
+
+function Test-ProxyRefValue($Value) { return $Value -is [System.Collections.IDictionary] -and $Value.Contains('account') }
+
+# Ссылка на учётку из файла личности: Account, Values (строки), SessionId, N.
+function ConvertTo-ProxyRef($Value) {
+    if (-not (Test-ProxyRefValue $Value)) { throw 'proxy: нужен объект с полем account' }
+    foreach ($k in $Value.Keys) {
+        if ($k -notin 'account', 'values', 'sessionId', 'n') { throw "proxy: неизвестное поле '$k' (есть account, values, sessionId, n)" }
+    }
+    $acc = $Value['account']
+    if ($acc -isnot [string] -or $acc -notmatch '^[\w.-]+$') { throw 'proxy.account: имя учётки из presets\proxy-accounts.json' }
+    $values = [ordered]@{}
+    $raw = $Value['values']
+    if ($null -ne $raw) {
+        if ($raw -isnot [System.Collections.IDictionary]) { throw 'proxy.values должен быть объектом { "country": "id", ... }' }
+        foreach ($k in $raw.Keys) {
+            if ($k -cnotmatch '^[a-z][a-z0-9_]*$') { throw "proxy.values: ключ '$k' — латиница в нижнем регистре, цифры, _" }
+            if ($k -eq 'session') { throw 'proxy.values.session лаунчер задаёт сам (sessionId + n)' }
+            $v = $raw[$k]
+            if ($null -eq $v) { continue }
+            if ($v -is [System.Collections.IDictionary] -or $v -is [bool] -or ($v -is [System.Collections.IEnumerable] -and $v -isnot [string])) {
+                throw "proxy.values.${k}: нужна строка или число"
+            }
+            $s = [string]$v
+            if ($s -match '[\s:@/\[\]{}]') { throw "proxy.values.${k}: '$s' — без пробелов и знаков : @ / [ ] { }" }
+            if ($s -ne '') { $values[$k] = $s }
+        }
+    }
+    $sid = $Value['sessionId']
+    if ($null -ne $sid -and ($sid -isnot [string] -or $sid -cnotmatch '^[a-z0-9]{4,32}$')) { throw 'proxy.sessionId: 4–32 знака a-z0-9' }
+    $n = $Value['n']
+    if ($null -eq $n) { $n = 1 }
+    elseif (-not (Test-Number $n) -or $n -lt 1 -or [math]::Floor($n) -ne $n) { throw 'proxy.n: целое число от 1' }
+    return [pscustomobject]@{ Account = $acc; Values = $values; SessionId = $sid; N = [int]$n }
+}
+
+# Обратно в объект для файла личности.
+function ConvertFrom-ProxyRef($Ref) {
+    $o = [ordered]@{ account = $Ref.Account }
+    if ($Ref.Values.Count) { $o['values'] = $Ref.Values }
+    if ($Ref.SessionId) { $o['sessionId'] = $Ref.SessionId }
+    $o['n'] = [int]$Ref.N
+    return $o
+}
+
+# 'ключ=значение ключ=значение' -> [ordered]; ключи в нижнем регистре.
+function ConvertFrom-KeyValueText([string]$Text) {
+    $map = [ordered]@{}
+    foreach ($tok in @(($Text -split '\s+') | Where-Object { $_ })) {
+        if ($tok -notmatch '^([A-Za-z][A-Za-z0-9_]*)=(.*)$') { throw "'$tok': нужно ключ=значение" }
+        $map[$Matches[1].ToLowerInvariant()] = $Matches[2]
+    }
+    return $map
+}
+
+# '@dataimpulse country=id city=jakarta asn=7713' -> ссылка на учётку.
+function ConvertFrom-ProxyRefText([string]$Text) {
+    $t = $Text.Trim()
+    if ($t -notmatch '^@([\w.-]+)(?:\s+(.*))?$') { throw 'учётка: @имя ключ=значение ..., например @dataimpulse country=id city=jakarta asn=7713' }
+    $acc = $Matches[1]
+    $values = ConvertFrom-KeyValueText $Matches[2]
+    return ConvertTo-ProxyRef ([ordered]@{ account = $acc; values = $values })
+}
+
+function Format-ProxyRefText($Ref) {
+    $parts = @('@' + $Ref.Account)
+    foreach ($k in $Ref.Values.Keys) { $parts += "$k=$($Ref.Values[$k])" }
+    return $parts -join ' '
+}
+
+# Значения для шаблона: свои из личности, ttl по умолчанию из учётки, метка сеанса.
+function Get-ProxyTemplateValues($Ref, $Account, [string]$Label) {
+    $v = [ordered]@{}
+    foreach ($k in $Ref.Values.Keys) { $v[$k] = $Ref.Values[$k] }
+    if (-not $v.Contains('ttl') -and $Account.Ttl) { $v['ttl'] = [string]$Account.Ttl }
+    $v['session'] = $Label
+    return $v
+}
+
+# Прокси (как ConvertTo-ProxySpec) для захода номер $N; Label — метка сеанса.
+function Get-ProxyRefSpec($Ref, $Account, [int]$N) {
+    $sid = if ($Ref.SessionId) { $Ref.SessionId } else { 'new' }
+    $label = Get-ProxySessionLabel $sid $N
+    $values = Get-ProxyTemplateValues $Ref $Account $label
+    $user = Expand-ProxyTemplate $Account.Username $values
+    $pass = if ($Account.Password) { Expand-ProxyTemplate $Account.Password $values } else { '' }
+    $spec = ConvertTo-ProxySpec ([ordered]@{ server = $Account.Server; username = $user; password = $pass })
+    $spec | Add-Member -NotePropertyName Label -NotePropertyValue $label
+    $spec | Add-Member -NotePropertyName Account -NotePropertyValue $Account.Name
+    return $spec
+}
+
+# Текст из окна или командной строки: адрес прокси или @учётка. $null — годится.
+function Test-ProxyInputText([string]$Text) {
+    $t = $Text.Trim()
+    if (-not $t) { return $null }
+    try {
+        if ($t.StartsWith('@')) { $ref = ConvertFrom-ProxyRefText $t; $acc = Get-ProxyAccount $ref.Account; [void](Get-ProxyRefSpec $ref $acc 1) }
+        else { [void](ConvertTo-ProxySpec $t) }
+        return $null
+    } catch { return $_.Exception.Message }
+}
+
+# ---- привязка ------------------------------------------------------------
+
+function ConvertTo-ProxyPin($Value) {
+    if ($null -eq $Value) { return $null }
+    if ($Value -isnot [System.Collections.IDictionary]) { throw 'proxyPin должен быть объектом' }
+    $pin = [pscustomobject]@{ Country = $null; Asn = @(); City = $null; Lat = $null; Lon = $null; RadiusKm = $null; TimeZone = $null }
+    foreach ($k in $Value.Keys) {
+        $v = $Value[$k]
+        switch -CaseSensitive ($k) {
+            'country' {
+                if ($v -isnot [string] -or $v -notmatch '^[A-Za-z]{2}$') { throw 'proxyPin.country: код страны из двух букв (ID, PH, VN)' }
+                $pin.Country = $v.ToUpperInvariant()
+            }
+            'asn' {
+                $list = @()
+                foreach ($x in @($v)) {
+                    if (Test-Number $x) { $list += [int64]$x }
+                    elseif ($x -is [string] -and $x -match '^(?:AS)?(\d+)$') { $list += [int64]$Matches[1] }
+                    else { throw "proxyPin.asn: номер или список номеров (7713 или [4775, 132199]), а не '$x'" }
+                }
+                $pin.Asn = $list
+            }
+            'city' { if ($v -isnot [string]) { throw 'proxyPin.city должен быть строкой' }; $pin.City = $v }
+            'lat' { if (-not (Test-Number $v) -or $v -lt -90 -or $v -gt 90) { throw 'proxyPin.lat: широта -90..90' }; $pin.Lat = [double]$v }
+            'lon' { if (-not (Test-Number $v) -or $v -lt -180 -or $v -gt 180) { throw 'proxyPin.lon: долгота -180..180' }; $pin.Lon = [double]$v }
+            'radiusKm' { if (-not (Test-Number $v) -or $v -le 0) { throw 'proxyPin.radiusKm: положительное число' }; $pin.RadiusKm = [double]$v }
+            'timezone' { if ($v -isnot [string] -or -not $v) { throw 'proxyPin.timezone: пояс вида Asia/Jakarta' }; $pin.TimeZone = $v }
+            default { throw "proxyPin: неизвестное поле '$k' (есть country, asn, city, lat, lon, radiusKm, timezone)" }
+        }
+    }
+    if (($null -eq $pin.Lat) -ne ($null -eq $pin.Lon)) { throw 'proxyPin: lat и lon задаются вместе' }
+    return $pin
+}
+
+function ConvertFrom-ProxyPin($Pin) {
+    $o = [ordered]@{}
+    if ($Pin.Country) { $o['country'] = $Pin.Country }
+    if (@($Pin.Asn).Count) { $o['asn'] = @($Pin.Asn | ForEach-Object { [int64]$_ }) }
+    if ($Pin.City) { $o['city'] = $Pin.City }
+    if ($null -ne $Pin.Lat) { $o['lat'] = [math]::Round($Pin.Lat, 4); $o['lon'] = [math]::Round($Pin.Lon, 4) }
+    if ($null -ne $Pin.RadiusKm) { $o['radiusKm'] = $Pin.RadiusKm }
+    if ($Pin.TimeZone) { $o['timezone'] = $Pin.TimeZone }
+    return $o
+}
+
+# Для окна: 'ID · AS7713 · Jakarta ±50 км (-6.2087, 106.8455) · Asia/Jakarta'.
+function Format-ProxyPin($Pin, $DefaultRadiusKm = 50) {
+    if (-not $Pin) { return '' }
+    $parts = @()
+    if ($Pin.Country) { $parts += $Pin.Country }
+    if (@($Pin.Asn).Count) { $parts += (@($Pin.Asn) | ForEach-Object { "AS$_" }) -join ', ' }
+    if ($null -ne $Pin.Lat) {
+        $r = if ($null -ne $Pin.RadiusKm) { $Pin.RadiusKm } else { $DefaultRadiusKm }
+        $parts += ('{0}±{1} км ({2}, {3})' -f $(if ($Pin.City) { "$($Pin.City) " } else { '' }), $r,
+            ([math]::Round($Pin.Lat, 4)).ToString([Globalization.CultureInfo]::InvariantCulture),
+            ([math]::Round($Pin.Lon, 4)).ToString([Globalization.CultureInfo]::InvariantCulture))
+    } elseif ($Pin.City) { $parts += $Pin.City }
+    if ($Pin.TimeZone) { $parts += $Pin.TimeZone }
+    return $parts -join ' · '
+}
+
+# Текст для правки: 'country=ID asn=7713 near=-6.2087,106.8455 radius=50 tz=Asia/Jakarta city=Jakarta'.
+function Format-ProxyPinText($Pin) {
+    if (-not $Pin) { return '' }
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $parts = @()
+    if ($Pin.Country) { $parts += "country=$($Pin.Country)" }
+    if (@($Pin.Asn).Count) { $parts += 'asn=' + (@($Pin.Asn) -join ',') }
+    if ($null -ne $Pin.Lat) { $parts += 'near={0},{1}' -f ([math]::Round($Pin.Lat, 4)).ToString($inv), ([math]::Round($Pin.Lon, 4)).ToString($inv) }
+    if ($null -ne $Pin.RadiusKm) { $parts += 'radius=' + $Pin.RadiusKm.ToString($inv) }
+    if ($Pin.TimeZone) { $parts += "tz=$($Pin.TimeZone)" }
+    if ($Pin.City) { $parts += 'city=' + $Pin.City.Replace(' ', '_') }
+    return $parts -join ' '
+}
+
+function ConvertFrom-ProxyPinText([string]$Text) {
+    $map = ConvertFrom-KeyValueText $Text
+    $o = [ordered]@{}
+    $inv = [Globalization.CultureInfo]::InvariantCulture
+    $num = { param($s, $what) $d = 0.0; if (-not [double]::TryParse($s, [Globalization.NumberStyles]::Float, $inv, [ref]$d)) { throw "${what}: '$s' — не число" }; $d }
+    foreach ($k in $map.Keys) {
+        $v = $map[$k]
+        switch ($k) {
+            'country' { $o['country'] = $v }
+            'asn' { $o['asn'] = @($v -split ',' | Where-Object { $_ } | ForEach-Object { $_.Trim() }) }
+            { $_ -in 'near', 'll' } {
+                $xy = @($v -split ',')
+                if ($xy.Count -ne 2) { throw "near: широта,долгота, а не '$v'" }
+                $o['lat'] = & $num $xy[0] 'широта'; $o['lon'] = & $num $xy[1] 'долгота'
+            }
+            'lat' { $o['lat'] = & $num $v 'lat' }
+            'lon' { $o['lon'] = & $num $v 'lon' }
+            { $_ -in 'radius', 'radiuskm' } { $o['radiusKm'] = & $num $v 'radius' }
+            { $_ -in 'tz', 'timezone' } { $o['timezone'] = $v }
+            'city' { $o['city'] = $v.Replace('_', ' ') }
+            default { throw "привязка: неизвестный ключ '$k' (есть country, asn, near, radius, tz, city)" }
+        }
+    }
+    return ConvertTo-ProxyPin $o
+}
+
+# Мягкая привязка до первой удачной проверки: страна и ASN из фильтра личности.
+function New-ProxyPinFromValues($Values) {
+    if (-not $Values) { return $null }
+    $o = [ordered]@{}
+    if ($Values['country'] -match '^[A-Za-z]{2}$') { $o['country'] = $Values['country'] }
+    if ($Values['asn'] -match '^\d+$') { $o['asn'] = @([int64]$Values['asn']) }
+    if (-not $o.Count) { return $null }
+    return ConvertTo-ProxyPin $o
+}
+
+# Привязка по первому удачному адресу: страна, ASN, точка и пояс.
+function New-ProxyPinFromInfo($Info, $Values, [double]$RadiusKm) {
+    $o = [ordered]@{}
+    if ($Info.Country) { $o['country'] = $Info.Country }
+    if ($Values -and $Values['asn'] -match '^\d+$') { $o['asn'] = @([int64]$Values['asn']) }
+    elseif ($null -ne $Info.Asn) { $o['asn'] = @([int64]$Info.Asn) }
+    # Город — подпись из фильтра личности (city=jakarta), а не от ip-api: его
+    # город часто не сходится с точкой GeoIP, по которой считается радиус.
+    if ($Values -and $Values['city']) { $o['city'] = [string]$Values['city'] }
+    if ((Test-Number $Info.Lat) -and (Test-Number $Info.Lon)) { $o['lat'] = [double]$Info.Lat; $o['lon'] = [double]$Info.Lon; $o['radiusKm'] = $RadiusKm }
+    if ($Info.TimeZone) { $o['timezone'] = $Info.TimeZone }
+    return ConvertTo-ProxyPin $o
+}
+
+function Get-GeoDistanceKm([double]$Lat1, [double]$Lon1, [double]$Lat2, [double]$Lon2) {
+    $rad = [math]::PI / 180
+    $dLat = ($Lat2 - $Lat1) * $rad
+    $dLon = ($Lon2 - $Lon1) * $rad
+    $a = [math]::Pow([math]::Sin($dLat / 2), 2) + [math]::Cos($Lat1 * $rad) * [math]::Cos($Lat2 * $rad) * [math]::Pow([math]::Sin($dLon / 2), 2)
+    return 2 * 6371.0 * [math]::Asin([math]::Min(1.0, [math]::Sqrt($a)))
+}
+
+# Что в адресе не сходится с привязкой (строки); ничего — сходится. Звать как @(Test-ProxyPin ...).
+function Test-ProxyPin($Pin, $Info, $DefaultRadiusKm = 50) {
+    $problems = @()
+    if (-not $Pin) { return }
+    if ($Pin.Country) {
+        if (-not $Info.Country) { $problems += 'страна не определилась' }
+        elseif ($Info.Country -ne $Pin.Country) { $problems += "страна $($Info.Country), а привязка $($Pin.Country)" }
+    }
+    if ($Pin.TimeZone) {
+        if (-not $Info.TimeZone) { $problems += 'пояс не определился' }
+        elseif ($Info.TimeZone -ne $Pin.TimeZone) { $problems += "пояс $($Info.TimeZone), а привязка $($Pin.TimeZone)" }
+    }
+    if (@($Pin.Asn).Count) {
+        $want = (@($Pin.Asn) | ForEach-Object { "AS$_" }) -join ', '
+        if ($null -eq $Info.Asn) { $problems += "провайдер (ASN) не определился, а привязка ${want}: нужна база ASN (install-runtime.cmd -UpdateAsn) или онлайн-проверка" }
+        elseif (@($Pin.Asn | ForEach-Object { [int64]$_ }) -notcontains [int64]$Info.Asn) {
+            $problems += "провайдер AS$($Info.Asn)$(if ($Info.AsnOrg) { " $($Info.AsnOrg)" }), а привязка $want"
+        }
+    }
+    if ($null -ne $Pin.Lat) {
+        if (-not (Test-Number $Info.Lat) -or -not (Test-Number $Info.Lon)) { $problems += 'координаты не определились' }
+        else {
+            $radius = if ($null -ne $Pin.RadiusKm) { $Pin.RadiusKm } else { $DefaultRadiusKm }
+            $d = Get-GeoDistanceKm $Pin.Lat $Pin.Lon $Info.Lat $Info.Lon
+            if ($d -gt $radius) { $problems += ('в {0:N0} км от привязки{1} (допуск {2} км)' -f $d, $(if ($Pin.City) { " ($($Pin.City))" } else { '' }), $radius) }
+        }
+    }
+    return $problems
+}
+
+# ---- журнал IP -----------------------------------------------------------
+
+function Get-IpPrefix([string]$Ip) {
+    $addr = $null
+    if (-not [Net.IPAddress]::TryParse($Ip, [ref]$addr)) { return $null }
+    $b = $addr.GetAddressBytes()
+    if ($addr.AddressFamily -eq [Net.Sockets.AddressFamily]::InterNetwork) { return '{0}.{1}.{2}.0/24' -f $b[0], $b[1], $b[2] }
+    return ('{0:x2}{1:x2}:{2:x2}{3:x2}:{4:x2}{5:x2}:{6:x2}{7:x2}::/64' -f $b[0], $b[1], $b[2], $b[3], $b[4], $b[5], $b[6], $b[7])
+}
+
+# Записи журнала (старые сверху). $Days > 0 — только за последние дни.
+function Read-ProxyJournal([int]$Days = 0, [string]$Path = $ProxyJournalPath) {
+    if (-not (Test-Path -LiteralPath $Path)) { return @() }
+    $cutoff = if ($Days -gt 0) { (Get-Date).AddDays(-$Days).ToString('yyyy-MM-dd HH:mm:ss') } else { '' }
+    $out = New-Object System.Collections.ArrayList
+    foreach ($line in [IO.File]::ReadAllLines($Path, [Text.Encoding]::UTF8)) {
+        if (-not $line.Trim()) { continue }
+        try { $e = ConvertFrom-Json $line } catch { continue }   # недописанная строка параллельного запуска
+        if ($cutoff -and [string]$e.t -lt $cutoff) { continue }
+        [void]$out.Add($e)
+    }
+    return $out.ToArray()
+}
+
+# Тот же IP у другой личности за окно журнала — занят; та же /24 — рядом.
+# Своя личность узнаётся по имени или по sessionId (он переживает переименование).
+function Test-ProxyJournalCollision($Entries, [string]$Name, [string]$SessionId, [string]$Ip) {
+    $busy = $null
+    $near = [ordered]@{}
+    $prefix = Get-IpPrefix $Ip
+    foreach ($e in @($Entries)) {
+        if (-not $e.ok -or -not $e.ip) { continue }
+        if ($e.name -eq $Name -or ($SessionId -and $e.sid -ceq $SessionId)) { continue }
+        if ($e.ip -eq $Ip) { $busy = $e; continue }
+        if ($prefix -and (Get-IpPrefix $e.ip) -eq $prefix) { $near[[string]$e.name] = $e }
+    }
+    return [pscustomobject]@{ Busy = $busy; Near = @($near.Values) }
+}
+
+# Критическая секция журнала: файл-замок, чтобы два одновременных запуска не
+# взяли один IP. На общей папке VirtualBox замок между VM и хостом не гарантирован.
+function Invoke-WithProxyJournalLock([scriptblock]$Body) {
+    [void][IO.Directory]::CreateDirectory((Split-Path $ProxyJournalLockPath))
+    $lockDeadline = (Get-Date).AddSeconds(15)
+    $lockStream = $null
+    while (-not $lockStream) {
+        try { $lockStream = [IO.File]::Open($ProxyJournalLockPath, 'OpenOrCreate', 'ReadWrite', 'None') }
+        catch {
+            if ((Get-Date) -gt $lockDeadline) { throw 'журнал IP занят другим запуском дольше 15 с' }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+    try { return (& $Body) } finally { $lockStream.Dispose() }
+}
+
+function New-ProxyJournalEntry([string]$Name, [string]$SessionId, [string]$Label, [string]$Account, $Info, [bool]$Ok, [string]$Why) {
+    $e = [ordered]@{ t = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); name = $Name; sid = $SessionId; label = $Label; account = $Account }
+    if ($Info) {
+        $e['ip'] = $Info.Ip
+        if ($null -ne $Info.Asn) { $e['asn'] = $Info.Asn }
+        if ($Info.AsnOrg) { $e['org'] = $Info.AsnOrg }
+        if ($Info.Country) { $e['cc'] = $Info.Country }
+        if ($Info.City) { $e['city'] = $Info.City }
+    }
+    $e['ok'] = $Ok
+    if ($Why) { $e['why'] = $Why }
+    return $e
+}
+
+# Дописывает строку; журнал больше 1 МБ ужимается до последних 180 дней.
+function Add-ProxyJournalEntry($Entry, [string]$Path = $ProxyJournalPath) {
+    [void][IO.Directory]::CreateDirectory((Split-Path $Path))
+    $utf8 = New-Object Text.UTF8Encoding($false)
+    [IO.File]::AppendAllText($Path, (ConvertTo-Json -InputObject $Entry -Compress) + "`n", $utf8)
+    $info = Get-Item -LiteralPath $Path -ErrorAction SilentlyContinue
+    if ($info -and $info.Length -gt 1MB) {
+        $keep = @(Read-ProxyJournal 180 $Path | ForEach-Object { ConvertTo-Json -InputObject $_ -Compress })
+        [IO.File]::WriteAllText("$Path.tmp", (($keep -join "`n") + "`n"), $utf8)
+        Move-Item -LiteralPath "$Path.tmp" -Destination $Path -Force
+    }
+}
+
+# Сверка с журналом и запись итога одной попытки — под замком.
+function Register-ProxyAttempt {
+    param([string]$Name, [string]$SessionId, [string]$Label, [string]$Account, $Info, [string[]]$Problems, [int]$Days)
+    return Invoke-WithProxyJournalLock {
+        $col = Test-ProxyJournalCollision (Read-ProxyJournal $Days) $Name $SessionId $Info.Ip
+        $all = @($Problems | Where-Object { $_ })
+        if ($col.Busy) { $all += ('IP {0} уже был у личности «{1}» ({2})' -f $Info.Ip, $col.Busy.name, $col.Busy.t) }
+        $ok = $all.Count -eq 0
+        Add-ProxyJournalEntry (New-ProxyJournalEntry $Name $SessionId $Label $Account $Info $ok ($all -join '; '))
+        [pscustomobject]@{ Ok = $ok; Problems = $all; Near = $col.Near }
+    }
+}
+
+# Последние записи журнала по личности (новые сверху).
+function Get-IdentityProxyJournal([string]$Name, [string]$SessionId, [int]$Count = 5) {
+    $mine = @(Read-ProxyJournal 0 | Where-Object { $_.name -eq $Name -or ($SessionId -and $_.sid -ceq $SessionId) })
+    if (-not $mine.Count) { return @() }
+    [array]::Reverse($mine)
+    return @($mine | Select-Object -First $Count)
+}
+
+# ---- что за адрес --------------------------------------------------------
+
+# curl через прокси. Логин — во временном конфиге, не в командной строке.
+function Invoke-ProxyCurl($Proxy, [string]$Url, [int]$TimeoutSec = 20) {
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    # write-out: код ответа прокси на CONNECT и код ответа — с --fail curl
+    # пишет про 407 лишь «HTTP response code said error» без номера.
+    $cfg = @("proxy = $(ConvertTo-CurlConfigValue (Get-ProxyCurlUrl $Proxy))", "url = $(ConvertTo-CurlConfigValue $Url)",
+             'silent', 'show-error', 'fail', "max-time = $TimeoutSec", 'write-out = "\n@@codes %{http_connect} %{http_code}"')
+    if ($Proxy.Username) { $cfg += "proxy-user = $(ConvertTo-CurlConfigValue ($Proxy.Username + ':' + $Proxy.Password))" }
+    # Конфиг curl — во временном файле: stdin .NET открывает с BOM, и curl
+    # не узнаёт первую строку. Файл удаляется сразу после вызова.
+    $tmpDir = Join-Path $env:LOCALAPPDATA 'Camoufox\tmp'
+    [void][IO.Directory]::CreateDirectory($tmpDir)
+    $cfgFile = Join-Path $tmpDir ('curl-' + [guid]::NewGuid().ToString('N') + '.cfg')
+    try {
+        [IO.File]::WriteAllText($cfgFile, ($cfg -join "`n") + "`n", (New-Object Text.UTF8Encoding($false)))
+        $psi = New-Object Diagnostics.ProcessStartInfo
+        $psi.FileName = $curl; $psi.Arguments = '-K "{0}"' -f $cfgFile
+        $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+        $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+        $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
+        $sw = [Diagnostics.Stopwatch]::StartNew()
+        $p = [Diagnostics.Process]::Start($psi)
+        $errTask = $p.StandardError.ReadToEndAsync()
+        $out = $p.StandardOutput.ReadToEnd()
+        $p.WaitForExit()
+        $sw.Stop()
+    } finally { Remove-Item -LiteralPath $cfgFile -Force -ErrorAction SilentlyContinue }
+    $connect = 0; $http = 0
+    $m = [regex]::Match($out, '\r?\n?@@codes (\d+) (\d+)\s*$')
+    if ($m.Success) { $connect = [int]$m.Groups[1].Value; $http = [int]$m.Groups[2].Value; $out = $out.Substring(0, $m.Index) }
+    $err = $errTask.Result.Trim()
+    # Код ответа прокси — в текст ошибки: по нему Get-ProxyFailureKind узнаёт 407 и 503.
+    if ($p.ExitCode -ne 0 -and ($connect -ge 400 -or $http -ge 400)) { $err = ($err + " (прокси ответил $(if ($connect -ge 400) { $connect } else { $http }))").Trim() }
+    return [pscustomobject]@{ Code = $p.ExitCode; Out = $out.Trim(); Err = $err; Ms = [int]$sw.ElapsedMilliseconds; ConnectCode = $connect; HttpCode = $http }
+}
+
+# Вид отказа прокси по коду и тексту curl: auth (407, SOCKS отверг логин),
+# noip (503 / NO_RAY: нет IP под фильтр), timeout, down (до шлюза не достучаться), other.
+function Get-ProxyFailureKind([int]$Code, [string]$Text) {
+    if ($Text -match 'response 407|ответил 407|\b407\b.*[Aa]uthentication|rejected by the SOCKS5|SOCKS5.*(auth|password)|authentication method') { return 'auth' }
+    if ($Text -match 'NO_RAY|response 503|returned error: 503|ответил 503') { return 'noip' }
+    if ($Code -eq 28 -or $Text -match 'timed out') { return 'timeout' }
+    if ($Code -in 5, 7) { return 'down' }
+    return 'other'
+}
+
+# ip-api через тот же прокси: город, ASN, дата-центр, мобильный, адрес выхода.
+function Get-ProxyOnlineInfo($Proxy, [int]$TimeoutSec = 15) {
+    $r = Invoke-ProxyCurl $Proxy $ProxyOnlineUrl $TimeoutSec
+    if ($r.Code -ne 0) { throw "ip-api: $(($r.Err -split "`r?`n")[-1])" }
+    try { $j = ConvertFrom-Json $r.Out } catch { throw 'ip-api: ответ не JSON' }
+    if ($j.status -ne 'success') { throw "ip-api: $($j.message)" }
+    $asn = if ([string]$j.as -match '^AS(\d+)') { [int64]$Matches[1] } else { $null }
+    return [pscustomobject]@{
+        Ip = [string]$j.query; Country = [string]$j.countryCode; City = [string]$j.city
+        Lat = $j.lat; Lon = $j.lon; TimeZone = [string]$j.timezone
+        Asn = $asn; AsnOrg = ([string]$j.as -replace '^AS\d+\s*', ''); Isp = [string]$j.isp
+        Mobile = [bool]$j.mobile; ProxyFlag = [bool]$j.proxy; Hosting = [bool]$j.hosting
+    }
+}
+
+# Всё, что известно об адресе выхода. Локально (camoucore_bridge lookup):
+# страна, пояс, координаты по GeoIP camoucore и ASN по DB-IP ASN Lite;
+# онлайн (по желанию): город, признаки ip-api. Ошибки источников — в *Error.
+function Get-ProxyIpInfo($Proxy, [string]$Ip, $Options) {
+    $info = [pscustomobject]@{
+        Ip = $Ip; Country = $null; TimeZone = $null; Lat = $null; Lon = $null
+        Asn = $null; AsnOrg = $null; AsnSource = $null; City = $null
+        Hosting = $null; Mobile = $null; ProxyFlag = $null; OnlineIp = $null
+        GeoError = $null; AsnError = $null; OnlineError = $null; GeoAgeDays = $null; AsnAgeDays = $null
+    }
+    if (Test-RuntimeReady) {
+        try {
+            $l = Invoke-CamoucoreBridge 'lookup' @{ ip = $Ip; asnDb = $AsnDbPath } 120
+            if ($l['geoError']) { $info.GeoError = $l['geoError'] }
+            else { $info.Country = $l['country']; $info.TimeZone = $l['timezone']; $info.Lat = $l['latitude']; $info.Lon = $l['longitude'] }
+            if ($null -ne $l['asn']) { $info.Asn = [int64]$l['asn']; $info.AsnOrg = $l['asnOrg']; $info.AsnSource = 'DB-IP' }
+            if ($l['asnError']) { $info.AsnError = $l['asnError'] }
+            $info.GeoAgeDays = $l['dbAgeDays']; $info.AsnAgeDays = $l['asnDbAgeDays']
+        } catch { $info.GeoError = $_.Exception.Message }
+    } else { $info.GeoError = 'генератор не установлен (install-runtime.cmd): страна и пояс по локальной базе не проверены' }
+    if ($Options -and $Options['onlineCheck']) {
+        try {
+            $o = Get-ProxyOnlineInfo $Proxy ([int]$Options['timeoutSec'])
+            $info.City = $o.City; $info.Hosting = $o.Hosting; $info.Mobile = $o.Mobile; $info.ProxyFlag = $o.ProxyFlag; $info.OnlineIp = $o.Ip
+            if (-not $info.Country) { $info.Country = $o.Country; $info.TimeZone = $o.TimeZone; $info.Lat = $o.Lat; $info.Lon = $o.Lon }
+            if ($null -eq $info.Asn -and $null -ne $o.Asn) { $info.Asn = $o.Asn; $info.AsnOrg = $o.AsnOrg; $info.AsnSource = 'ip-api' }
+        } catch { $info.OnlineError = $_.Exception.Message }
+    }
+    return $info
+}
+
+function Format-ProxyIpInfo($Info) {
+    $parts = @($Info.Ip)
+    if ($null -ne $Info.Asn) { $parts += "AS$($Info.Asn)$(if ($Info.AsnOrg) { " $($Info.AsnOrg)" })" }
+    if ($Info.Country) { $parts += $Info.Country }
+    if ($Info.City) { $parts += "ip-api: $($Info.City)" }
+    if ($Info.Mobile) { $parts += 'мобильный' }
+    if ($Info.Hosting) { $parts += 'дата-центр' }
+    return $parts -join ' · '
+}
+
+# ---- подбор сеанса -------------------------------------------------------
+
+# Перебирает метки сеанса с $StartN, пока адрес не сойдётся с привязкой и
+# журналом. 407 и недоступный шлюз — сразу ошибка; 503 NO_RAY дважды — тоже.
+# Итог: Ok, N (метка удачи или следующая неиспробованная), Spec, Exit, Info, Near, Attempts.
+function Find-ProxySession {
+    param([string]$Name, $Ref, $Account, $Pin, $Options, [int]$StartN, [scriptblock]$Progress)
+    $say = { param($t) if ($Progress) { & $Progress $t } }
+    $n = $StartN
+    $max = [int]$Options['maxTries']
+    $attempts = @()
+    $noIp = 0
+    for ($try = 1; $try -le $max; $try++) {
+        $spec = Get-ProxyRefSpec $Ref $Account $n
+        & $say ('попытка {0}/{1}, сеанс {2}...' -f $try, $max, $spec.Label)
+        try { $exit = Get-ProxyExitIp $spec ([int]$Options['timeoutSec']) }
+        catch {
+            $kind = [string]$_.Exception.Data['kind']
+            $msg = $_.Exception.Message
+            $attempts += [pscustomobject]@{ N = $n; Label = $spec.Label; Ip = $null; Problems = @($msg) }
+            Invoke-WithProxyJournalLock { Add-ProxyJournalEntry (New-ProxyJournalEntry $Name $Ref.SessionId $spec.Label $Account.Name $null $false $msg) }
+            & $say "  $msg"
+            $stop = switch ($kind) {
+                'auth' { "учётка '$($Account.Name)': прокси не принял логин или пароль (407). Сверьте логин, пароль и шаблон с кабинетом поставщика" }
+                'down' { "учётка '$($Account.Name)': шлюз $($Account.Host.Host):$($Account.Host.Port) не отвечает ($msg)" }
+                'noip' { $noIp++; if ($noIp -ge 2) { "у поставщика нет IP под фильтр «$(Format-ProxyRefText $Ref)» (503 NO_RAY). Ослабьте фильтр: уберите город или ASN" } }
+            }
+            if ($stop) { $ex = New-Object Exception $stop; $ex.Data['kind'] = $kind; throw $ex }
+            $n++
+            continue
+        }
+        $info = Get-ProxyIpInfo $spec $exit.Ip $Options
+        $problems = @(Test-ProxyPin $Pin $info $Options['radiusKm'])
+        if ($Options['rejectHosting'] -and $info.Hosting) { $problems += 'адрес дата-центра (ip-api: hosting)' }
+        if ($info.OnlineIp -and $info.OnlineIp -ne $exit.Ip) {
+            $problems += "второй запрос ушёл с другого IP ($($info.OnlineIp)): сеанс не липкий, проверьте {session} в шаблоне учётки"
+        }
+        $reg = Register-ProxyAttempt -Name $Name -SessionId $Ref.SessionId -Label $spec.Label -Account $Account.Name -Info $info -Problems $problems -Days ([int]$Options['journalDays'])
+        $attempts += [pscustomobject]@{ N = $n; Label = $spec.Label; Ip = $exit.Ip; Info = $info; Problems = @($reg.Problems) }
+        if ($reg.Ok) {
+            & $say ('  {0} — подходит' -f (Format-ProxyIpInfo $info))
+            return [pscustomobject]@{ Ok = $true; N = $n; Spec = $spec; Exit = $exit; Info = $info; Near = $reg.Near; Attempts = $attempts }
+        }
+        & $say ('  {0} — {1}' -f (Format-ProxyIpInfo $info), ($reg.Problems -join '; '))
+        $n++
+    }
+    return [pscustomobject]@{ Ok = $false; N = $n; Spec = $null; Exit = $null; Info = $null; Near = @(); Attempts = $attempts }
+}
+
+function Format-ProxySessionFailure($Found, $Ref) {
+    $lines = @("за $(@($Found.Attempts).Count) попыток не нашлось подходящего IP:")
+    foreach ($a in $Found.Attempts) { $lines += ('  {0}: {1}{2}' -f $a.Label, $(if ($a.Ip) { "$($a.Ip) — " } else { '' }), ($a.Problems -join '; ')) }
+    $asnMiss = @($Found.Attempts | Where-Object { ($_.Problems -join ' ') -match 'провайдер AS' }).Count
+    $ips = @($Found.Attempts | Where-Object { $_.Ip } | ForEach-Object { $_.Ip })
+    if ($ips.Count -ge 3 -and @($ips | Select-Object -Unique).Count -eq 1) {
+        $lines += 'IP не меняется при смене метки: в шаблоне учётки {session} стоит не там, где поставщик берёт сеанс, или это не ротируемый шлюз.'
+    } elseif ($asnMiss -and -not $Ref.Values.Contains('asn')) { $lines += "Провайдер каждый раз другой: добавьте asn=… в фильтр личности (@$($Ref.Account) … asn=7713)." }
+    else { $lines += 'Если так каждый раз — сузьте фильтр личности (asn=, city=) или поправьте привязку.' }
+    return $lines -join "`n"
+}
+
+# Записывает в личность метку (sessionId, n) и привязку. Остальное не трогает.
+function Save-IdentityProxyState([string]$Name, [string]$SessionId, [int]$N, $Pin) {
+    $doc = Read-ProfileDocument (Get-IdentityPath $Name)
+    if (-not (Test-ProxyRefValue $doc['proxy'])) { return $null }
+    $ref = ConvertTo-ProxyRef $doc['proxy']
+    $ref.SessionId = $SessionId
+    $ref.N = $N
+    $new = [ordered]@{ proxy = (ConvertFrom-ProxyRef $ref) }
+    if ($Pin) { $new['proxyPin'] = ConvertFrom-ProxyPin $Pin }
+    foreach ($k in $doc.Keys) { if ($k -ne 'proxy' -and -not ($Pin -and $k -eq 'proxyPin')) { $new[$k] = $doc[$k] } }
+    $saved = Save-IdentityText $Name (ConvertTo-IdentityText $new)
+    if (-not $saved.Saved) { Warn ("личность '$Name': метка сеанса не записана: " + ($saved.Summary.Errors -join '; ')) }
+    return $saved
+}
+
+# Проверка перед запуском личности с учёткой: подбирает метку, сверяет адрес
+# с привязкой и журналом, записывает в личность новую метку и (первый раз)
+# привязку. $NewIp — начать со следующей метки («Сменить IP»).
+function Resolve-IdentityProxySession {
+    param([string]$Name, [switch]$NewIp, [scriptblock]$Progress)
+    $path = Get-IdentityPath $Name
+    if (-not (Test-Path -LiteralPath $path)) { throw "личность не найдена: $path" }
+    $doc = Read-ProfileDocument $path
+    if (-not (Test-ProxyRefValue $doc['proxy'])) { throw "у личности '$Name' нет прокси через учётку (@учётка)" }
+    $ref = ConvertTo-ProxyRef $doc['proxy']
+    $account = Get-ProxyAccount $ref.Account
+    $options = (Read-ProxyAccounts).Options
+    $pinSaved = ConvertTo-ProxyPin $doc['proxyPin']
+    $pin = if ($pinSaved) { $pinSaved } else { New-ProxyPinFromValues $ref.Values }
+    $sidNew = -not $ref.SessionId
+    if ($sidNew) { $ref.SessionId = New-ProxySessionId }
+    $startN = $ref.N + $(if ($NewIp) { 1 } else { 0 })
+    $found = Find-ProxySession -Name $Name -Ref $ref -Account $account -Pin $pin -Options $options -StartN $startN -Progress $Progress
+    $newPin = $null
+    if ($found.Ok -and -not $pinSaved) { $newPin = New-ProxyPinFromInfo $found.Info $ref.Values ([double]$options['radiusKm']) }
+    if ($sidNew -or $found.N -ne $ref.N -or $newPin) { [void](Save-IdentityProxyState $Name $ref.SessionId $found.N $newPin) }
+    if (-not $found.Ok) { throw (Format-ProxySessionFailure $found $ref) }
+
+    $warnings = @()
+    foreach ($e in $found.Near) { $warnings += ('та же подсеть {0}, что у личности «{1}» ({2}, {3})' -f (Get-IpPrefix $found.Exit.Ip), $e.name, $e.ip, $e.t) }
+    $info = $found.Info
+    if ($info.AsnError) { $warnings += $info.AsnError }
+    if ($info.GeoError) { $warnings += "GeoIP: $($info.GeoError)" }
+    if ($info.OnlineError) { $warnings += "онлайн-проверка: $($info.OnlineError)" }
+    $tz = if ($doc['config'] -is [System.Collections.IDictionary]) { $doc['config']['timezone'] } else { $null }
+    if ($newPin -and $newPin.TimeZone -and $tz -and $tz -ne $newPin.TimeZone) {
+        $warnings += "пояс личности $tz, а у прокси $($newPin.TimeZone): «Вписать в личность» или -CheckProxy -ApplyProxy"
+    }
+    return [pscustomobject]@{
+        Name = $Name; Spec = $found.Spec; Ip = $found.Exit.Ip; IPv6 = $found.Exit.IPv6; Ms = $found.Exit.Ms
+        Label = $found.Spec.Label; N = $found.N; Info = $info
+        Pin = $(if ($pinSaved) { $pinSaved } else { $newPin }); PinCreated = [bool]$newPin
+        Warnings = $warnings; Attempts = $found.Attempts
+    }
+}
+
+# Сеанс для плана запуска по уже проверенной метке (окно: проверка шла в фоне).
+function Get-IdentityProxySession([string]$Name, [int]$N, [string]$Ip, [bool]$IPv6) {
+    $doc = Read-ProfileDocument (Get-IdentityPath $Name)
+    $ref = ConvertTo-ProxyRef $doc['proxy']
+    if (-not $ref.SessionId) { throw "у личности '$Name' ещё нет метки сеанса: сначала проверка прокси" }
+    $spec = Get-ProxyRefSpec $ref (Get-ProxyAccount $ref.Account) $N
+    return [pscustomobject]@{ Name = $Name; Spec = $spec; Ip = $Ip; IPv6 = $IPv6; Label = $spec.Label; N = $N }
+}
+
+# Привязка из окна или командной строки: текст вида Format-ProxyPinText; пусто — убрать
+# (запомнится заново при следующей удачной проверке).
+function Set-IdentityProxyPin([string]$Name, [string]$Text) {
+    $doc = Read-ProfileDocument (Get-IdentityPath $Name)
+    $new = [ordered]@{}
+    $pin = if ($Text.Trim()) { ConvertFrom-ProxyPinText $Text.Trim() } else { $null }
+    foreach ($k in $doc.Keys) {
+        if ($k -eq 'proxyPin') { continue }
+        $new[$k] = $doc[$k]
+        if ($k -eq 'proxy' -and $pin) { $new['proxyPin'] = ConvertFrom-ProxyPin $pin }
+    }
+    if ($pin -and -not $new.Contains('proxyPin')) { $new['proxyPin'] = ConvertFrom-ProxyPin $pin }
+    return Save-IdentityText $Name (ConvertTo-IdentityText $new)
+}
+
+# Файл учёток из образца, если его ещё нет. Возвращает путь.
+function Initialize-ProxyAccountsFile {
+    if (-not (Test-Path -LiteralPath $ProxyAccountsFile)) {
+        [void][IO.Directory]::CreateDirectory((Split-Path $ProxyAccountsFile))
+        Copy-Item -LiteralPath $ProxyAccountsExample -Destination $ProxyAccountsFile
+    }
+    return $ProxyAccountsFile
+}
+
+# Дата базы ASN (DB-IP ASN Lite) или $null.
+function Get-AsnDbDate {
+    $f = Get-Item -LiteralPath $AsnDbPath -ErrorAction SilentlyContinue
+    if ($f) { return $f.LastWriteTime }
+    return $null
+}

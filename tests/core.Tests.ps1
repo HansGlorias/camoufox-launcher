@@ -151,6 +151,27 @@ Describe 'Переключатели личности' {
         $plan.UserPrefs['media.peerconnection.enabled'] | Should Be $false
         $plan.Config.Contains('mediaDevices:enabled') | Should Be $false
     }
+    It 'экономия трафика: prefs в user.js и расширение без прокси; выключил — prefs уходят' {
+        $doc = New-BaseDocument
+        $doc['switches'] = [ordered]@{ saveTraffic = $true }
+        $plan = Get-LaunchPlan (New-TestIdentity 'saver' $doc)
+        $plan.UserPrefs['media.autoplay.default'] | Should Be 5
+        $plan.UserPrefs['network.prefetch-next'] | Should Be $false
+        $plan.UserPrefs.Contains('permissions.default.image') | Should Be $false
+        $plan.ProxyAddon | Should Match 'ProxyAddons\\saver$'
+        $LOCALAPPDATA_saved = $env:LOCALAPPDATA
+        try {
+            $env:LOCALAPPDATA = Join-Path $TestDrive 'lad'
+            $dir = Install-ProxyAddon 'saver' $null $true
+            $cfg = [IO.File]::ReadAllText((Join-Path $dir 'config.js'))
+            $cfg | Should Match 'CAMOUFOX_PROXY = null;'
+            $cfg | Should Match 'CAMOUFOX_SAVER = \{"largeMediaKB":50\};'
+        } finally { $env:LOCALAPPDATA = $LOCALAPPDATA_saved }
+        $doc['switches'] = [ordered]@{}
+        $plan = Get-LaunchPlan (New-TestIdentity 'saver2' $doc)
+        $plan.UserPrefs.Contains('media.autoplay.default') | Should Be $false
+        $plan.ProxyAddon | Should BeNullOrEmpty
+    }
     It 'прокси с логином добавляет своё расширение в config.addons' {
         $doc = New-BaseDocument
         $doc['proxy'] = [ordered]@{ server = 'socks5://1.2.3.4:1080'; username = 'u'; password = 'p' }

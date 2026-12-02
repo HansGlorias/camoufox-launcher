@@ -9,6 +9,8 @@
 !/identities/.gitkeep
 # Свои пресеты (могут быть сняты со своих машин) и исключённые из жребия
 /presets/my-presets.json
+# Учётки поставщиков прокси: пароли и шаблоны логина
+/presets/proxy-accounts.json
 # Рабочие заметки для следующего чата
 /HANDOFF.md
 # Локальные разрешения Claude Code

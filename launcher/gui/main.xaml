@@ -727,7 +727,7 @@
 
                     <!-- Режим camoucore -->
                     <StackPanel x:Name="GenCamouFields">
-                      <TextBlock Style="{StaticResource Label}" Text="Прокси: socks5://логин:пароль@хост:порт или http://…  (пусто — без прокси)"/>
+                      <TextBlock Style="{StaticResource Label}" Text="Прокси: socks5://логин:пароль@хост:порт, http://… или учётка: @dataimpulse country=id asn=7713  (пусто — без прокси)" TextWrapping="Wrap"/>
                       <TextBox x:Name="GenProxy" Style="{StaticResource Field}" FontFamily="Consolas"/>
                       <TextBlock x:Name="GenProxyError" Foreground="{StaticResource ErrBrush}" FontSize="12" Margin="2,4,0,0" TextWrapping="Wrap"/>
                       <TextBlock Style="{StaticResource Label}" Text="ОС — лучше та же, что у этой машины"/>

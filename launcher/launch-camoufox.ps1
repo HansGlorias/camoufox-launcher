@@ -38,18 +38,28 @@
       -CheckUpdate        есть ли новая версия лаунчера на GitHub
       -Update             поставить её поверх этой папки (личности, движок, генератор не трогаются)
       -Backup [-BackupPath x.zip]  zip с identities\ и своими пресетами (по умолчанию — в Документы)
-      -CheckProxy -Profile x [-ApplyProxy]  адрес выхода прокси, страна, пояс и что в личности
-                          не сходится; -ApplyProxy вписывает пояс, координаты и WebRTC (как в окне)
+      -CheckProxy -Profile x [-ApplyProxy] [-NewIp]  адрес выхода прокси, страна, пояс и что в личности
+                          не сходится; -ApplyProxy вписывает пояс, координаты и WebRTC (как в окне).
+                          Прокси через учётку: подбор метки сеанса, ASN, привязка, журнал IP;
+                          -NewIp — сразу следующая метка («Сменить IP»)
       -New -Profile x -Proxy socks5://логин:пароль@host:port [-Country XX] [-Locale ru-RU,ru] [-OS os]
                           новая личность через camoucore под страну выхода прокси (нужен
                           install-runtime.cmd); без -Proxy — под -Country; -PresetScreen — экран
-                          от генератора, а не монитор; -Force — перезаписать
+                          от генератора, а не монитор; -Force — перезаписать.
+                          Через учётку: -Proxy "@dataimpulse country=id city=jakarta asn=7713"
+      -ProxyAccounts      учётки поставщиков прокси (presets\proxy-accounts.json) и их ошибки
+
+    Личность с прокси через учётку (@учётка) перед каждым запуском проверяет IP:
+    метка сеанса -> адрес выхода -> страна, пояс, ASN, расстояние до привязки и
+    журнал IP; не подошло — следующая метка. -NewIp при запуске — начать со следующей.
 
     Переключатели личности ("switches" в её JSON, в окне — карточка «Переключатели»):
       realMedia (false) настоящие микрофон и камера вместо подменённых
       noWebRtc  (false) WebRTC выключен даже с прокси
       restoreSession (true) открывать вкладки прошлого сеанса (false — пустая страница)
       ublock    (true)  uBlock Origin в профиле
+      saveTraffic (false) экономия трафика: без автозапуска медиа и загрузки заранее, видео и
+                        звук больше 50 КБ не грузятся; для повторных заходов, не для регистрации
 
     Для -Generate:
       -From <имя>         базовый профиль (регион/язык/GPU/таблицы берутся из него);
@@ -112,6 +122,8 @@ param(
     [string]$Proxy,
     [string]$Country,
     [string]$Locale,
+    [switch]$NewIp,
+    [switch]$ProxyAccounts,
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$BrowserArgs
 )
 
@@ -627,6 +639,10 @@ function Show-ProfileInfo([string]$Path) {
         })
         Write-Host ('Переключ.: ' + $(if ($changed.Count) { $changed -join ' · ' } else { 'по умолчанию' }))
     }
+    if ($s.Proxy -or $s.ProxyRef) {
+        Write-Host ('Прокси   : ' + $s.ProxyText + $(if ($s.ProxyRef -and $s.ProxyRef.SessionId) { " · сеанс $(Get-ProxySessionLabel $s.ProxyRef.SessionId $s.ProxyRef.N)" } else { '' }))
+        if ($s.ProxyRef) { Write-Host ('Привязка : ' + $(if ($s.ProxyPin) { Format-ProxyPin $s.ProxyPin } else { 'ещё нет (запомнится при первой проверке)' })) }
+    }
 
     $renderer = [string]$s.Config['webGl:renderer']
     $vendor   = [string]$s.Config['webGl:vendor']
@@ -731,7 +747,10 @@ if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое
 
 # Порядок ниже фиксирован; при нескольких режимах честно предупреждаем, какой
 # из них выполнится, вместо молчаливого выбора.
-$modeNames = 'List', 'Presets', 'Validate', 'CheckProxy', 'New', 'Generate', 'Edit', 'Info', 'Menu'
+if ($NewIp -and ($List -or $Presets -or $Validate -or $New -or $Generate -or $Edit -or $Info -or $ProxyAccounts -or $DryRun)) {
+    Fail '-NewIp — только с -CheckProxy или при запуске личности'
+}
+$modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'CheckProxy', 'New', 'Generate', 'Edit', 'Info', 'Menu'
 $given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
 if ($given.Count -gt 1) {
     Warn ("указано несколько режимов (" + ($given -join ', ') + "): выполняется " + $given[0])
@@ -838,11 +857,36 @@ if ($Backup) {
     return
 }
 
+if ($ProxyAccounts) {
+    $acc = Read-ProxyAccounts
+    if ($Json) {
+        [pscustomobject]@{
+            Path = $acc.Path; Exists = $acc.Exists; Errors = @($acc.Errors); Options = $acc.Options
+            Accounts = @($acc.Accounts.Values | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Server = $_.Server; Username = $_.Username; Ttl = $_.Ttl; Errors = @($_.Errors) } })
+        } | ConvertTo-Json -Depth 5
+        if ($acc.Errors.Count -or @($acc.Accounts.Values | Where-Object { $_.Errors.Count }).Count) { exit 1 }
+        return
+    }
+    if (-not $acc.Exists) { Fail "нет $($acc.Path): скопируйте examples\proxy-accounts.example.json и впишите логин и пароль" }
+    $acc.Errors | ForEach-Object { Write-Host "ОШИБКА: $_" -ForegroundColor Red }
+    foreach ($a in $acc.Accounts.Values) {
+        Write-Host ("{0}: {1}" -f $a.Name, $(if ($a.Server) { $a.Server } else { '—' })) -ForegroundColor $(if ($a.Errors.Count) { 'Yellow' } else { 'Green' })
+        Write-Host "  логин: $($a.Username)$(if ($a.Ttl) { "  (ttl $($a.Ttl))" })"
+        if ($a.Note) { Write-Host "  $($a.Note)" -ForegroundColor DarkGray }
+        $a.Errors | ForEach-Object { Write-Host "  ! $_" -ForegroundColor Yellow }
+    }
+    Write-Host ('настройки: ' + (@($acc.Options.Keys | ForEach-Object { "$_=$($acc.Options[$_])" }) -join ', ')) -ForegroundColor DarkGray
+    if ($acc.Errors.Count -or @($acc.Accounts.Values | Where-Object { $_.Errors.Count }).Count) { exit 1 }
+    return
+}
+
 if ($CheckProxy) {
     if (-not $Profile) { Fail 'укажите -Profile <имя> (личность с прокси)' }
     if (-not (Test-Path -LiteralPath (Get-IdentityPath $Profile))) { Fail "личность не найдена: $(Get-IdentityPath $Profile)" }
     if (-not $Json) { Write-Host "проверяю прокси '$Profile'..." -ForegroundColor DarkGray }
-    try { $check = Test-IdentityProxy $Profile } catch { Fail $_.Exception.Message }
+    $say = { param($t) if (-not $Json) { Write-Host "  $t" -ForegroundColor DarkGray } }
+    try { $check = Test-IdentityProxy $Profile -NewIp:$NewIp -Progress $say } catch { Fail $_.Exception.Message }
+    if ($NewIp -and -not $check.IsRef) { Warn '-NewIp действует только для прокси через учётку: здесь адрес задан жёстко' }
     $applied = $false
     if ($ApplyProxy -and $check.Diff.Count) {
         $saved = Set-IdentityFromProxyCheck $Profile $check
@@ -850,15 +894,32 @@ if ($CheckProxy) {
         $applied = $true
     }
     if ($Json) {
-        [pscustomobject]@{
+        $o = [ordered]@{
             Profile = $Profile; Proxy = $check.Proxy; Ip = $check.Ip; Ms = $check.Ms
             Country = $(if ($check.Geo) { $check.Geo['country'] }); TimeZone = $(if ($check.Geo) { $check.Geo['timezone'] })
             GeoError = $check.GeoError; Diff = @($check.Diff); Applied = $applied
-        } | ConvertTo-Json -Depth 4
+        }
+        if ($check.IsRef) {
+            $o['Label'] = $check.Label; $o['N'] = $check.N; $o['Asn'] = $check.Info.Asn; $o['AsnOrg'] = $check.Info.AsnOrg
+            $o['City'] = $check.Info.City; $o['Hosting'] = $check.Info.Hosting; $o['Mobile'] = $check.Info.Mobile
+            $o['Pin'] = $check.Pin; $o['PinCreated'] = $check.PinCreated; $o['Warnings'] = @($check.Warnings); $o['Attempts'] = @($check.Attempts)
+        }
+        [pscustomobject]$o | ConvertTo-Json -Depth 4
         return
     }
     $where = if ($check.Geo) { "$($check.Geo['country']), $($check.Geo['timezone'])" } else { "страна не определена: $($check.GeoError)" }
     Write-Host ("{0}: выход {1} ({2} мс), {3}" -f $check.Proxy, $check.Ip, $check.Ms, $where) -ForegroundColor Green
+    if ($check.IsRef) {
+        Write-Host ("  сеанс {0} · {1}" -f $check.Label, (Format-ProxyIpInfo $check.Info))
+        Write-Host ("  привязка: {0}{1}" -f $check.Pin, $(if ($check.PinCreated) { ' (запомнена сейчас)' } else { '' }))
+        $check.Warnings | ForEach-Object { Write-Host "  ! $_" -ForegroundColor Yellow }
+        $s = Get-ProfileSummary (Get-IdentityPath $Profile)
+        $last = @(Get-IdentityProxyJournal $Profile $s.ProxyRef.SessionId 5)
+        if ($last.Count) {
+            Write-Host '  журнал:' -ForegroundColor DarkGray
+            foreach ($e in $last) { Write-Host ('    {0} {1} {2} {3}{4}' -f $e.t, $(if ($e.ok) { '+' } else { '-' }), $e.label, $(if ($e.ip) { $e.ip } else { '—' }), $(if ($e.why) { "  $($e.why)" } else { '' })) -ForegroundColor DarkGray }
+        }
+    }
     if (-not $check.Diff.Count) {
         if ($check.Geo) { Write-Host 'личность сходится с прокси' } else { Write-Host 'WebRTC-адрес сходится; пояс и координаты не проверены (нет страны)' -ForegroundColor Yellow }
         return
@@ -873,7 +934,12 @@ if ($New) {
     if (-not $Profile) { Fail 'укажите -Profile <имя новой личности>' }
     if (-not $Proxy -and -not $Country) { Fail 'укажите -Proxy socks5://логин:пароль@host:port и/или -Country XX' }
     $os = if ($OS) { $OS } else { 'windows' }
-    $proxyValue = if ($Proxy) {
+    $proxyValue = if ($Proxy -and $Proxy.Trim().StartsWith('@')) {
+        # Через учётку: проверка и метка сеанса — внутри New-GeneratedIdentity.
+        $bad = Test-ProxyInputText $Proxy
+        if ($bad) { Fail $bad }
+        $Proxy.Trim()
+    } elseif ($Proxy) {
         # Как в окне: логин и пароль — отдельными полями, не в адресе.
         try { $spec = ConvertTo-ProxySpec $Proxy.Trim() } catch { Fail $_.Exception.Message }
         $p = [ordered]@{ server = '{0}://{1}:{2}' -f $spec.Scheme, $(if ($spec.Host -match ':') { "[$($spec.Host)]" } else { $spec.Host }), $spec.Port }
@@ -987,6 +1053,21 @@ $summary.Warnings | ForEach-Object { Warn $_ }
 if ($summary.Errors.Count) {
     Fail ("профиль '{0}': {1}" -f $ProfileName, ($summary.Errors -join "`n"))
 }
+if ($NewIp -and -not $summary.ProxyRef) { Warn '-NewIp действует только для прокси через учётку (@учётка)' }
+
+# Прокси через учётку: перед запуском — свой IP этого захода (метка сеанса,
+# ASN, привязка, журнал). -DryRun сеть не трогает и показывает логин с текущей меткой.
+if ($summary.ProxyRef -and -not $DryRun) {
+    if ($summary.BrowserDataDir -and (Test-BrowserProfileInUse $summary.BrowserDataDir)) { Fail "браузер с личностью '$ProfileName' уже открыт" }
+    if (-not $Json) { Write-Host "прокси: подбираю IP для '$ProfileName' ($($summary.ProxyText))..." -ForegroundColor DarkGray }
+    $say = { param($t) if ($Json) { [Console]::Error.WriteLine($t) } else { Write-Host "  $t" -ForegroundColor DarkGray } }
+    try { $session = Resolve-IdentityProxySession $ProfileName -NewIp:$NewIp -Progress $say } catch { Fail $_.Exception.Message }
+    $session.Warnings | ForEach-Object { Warn $_ }
+    if ($session.PinCreated) { Warn ("привязка прокси запомнена: " + (Format-ProxyPin $session.Pin)) }
+    $plan = Get-LaunchPlan $path $session
+    $summary = $plan.Summary
+    if ($summary.Errors.Count) { Fail ("профиль '{0}': {1}" -f $ProfileName, ($summary.Errors -join "`n")) }
+}
 $config = $plan.Config
 $prefs  = $plan.Prefs
 $configJson = $plan.ConfigJson
@@ -1029,6 +1110,7 @@ if ($Json) {
     if ($summary.GPU -ne 'хост') { $details += $summary.GPU }
     $where = if ($details.Count) { " ($($details -join ', '))" } else { '' }
     Write-Host ("Camoufox запущен: '{0}'{1}, PID {2}" -f $ProfileName, $where, $process.Id)
+    if ($plan.ProxySession) { Write-Host ("прокси: {0}, сеанс {1}" -f (Format-ProxyIpInfo $plan.ProxySession.Info), $plan.ProxySession.Label) }
 }
 if ($Wait) {
     if ($TimeoutSec -gt 0) {

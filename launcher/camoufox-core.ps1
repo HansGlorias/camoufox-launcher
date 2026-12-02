@@ -251,13 +251,14 @@ function Get-ProxyPrefs($Proxy) {
 # Копия расширения прокси с логином личности: нужна только при логине.
 function Get-ProxyAddonDir([string]$Name) { Join-Path $env:LOCALAPPDATA "Camoufox\ProxyAddons\$Name" }
 
-function Install-ProxyAddon([string]$Name, $Proxy) {
+function Install-ProxyAddon([string]$Name, $Proxy, [bool]$SaveTraffic = $false) {
     $dir = Get-ProxyAddonDir $Name
     $template = Join-Path $PSScriptRoot 'proxy-addon'
     [void][IO.Directory]::CreateDirectory($dir)
     foreach ($f in Get-ChildItem $template -File) { Copy-Item -LiteralPath $f.FullName (Join-Path $dir $f.Name) -Force }
-    $cfg = [ordered]@{ type = $Proxy.Type; host = $Proxy.Host; port = $Proxy.Port; username = $Proxy.Username; password = $Proxy.Password }
-    $js = "// Пишет лаунчер при каждом запуске личности '$Name'. Не править.`nconst CAMOUFOX_PROXY = " + (ConvertTo-Json $cfg -Compress) + ";`n"
+    $cfg = if ($Proxy -and $Proxy.Username) { ConvertTo-Json ([ordered]@{ type = $Proxy.Type; host = $Proxy.Host; port = $Proxy.Port; username = $Proxy.Username; password = $Proxy.Password }) -Compress } else { 'null' }
+    $saver = if ($SaveTraffic) { ConvertTo-Json ([ordered]@{ largeMediaKB = $SaveTrafficLargeMediaKB }) -Compress } else { 'null' }
+    $js = "// Пишет лаунчер при каждом запуске личности '$Name'. Не править.`nconst CAMOUFOX_PROXY = $cfg;`nconst CAMOUFOX_SAVER = $saver;`n"
     [IO.File]::WriteAllText((Join-Path $dir 'config.js'), $js, (New-Object Text.UTF8Encoding($false)))
     return $dir
 }
@@ -317,47 +318,65 @@ $ExitIpServices = @('https://api.ipify.org', 'https://checkip.amazonaws.com', 'h
 function ConvertTo-CurlConfigValue([string]$Text) { '"' + $Text.Replace('\', '\\').Replace('"', '\"') + '"' }
 
 # Адрес выхода прокси: curl через прокси к сервисам «мой IP» (как camoucore).
-# Логин и пароль передаются curl через stdin, а не в командной строке.
+# Логин и пароль передаются curl через временный конфиг, а не в командной строке
+# (Invoke-ProxyCurl, proxy-session.ps1). Ошибка — исключение, вид отказа в
+# Exception.Data['kind']: auth (407), noip (503 NO_RAY), timeout, down, other.
 function Get-ProxyExitIp($Proxy, [int]$TimeoutSec = 20) {
-    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
     $errors = @()
+    $kind = 'other'
     foreach ($url in $ExitIpServices) {
-        $cfg = @("proxy = $(ConvertTo-CurlConfigValue (Get-ProxyCurlUrl $Proxy))", "url = $(ConvertTo-CurlConfigValue $url)",
-                 'silent', 'show-error', 'fail', "max-time = $TimeoutSec")
-        if ($Proxy.Username) { $cfg += "proxy-user = $(ConvertTo-CurlConfigValue ($Proxy.Username + ':' + $Proxy.Password))" }
-        # Конфиг curl — во временном файле: stdin .NET открывает с BOM, и curl
-        # не узнаёт первую строку. Файл удаляется сразу после вызова.
-        $tmpDir = Join-Path $env:LOCALAPPDATA 'Camoufox\tmp'
-        [void][IO.Directory]::CreateDirectory($tmpDir)
-        $cfgFile = Join-Path $tmpDir ('curl-' + [guid]::NewGuid().ToString('N') + '.cfg')
-        try {
-            [IO.File]::WriteAllText($cfgFile, ($cfg -join "`n") + "`n", (New-Object Text.UTF8Encoding($false)))
-            $psi = New-Object Diagnostics.ProcessStartInfo
-            $psi.FileName = $curl; $psi.Arguments = '-K "{0}"' -f $cfgFile
-            $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
-            $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
-            $sw = [Diagnostics.Stopwatch]::StartNew()
-            $p = [Diagnostics.Process]::Start($psi)
-            $errTask = $p.StandardError.ReadToEndAsync()
-            $out = $p.StandardOutput.ReadToEnd().Trim()
-            $p.WaitForExit()
-            $sw.Stop()
-        } finally { Remove-Item -LiteralPath $cfgFile -Force -ErrorAction SilentlyContinue }
+        $r = Invoke-ProxyCurl $Proxy $url $TimeoutSec
         $ip = $null
-        if ($p.ExitCode -eq 0 -and [Net.IPAddress]::TryParse($out, [ref]$ip)) {
-            return [pscustomobject]@{ Ip = $ip.ToString(); Ms = [int]$sw.ElapsedMilliseconds; Service = $url; IPv6 = ($ip.AddressFamily -eq 'InterNetworkV6') }
+        if ($r.Code -eq 0 -and [Net.IPAddress]::TryParse($r.Out, [ref]$ip)) {
+            return [pscustomobject]@{ Ip = $ip.ToString(); Ms = $r.Ms; Service = $url; IPv6 = ($ip.AddressFamily -eq 'InterNetworkV6') }
         }
-        $errors += "${url}: $(($errTask.Result.Trim() -split "`r?`n")[-1])"
+        $errors += "${url}: $(($r.Err -split "`r?`n")[-1])"
+        $kind = Get-ProxyFailureKind $r.Code $r.Err
         # Прокси не пустил или не отвечает — другие сервисы не помогут.
-        if ($p.ExitCode -in 5, 6, 7, 28, 56, 97) { break }
+        if ($r.Code -in 5, 6, 7, 28, 56, 97 -or $kind -ne 'other') { break }
     }
-    throw ("прокси не отвечает: " + ($errors -join '; '))
+    $what = switch ($kind) {
+        'auth'    { 'прокси не принял логин или пароль (407)' }
+        'noip'    { 'у поставщика нет IP под этот фильтр (503 NO_RAY)' }
+        'timeout' { 'прокси не ответил вовремя' }
+        'down'    { 'до прокси не достучаться' }
+        default   { 'прокси не отвечает' }
+    }
+    $ex = New-Object Exception ("${what}: " + ($errors -join '; '))
+    $ex.Data['kind'] = $kind
+    throw $ex
 }
 
 # Проверка прокси личности: адрес выхода, страна, пояс, координаты и что
-# в личности с ними не сходится.
-function Test-IdentityProxy([string]$Name) {
+# в личности с ними не сходится. Прокси через учётку проверяется так же, как
+# перед запуском (Resolve-IdentityProxySession): с перебором меток, привязкой
+# и журналом; $NewIp — начать со следующей метки.
+function Test-IdentityProxy([string]$Name, [switch]$NewIp, [scriptblock]$Progress) {
     $summary = Get-ProfileSummary (Get-IdentityPath $Name)
+    if ($summary.ProxyRef) {
+        $s = Resolve-IdentityProxySession $Name -NewIp:$NewIp -Progress $Progress
+        $config = $summary.Config
+        $i = $s.Info
+        $geo = $null
+        $diff = @()
+        if ($i.Country -and $i.TimeZone) {
+            $geo = [ordered]@{ country = $i.Country; timezone = $i.TimeZone; latitude = $i.Lat; longitude = $i.Lon }
+            if ($config['timezone'] -ne $i.TimeZone) { $diff += "пояс: $($config['timezone']) -> $($i.TimeZone)" }
+            $lat = $config['geolocation:latitude']; $lon = $config['geolocation:longitude']
+            # Координаты личности держатся привязки, а не каждого нового IP:
+            # расхождение — только если личность вне радиуса привязки.
+            $radius = if ($s.Pin -and $null -ne $s.Pin.RadiusKm) { $s.Pin.RadiusKm } else { (Read-ProxyAccounts).Options['radiusKm'] }
+            if (-not (Test-Number $lat) -or ((Test-Number $i.Lat) -and (Get-GeoDistanceKm $lat $lon $i.Lat $i.Lon) -gt $radius)) {
+                $diff += ('гео: {0}, {1} -> {2}, {3}' -f $lat, $lon, $i.Lat, $i.Lon)
+            }
+        }
+        return [pscustomobject]@{
+            Name = $Name; Proxy = $summary.ProxyText; Ip = $s.Ip; Ms = $s.Ms; IPv6 = $s.IPv6
+            Geo = $geo; GeoError = $i.GeoError; Diff = $diff; IsRef = $true
+            Label = $s.Label; N = $s.N; Info = $i; Pin = $(if ($s.Pin) { Format-ProxyPin $s.Pin }); PinCreated = $s.PinCreated
+            Warnings = @($s.Warnings); Attempts = @($s.Attempts | ForEach-Object { '{0}: {1}{2}' -f $_.Label, $(if ($_.Ip) { "$($_.Ip) " } else { '' }), $(if ($_.Problems.Count) { '— ' + ($_.Problems -join '; ') } else { '— подходит' }) })
+        }
+    }
     if (-not $summary.Proxy) { throw "у личности '$Name' нет прокси (поле proxy)" }
     $exit = Get-ProxyExitIp $summary.Proxy
     $geo = $null; $geoError = $null
@@ -386,15 +405,20 @@ function Set-IdentityFromProxyCheck([string]$Name, $Check) {
     $path = Get-IdentityPath $Name
     $doc = Read-ProfileDocument $path
     $config = $doc['config']
-    $config[$(if ($Check.IPv6) { 'webrtc:ipv6' } else { 'webrtc:ipv4' })] = $Check.Ip
+    # С учёткой IP новый на каждом заходе: WebRTC-адрес лаунчер ставит при
+    # запуске, а последний адрес — в журнале IP, не в личности.
+    $isRef = Test-ProxyRefValue $doc['proxy']
+    if (-not $isRef) { $config[$(if ($Check.IPv6) { 'webrtc:ipv6' } else { 'webrtc:ipv4' })] = $Check.Ip }
     if ($Check.Geo) {
         $config['timezone'] = $Check.Geo['timezone']
         $config['geolocation:latitude'] = $Check.Geo['latitude']
         $config['geolocation:longitude'] = $Check.Geo['longitude']
         if (-not $config.Contains('geolocation:accuracy')) { $config['geolocation:accuracy'] = 5000 }
     }
-    $doc['proxyCheck'] = [ordered]@{
-        ip = $Check.Ip; country = $(if ($Check.Geo) { $Check.Geo['country'] }); checked = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+    if (-not $isRef) {
+        $doc['proxyCheck'] = [ordered]@{
+            ip = $Check.Ip; country = $(if ($Check.Geo) { $Check.Geo['country'] }); checked = (Get-Date).ToString('yyyy-MM-dd HH:mm')
+        }
     }
     return Save-IdentityText $Name (ConvertTo-IdentityText $doc)
 }
@@ -415,8 +439,27 @@ function New-GeneratedIdentity {
     if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { throw 'движок не найден: install-engine.cmd' }
     $say = { param($t) if ($Progress) { & $Progress $t } }
 
-    $spec = if ($Proxy) { ConvertTo-ProxySpec $Proxy } else { $null }
+    # Прокси через учётку: '@dataimpulse country=id asn=7713' или объект {account, values}.
+    $ref = $null; $pin = $null
+    if ($Proxy -is [string] -and $Proxy.Trim().StartsWith('@')) { $ref = ConvertFrom-ProxyRefText $Proxy }
+    elseif (Test-ProxyRefValue $Proxy) { $ref = ConvertTo-ProxyRef $Proxy }
+    $spec = if ($Proxy -and -not $ref) { ConvertTo-ProxySpec $Proxy } else { $null }
     $exit = $null; $geo = $null
+    if ($ref) {
+        $account = Get-ProxyAccount $ref.Account
+        $options = (Read-ProxyAccounts).Options
+        if (-not $ref.SessionId) { $ref.SessionId = New-ProxySessionId }
+        & $say "подбираю IP через учётку $($ref.Account) ($(Format-ProxyRefText $ref))..."
+        $found = Find-ProxySession -Name $Name -Ref $ref -Account $account -Pin (New-ProxyPinFromValues $ref.Values) `
+            -Options $options -StartN $ref.N -Progress $Progress
+        if (-not $found.Ok) { throw (Format-ProxySessionFailure $found $ref) }
+        $ref.N = $found.N
+        $exit = $found.Exit
+        $pin = New-ProxyPinFromInfo $found.Info $ref.Values ([double]$options['radiusKm'])
+        $geo = @{ country = $found.Info.Country }
+        if (-not $Country) { $Country = $found.Info.Country }
+        if (-not $Country) { throw "страна выхода $($exit.Ip) не определилась: нужен генератор с базой GeoIP" }
+    }
     if ($spec) {
         & $say "проверяю прокси $($spec.Display)..."
         $exit = Get-ProxyExitIp $spec
@@ -442,14 +485,15 @@ function New-GeneratedIdentity {
     if ($langs) { $prefs['intl.accept_languages'] = (($langs -split ',') | ForEach-Object { $_.Trim() }) -join ',' }
 
     $doc = [ordered]@{}
-    if ($Proxy) { $doc['proxy'] = $Proxy }
+    if ($ref) { $doc['proxy'] = ConvertFrom-ProxyRef $ref; if ($pin) { $doc['proxyPin'] = ConvertFrom-ProxyPin $pin } }
+    elseif ($Proxy) { $doc['proxy'] = $Proxy }
     $doc['generated'] = [ordered]@{
         by = 'camoucore ' + (Get-RuntimeCamoucoreVersion); source = $gen['info']['source']
         os = $Os; country = $gen['info']['country']; locale = $gen['info']['locale']
         screen = $(if ($display) { 'монитор ' + $display.Text } else { 'генератор' })
         date = (Get-Date).ToString('yyyy-MM-dd HH:mm'); engine = (Get-EngineVersion)
     }
-    if ($exit) { $doc['proxyCheck'] = [ordered]@{ ip = $exit.Ip; country = $geo['country']; checked = (Get-Date).ToString('yyyy-MM-dd HH:mm') } }
+    if ($exit -and -not $ref) { $doc['proxyCheck'] = [ordered]@{ ip = $exit.Ip; country = $geo['country']; checked = (Get-Date).ToString('yyyy-MM-dd HH:mm') } }
     $doc['prefs'] = $prefs
     $doc['config'] = $config
     $saved = Save-IdentityText $Name (ConvertTo-IdentityText $doc)
@@ -476,16 +520,30 @@ function Get-RuntimeCamoucoreVersion {
 # личности как есть — личности в git не попадают (.gitignore).
 function Set-IdentityProxy([string]$Name, [string]$Text) {
     $doc = Read-ProfileDocument (Get-IdentityPath $Name)
-    if ($Text.Trim()) {
+    if ($Text.Trim().StartsWith('@')) {
+        # Через учётку: метка сеанса остаётся; привязка — если учётка и фильтр те же.
+        $ref = ConvertFrom-ProxyRefText $Text
+        [void](Get-ProxyAccount $ref.Account)
+        $old = if (Test-ProxyRefValue $doc['proxy']) { try { ConvertTo-ProxyRef $doc['proxy'] } catch { $null } } else { $null }
+        $keepPin = $false
+        if ($old) {
+            $ref.SessionId = $old.SessionId; $ref.N = $old.N
+            $keepPin = $old.Account -eq $ref.Account -and (Format-ProxyRefText $old) -eq (Format-ProxyRefText $ref)
+        }
+        $new = [ordered]@{ proxy = (ConvertFrom-ProxyRef $ref) }
+        if ($keepPin -and $doc.Contains('proxyPin')) { $new['proxyPin'] = $doc['proxyPin'] }
+        foreach ($k in $doc.Keys) { if ($k -notin 'proxy', 'proxyCheck', 'proxyPin') { $new[$k] = $doc[$k] } }
+        $doc = $new
+    } elseif ($Text.Trim()) {
         $spec = ConvertTo-ProxySpec $Text.Trim()
         $proxy = [ordered]@{ server = '{0}://{1}:{2}' -f $spec.Scheme, $(if ($spec.Host -match ':') { "[$($spec.Host)]" } else { $spec.Host }), $spec.Port }
         if ($spec.Username) { $proxy['username'] = $spec.Username; $proxy['password'] = $spec.Password }
         # Прокси идёт в начало файла, чтобы его было видно сразу.
         $new = [ordered]@{ proxy = $proxy }
-        foreach ($k in $doc.Keys) { if ($k -ne 'proxy' -and $k -ne 'proxyCheck') { $new[$k] = $doc[$k] } }
+        foreach ($k in $doc.Keys) { if ($k -notin 'proxy', 'proxyCheck', 'proxyPin') { $new[$k] = $doc[$k] } }
         $doc = $new
     } else {
-        $doc.Remove('proxy'); $doc.Remove('proxyCheck')
+        $doc.Remove('proxy'); $doc.Remove('proxyCheck'); $doc.Remove('proxyPin')
     }
     return Save-IdentityText $Name (ConvertTo-IdentityText $doc)
 }
@@ -518,7 +576,29 @@ $IdentitySwitches = [ordered]@{
         Default = $true; Title = 'uBlock Origin'
         Hint = 'Блокировщик рекламы в этой личности. Выключение удаляет uBlock из профиля вместе с его настройками.'
     }
+    # Для ротируемых прокси с оплатой за трафик. Картинки и шрифты не трогаются:
+    # без них ломается капча, и это видно антиботам.
+    saveTraffic = @{
+        Default = $false; Title = 'Экономия трафика (для повторных заходов, не для регистрации)'
+        Hint = 'Видео и звук не играют сами (media.autoplay.default = 5) и грузят только заголовок, видео и звук больше 50 КБ не грузятся (расширение лаунчера, как «большие медиаэлементы» в uBlock), браузер ничего не грузит заранее (prefetch, предварительные соединения). Картинки и шрифты грузятся как обычно. Сайт может заметить запрет автозапуска — включайте для повторных заходов, не для регистрации.'
+    }
 }
+# prefs переключателя «Экономия трафика»: уходят в блок лаунчера в user.js,
+# выключил — лаунчер их оттуда и из prefs.js вычищает.
+$SaveTrafficPrefs = [ordered]@{
+    'media.autoplay.default' = 5                     # не играть сами ни видео, ни звук
+    'media.preload.default' = 1                      # только метаданные
+    'media.preload.auto' = 1
+    'network.prefetch-next' = $false                 # <link rel=prefetch>
+    'network.dns.disablePrefetch' = $true
+    'network.dns.disablePrefetchFromHTTPS' = $true
+    'network.predictor.enabled' = $false             # предсказание соединений и загрузок
+    'network.predictor.enable-prefetch' = $false
+    'network.http.speculative-parallel-limit' = 0    # соединения при наведении на ссылку
+    'browser.urlbar.speculativeConnect.enabled' = $false
+    'browser.places.speculativeConnect.enabled' = $false
+}
+$SaveTrafficLargeMediaKB = 50
 # Переключатели, которые убирают расширение из профиля: ключ -> gecko id.
 $SwitchAddonIds = @{ ublock = 'uBlock0@raymondhill.net' }
 
@@ -588,10 +668,11 @@ function Backup-Identities([string]$ZipPath) {
     Add-Type -AssemblyName System.IO.Compression, System.IO.Compression.FileSystem
     $files = @()
     if (Test-Path -LiteralPath $ProfilesDir) {
-        $files += @(Get-ChildItem -LiteralPath $ProfilesDir -File -Force | Where-Object { $_.Name -ne '.gitkeep' -and $_.Name -notlike '*.tmp' } |
+        $files += @(Get-ChildItem -LiteralPath $ProfilesDir -File -Force | Where-Object { $_.Name -ne '.gitkeep' -and $_.Name -notlike '*.tmp' -and $_.Name -notlike '*.lock' } |
             ForEach-Object { @{ Path = $_.FullName; Entry = 'identities/' + $_.Name } })
     }
     if (Test-Path -LiteralPath $MyPresetsFile) { $files += @{ Path = $MyPresetsFile; Entry = 'presets/my-presets.json' } }
+    if (Test-Path -LiteralPath $ProxyAccountsFile) { $files += @{ Path = $ProxyAccountsFile; Entry = 'presets/proxy-accounts.json' } }
     if (-not $files.Count) { throw 'нечего сохранять: в identities\ нет файлов' }
     [void][IO.Directory]::CreateDirectory((Split-Path $ZipPath))
     $tmp = "$ZipPath.tmp"
@@ -619,7 +700,7 @@ $LauncherStateDir = Join-Path $env:LOCALAPPDATA 'Camoufox'
 $LauncherSettingsPath = Join-Path $LauncherStateDir 'settings.json'
 $UpdateStatePath  = Join-Path $LauncherStateDir 'update-check.json'
 # Что обновление не трогает (пути от корня, через \; * — всё внутри).
-$UpdateKeep = @('identities\*', 'presets\my-presets.json', 'engine\*', 'runtime\*', 'addons\*')
+$UpdateKeep = @('identities\*', 'presets\my-presets.json', 'presets\proxy-accounts.json', 'engine\*', 'runtime\*', 'addons\*')
 
 # Версия этой копии: version.txt из релиза; в git-клоне — git describe; иначе $null.
 function Get-LauncherVersion {
@@ -1132,6 +1213,9 @@ function Get-ProfileSummary([string]$Path) {
         Prefs    = $null
         Proxy    = $null
         ProxyText = 'нет'
+        ProxyRef = $null          # прокси через учётку (proxy-session.ps1)
+        ProxyRefError = $null     # учётка не нашлась или шаблон не собирается
+        ProxyPin = $null
         ProxyCheck = $null
         Generated = $null
         UaFrom   = $null
@@ -1163,9 +1247,20 @@ function Get-ProfileSummary([string]$Path) {
             }
         }
         if ($document.Contains('proxy') -and $null -ne $document['proxy']) {
-            $summary.Proxy = ConvertTo-ProxySpec $document['proxy']
-            $summary.ProxyText = $summary.Proxy.Display
+            if (Test-ProxyRefValue $document['proxy']) {
+                # Учётка и шаблон живут в presets\proxy-accounts.json: их ошибка —
+                # предупреждение (личность остаётся правимой), запуск всё равно
+                # не пройдёт проверку сеанса.
+                $summary.ProxyRef = ConvertTo-ProxyRef $document['proxy']
+                $summary.ProxyText = Format-ProxyRefText $summary.ProxyRef
+                try { $summary.Proxy = Get-ProxyRefSpec $summary.ProxyRef (Get-ProxyAccount $summary.ProxyRef.Account) $summary.ProxyRef.N }
+                catch { $summary.ProxyRefError = $_.Exception.Message }
+            } else {
+                $summary.Proxy = ConvertTo-ProxySpec $document['proxy']
+                $summary.ProxyText = $summary.Proxy.Display
+            }
         }
+        if ($document.Contains('proxyPin')) { $summary.ProxyPin = ConvertTo-ProxyPin $document['proxyPin'] }
         if ($document['proxyCheck'] -is [System.Collections.IDictionary]) { $summary.ProxyCheck = $document['proxyCheck'] }
         if ($document['generated'] -is [System.Collections.IDictionary]) { $summary.Generated = $document['generated'] }
         $switchRead = Read-IdentitySwitches $document
@@ -1250,11 +1345,18 @@ function Get-ProfileSummary([string]$Path) {
         if ($prefs['webgl.enable-webgl2'] -eq $false) { $summary.WebGL2 = 'нет' }
 
         $problems = Get-ProfileProblems $config $prefs $Properties
-        if ($summary.Proxy -and -not $config['webrtc:ipv4'] -and -not $config['webrtc:ipv6']) {
+        if ($summary.Proxy -and -not $summary.ProxyRef -and -not $config['webrtc:ipv4'] -and -not $config['webrtc:ipv6']) {
             $problems.Warnings = @($problems.Warnings) + 'прокси есть, а webrtc:ipv4 нет: WebRTC покажет не адрес выхода прокси. «Проверить прокси» впишет его'
         }
-        if ($summary.Proxy -and -not $summary.BrowserDataDir) {
+        if (($summary.Proxy -or $summary.ProxyRef) -and -not $summary.BrowserDataDir) {
             $problems.Errors = @($problems.Errors) + 'прокси работает только с browserProfile.mode = isolated (своя папка профиля)'
+        }
+        if ($summary.ProxyRefError) { $problems.Warnings = @($problems.Warnings) + "прокси: $($summary.ProxyRefError)" }
+        if ($summary.ProxyPin -and -not $summary.ProxyRef) {
+            $problems.Warnings = @($problems.Warnings) + 'proxyPin работает только с прокси через учётку (@учётка): сейчас не проверяется'
+        }
+        if ($summary.ProxyRef -and $summary.ProxyPin -and $summary.ProxyPin.TimeZone -and $config['timezone'] -and $config['timezone'] -ne $summary.ProxyPin.TimeZone) {
+            $problems.Warnings = @($problems.Warnings) + "пояс личности $($config['timezone']), а привязка прокси $($summary.ProxyPin.TimeZone): «Проверить прокси» → «Вписать в личность»"
         }
         if ($switchRead.Errors.Count) { $problems.Errors = @($problems.Errors) + $switchRead.Errors }
         if ($switchRead.Warnings.Count) { $problems.Warnings = @($problems.Warnings) + $switchRead.Warnings }
@@ -2404,13 +2506,21 @@ function Get-EngineProblem {
 }
 
 # Итоговый конфиг личности для запуска. JSON собирается, только если ошибок нет.
-function Get-LaunchPlan([string]$Path) {
+# $ProxySession — проверенный сеанс прокси через учётку (Resolve-IdentityProxySession
+# или Get-IdentityProxySession): его логин уходит в расширение, его IP — в WebRTC.
+function Get-LaunchPlan([string]$Path, $ProxySession) {
     $summary = Get-ProfileSummary $Path
     $plan = [pscustomobject]@{
         Name = $summary.Name; Summary = $summary; Config = $summary.Config; Prefs = $summary.Prefs
-        ConfigJson = $null; PrefsJson = $null; UserPrefs = $null; ProxyAddon = $null
+        ConfigJson = $null; PrefsJson = $null; UserPrefs = $null; ProxyAddon = $null; ProxySession = $null
     }
     if (-not $summary.Errors.Count) {
+        if ($ProxySession -and $summary.ProxyRef) {
+            $plan.ProxySession = $ProxySession
+            $summary.Proxy = $ProxySession.Spec
+            # WebRTC отдаёт адрес этого захода, а не прошлой проверки.
+            $summary.Config[$(if ($ProxySession.IPv6) { 'webrtc:ipv6' } else { 'webrtc:ipv4' })] = $ProxySession.Ip
+        }
         $sw = $summary.Switches
         # Настоящие устройства: без ключей mediaDevices:* Camoufox их не подменяет.
         if ($sw['realMedia']) {
@@ -2423,13 +2533,15 @@ function Get-LaunchPlan([string]$Path) {
         # из user.js и prefs.js вычищает, браузер возвращается к своему значению.
         if ($sw['noWebRtc']) { $plan.UserPrefs['media.peerconnection.enabled'] = $false }
         $plan.UserPrefs['browser.startup.page'] = $(if ($sw['restoreSession']) { 3 } else { 0 })
+        if ($sw['saveTraffic']) { foreach ($k in $SaveTrafficPrefs.Keys) { $plan.UserPrefs[$k] = $SaveTrafficPrefs[$k] } }
         # Языки — тоже в блок лаунчера: раньше строка писалась в user.js один раз
         # при создании профиля и после правки языков личности оставалась старой.
         if ($summary.Prefs['intl.accept_languages']) {
             $plan.UserPrefs['intl.accept_languages'] = (($summary.Prefs['intl.accept_languages'] -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ', '
         }
         foreach ($k in $plan.UserPrefs.Keys) { $summary.Prefs[$k] = $plan.UserPrefs[$k] }
-        if ($summary.Proxy -and $summary.Proxy.Username) {
+        # Расширение лаунчера: логин прокси и/или отсечка больших медиа (экономия трафика).
+        if (($summary.Proxy -and $summary.Proxy.Username) -or $sw['saveTraffic']) {
             $plan.ProxyAddon = Get-ProxyAddonDir $summary.Name
             $addons = @($summary.Config['addons'] | Where-Object { $_ }) + $plan.ProxyAddon
             $summary.Config['addons'] = $addons
@@ -2465,6 +2577,10 @@ function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs) {
     if ($summary.BrowserDataDir -and (Test-BrowserProfileInUse $summary.BrowserDataDir)) {
         throw "браузер с личностью '$($Plan.Name)' уже открыт"
     }
+    # Без проверенного сеанса логин собран бы с прошлой меткой, а WebRTC отдал бы старый IP.
+    if ($summary.ProxyRef -and -not $Plan.ProxySession) {
+        throw "личность '$($Plan.Name)' с прокси через учётку запускается только после проверки IP (Resolve-IdentityProxySession)"
+    }
     $arguments = @($BrowserArgs | Where-Object { $_ })
 
     if ($summary.BrowserProfileArgs.Count) {
@@ -2479,7 +2595,7 @@ function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs) {
             # intl.accept_languages идёт в user.js вместе с прокси (Get-LaunchPlan).
             if ($Plan.UserPrefs) { Set-ManagedUserPrefs $summary.BrowserDataDir $Plan.UserPrefs }
         }
-        if ($Plan.ProxyAddon) { [void](Install-ProxyAddon $Plan.Name $summary.Proxy) }
+        if ($Plan.ProxyAddon) { [void](Install-ProxyAddon $Plan.Name $summary.Proxy ([bool]$summary.Switches['saveTraffic'])) }
         else { Remove-ProxyAddon $Plan.Name }
         $arguments = $summary.BrowserProfileArgs + $arguments
     }
@@ -2816,3 +2932,7 @@ function Remove-Identity([string]$Name) {
     $shortcuts = Remove-IdentityShortcuts $Name
     return [pscustomobject]@{ Trash = $trash; ProfileMoved = $profileMoved; Shortcuts = $shortcuts }
 }
+
+# Ротируемые прокси через учётки поставщиков: шаблон логина, метка сеанса,
+# привязка, журнал IP, проверка перед запуском.
+. (Join-Path $PSScriptRoot 'proxy-session.ps1')

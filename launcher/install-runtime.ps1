@@ -8,8 +8,10 @@
       install-runtime.cmd -Check     что стоит, ничего не качать
       install-runtime.cmd -Force     переставить Python и пакеты заново
                                      (скачанное из runtime\cache берётся повторно)
-      install-runtime.cmd -UpdateGeoip  перекачать базу GeoIP (~120 МБ). Сама она
-                                     больше не обновляется посреди проверки прокси
+      install-runtime.cmd -UpdateGeoip  перекачать базу GeoIP (~120 МБ) и базу ASN. Сама
+                                     она больше не обновляется посреди проверки прокси
+      install-runtime.cmd -UpdateAsn    только база ASN (DB-IP ASN Lite, ~5 МБ): провайдер
+                                     по IP для привязки ротируемых прокси
 
     runtime\ лежит рядом с лаунчером (на Z:, общей папке VirtualBox), поэтому
     виртуалка и хост пользуются одной копией и качают всё один раз. В git не хранится.
@@ -20,6 +22,8 @@
                                   без интернета
       runtime\data\geoip\         база GeoIP (daijro/geoip-all-in-one): качается при первой
                                   проверке прокси, обновляется -UpdateGeoip
+      runtime\data\asn\           база ASN (DB-IP ASN Lite, CC BY 4.0, обновляется раз в
+                                  месяц): -UpdateAsn или -UpdateGeoip
       runtime\runtime.json        что и когда поставлено
 
     Модель fpgen (scrapfly) ставит сам camoucore при первом запуске генератора,
@@ -30,6 +34,7 @@ param(
     [switch]$Check,
     [switch]$Force,
     [switch]$UpdateGeoip,
+    [switch]$UpdateAsn,
     [string]$PythonVersion = '3.14.10',
     [string]$CamoucoreVersion = '0.6.3'
 )
@@ -148,6 +153,45 @@ function Install-Packages {
     }
 }
 
+# ---- база ASN ----------------------------------------------------------
+#
+# DB-IP «IP to ASN Lite» (CC BY 4.0, db-ip.com): mmdb в формате GeoLite2-ASN,
+# выходит 1-го числа каждого месяца. Читает её мост (camoucore_bridge lookup)
+# через maxminddb, который уже стоит вместе с camoucore[geoip].
+$AsnDir = Join-Path $RuntimeDir 'data\asn'
+$AsnDb  = Join-Path $AsnDir 'dbip-asn-lite.mmdb'
+
+function Update-AsnDatabase {
+    [void][IO.Directory]::CreateDirectory($AsnDir)
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    $gz = Join-Path $AsnDir 'download.mmdb.gz'
+    $now = (Get-Date).ToUniversalTime()
+    $got = $null
+    # Свежий месяц появляется не сразу после полуночи 1-го — тогда прошлый.
+    foreach ($month in $now, $now.AddMonths(-1)) {
+        $url = 'https://download.db-ip.com/free/dbip-asn-lite-{0:yyyy-MM}.mmdb.gz' -f $month
+        Say "Качаю $url ..."
+        & $curl -L --fail --retry 3 -s -S -o $gz $url
+        if ($LASTEXITCODE -eq 0) { $got = $url; break }
+        Say "  нет ($LASTEXITCODE)" 'Yellow'
+    }
+    if (-not $got) { throw 'база ASN не скачалась (download.db-ip.com)' }
+    $tmp = "$AsnDb.tmp"
+    $in = [IO.File]::OpenRead($gz)
+    try {
+        $unzip = New-Object IO.Compression.GZipStream($in, [IO.Compression.CompressionMode]::Decompress)
+        $out = [IO.File]::Create($tmp)
+        try { $unzip.CopyTo($out) } finally { $out.Dispose(); $unzip.Dispose() }
+    } finally { $in.Dispose() }
+    Remove-Item -LiteralPath $gz -Force
+    # Метка метаданных MaxMind DB в конце файла: иначе это не mmdb (например, страница ошибки).
+    $bytes = [IO.File]::ReadAllBytes($tmp)
+    $tail = [Text.Encoding]::ASCII.GetString($bytes, [math]::Max(0, $bytes.Length - 200000), [math]::Min(200000, $bytes.Length))
+    if ($bytes.Length -lt 1MB -or -not $tail.Contains('MaxMind.com')) { Remove-Item -LiteralPath $tmp -Force; throw 'скачанное — не база mmdb' }
+    Move-Item -LiteralPath $tmp -Destination $AsnDb -Force
+    Say ('База ASN: {0} ({1:N1} МБ) <- {2}' -f $AsnDb, ((Get-Item $AsnDb).Length / 1MB), $got) 'Green'
+}
+
 # ---- режимы ------------------------------------------------------------
 
 try {
@@ -157,11 +201,18 @@ try {
         Say "camoucore: $(if ($state.Camoucore) { $state.Camoucore } else { 'нет' })"
         $mmdb = @(Get-ChildItem (Join-Path $RuntimeDir 'data\geoip\mmdb') -Filter '*.mmdb' -File -ErrorAction SilentlyContinue)
         Say "GeoIP:     $(if ($mmdb.Count) { 'скачана {0:yyyy-MM-dd}' -f ($mmdb | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime } else { 'нет (скачается при первой проверке прокси)' })"
+        Say "ASN:       $(if (Test-Path $AsnDb) { 'скачана {0:yyyy-MM-dd}' -f (Get-Item $AsnDb).LastWriteTime } else { 'нет (install-runtime.cmd -UpdateAsn)' })"
         if (Test-Path $StampFile) { Say (Get-Content $StampFile -Raw -Encoding UTF8) 'DarkGray' }
         exit $(if ($state.Python -and $state.Camoucore) { 0 } else { 1 })
     }
+    if ($UpdateAsn -and -not $UpdateGeoip) {
+        Update-AsnDatabase
+        exit 0
+    }
     if ($UpdateGeoip) {
         if (-not $state.Camoucore) { throw 'генератор не установлен: сначала install-runtime.cmd' }
+        # Сначала маленькая база ASN: большую GeoIP на медленной сети могут прервать.
+        try { Update-AsnDatabase } catch { Say "WARN: база ASN не обновлена: $($_.Exception.Message)" 'Yellow' }
         Say 'Качаю базу GeoIP...'
         $env:PYTHONNOUSERSITE = '1'
         $ErrorActionPreference = 'Continue'

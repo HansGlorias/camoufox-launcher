@@ -1,0 +1,27 @@
+{
+  "_": "Образец presets\\proxy-accounts.json (свой файл в git не хранится: там пароли). Шаблон логина: {country} {city} {asn} {ttl} {session} и любые свои {ключ} из values личности. [ ... ] — необязательная часть: выпадает целиком, если значение пустое. {session} обязателен: его ставит лаунчер (id личности + номер захода). Синтаксис поставщиков ниже — ПРИМЕР, сверьте с кабинетом.",
+  "options": {
+    "maxTries": 5,
+    "radiusKm": 50,
+    "journalDays": 30,
+    "onlineCheck": true,
+    "rejectHosting": true,
+    "timeoutSec": 15
+  },
+  "accounts": {
+    "dataimpulse": {
+      "note": "СВЕРИТЬ С КАБИНЕТОМ. По документации: параметры после логина через __, разделитель ;, sessid держит IP, sessttl — минуты. Нет IP под фильтр — 503 NO_RAY. Город и ASN вместе — не подтверждено.",
+      "server": "http://gw.dataimpulse.com:823",
+      "username": "ВАШ_ЛОГИН__cr.{country}[;city.{city}][;asn.{asn}];sessid.{session};sessttl.{ttl}",
+      "password": "ВАШ_ПАРОЛЬ",
+      "ttl": 60
+    },
+    "nodemaven": {
+      "note": "СВЕРИТЬ С КАБИНЕТОМ: точный синтаксис NodeMaven не подтверждён (вид примерно user-country-…-city-…-isp-…-sid-…-ttl-…). Скопируйте строку из генератора в кабинете и замените в ней значения на {country}, {city}, {session}, {ttl}.",
+      "server": "http://gate.nodemaven.com:8080",
+      "username": "ВАШ_ЛОГИН-country-{country}[-city-{city}][-isp-{isp}]-sid-{session}-ttl-{ttl}m",
+      "password": "ВАШ_ПАРОЛЬ",
+      "ttl": 60
+    }
+  }
+}

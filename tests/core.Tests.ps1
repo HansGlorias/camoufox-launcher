@@ -60,6 +60,30 @@ Describe 'ConvertTo-ProxySpec' {
         $p.Host | Should Be '2001:db8::1'
         Get-ProxyCurlUrl $p | Should Be 'socks5h://[2001:db8::1]:1080'
     }
+    It 'шлюз: IP как есть, https и не найденное имя — тоже как есть' {
+        Get-ProxyGatewayHost (ConvertTo-ProxySpec 'socks5://1.2.3.4:1080') | Should Be '1.2.3.4'
+        Get-ProxyGatewayHost (ConvertTo-ProxySpec 'https://gw.example.invalid:443') | Should Be 'gw.example.invalid'
+        Get-ProxyGatewayHost (ConvertTo-ProxySpec 'socks5://gw.example.invalid:1080') | Should Be 'gw.example.invalid'
+    }
+    It 'адреса шлюза: живой — тот, что ответил приветствием SOCKS5' {
+        # Сервер — в отдельном runspace: тест сам блокируется в Test-ProxyGatewayAddresses.
+        $listener = New-Object Net.Sockets.TcpListener ([Net.IPAddress]::Parse('127.0.0.1'), 0)
+        $listener.Start()
+        $ps = [powershell]::Create().AddScript({
+            param($l)
+            $c = $l.AcceptTcpClient(); $s = $c.GetStream(); $b = New-Object byte[] 4
+            [void]$s.Read($b, 0, 4); $s.Write([byte[]](5, 2), 0, 2); Start-Sleep -Milliseconds 300; $c.Close()
+        }).AddArgument($listener)
+        $h = $ps.BeginInvoke()
+        try {
+            $p = ConvertTo-ProxySpec "socks5://gw.test:$($listener.LocalEndpoint.Port)"
+            $live = @(Test-ProxyGatewayAddresses @([Net.IPAddress]::Parse('127.0.0.2'), [Net.IPAddress]::Parse('127.0.0.1')) $p 3000)
+            @($live | ForEach-Object { $_.IPAddressToString }) | Should Be @('127.0.0.1')
+        } finally {
+            $listener.Stop()
+            [void]$h.AsyncWaitHandle.WaitOne(3000); $ps.Dispose()
+        }
+    }
     It 'без логина пароль не появляется' {
         $p = ConvertTo-ProxySpec 'socks5://1.2.3.4:1080'
         $p.Username | Should BeNullOrEmpty

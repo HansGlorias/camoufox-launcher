@@ -205,9 +205,75 @@ function ConvertTo-ProxySpec($Value) {
     }
 }
 
+# Живые адреса шлюза: соединение со всеми сразу, у SOCKS5 ещё и приветствие
+# протокола (сервер должен ответить версией 5). Порядок — как отдал DNS.
+function Test-ProxyGatewayAddresses($Addresses, $Proxy, [int]$TimeoutMs = 4000) {
+    $probes = @(foreach ($a in $Addresses) {
+        $c = New-Object Net.Sockets.TcpClient
+        [pscustomobject]@{ Address = $a; Client = $c; Task = $c.ConnectAsync($a, [int]$Proxy.Port) }
+    })
+    $sw = [Diagnostics.Stopwatch]::StartNew()
+    try { [void][Threading.Tasks.Task]::WaitAll([Threading.Tasks.Task[]]@($probes | ForEach-Object { $_.Task }), $TimeoutMs) } catch {}
+    $live = @()
+    foreach ($p in $probes) {
+        try {
+            if (-not $p.Task.IsCompleted -or $p.Task.IsFaulted -or -not $p.Client.Connected) { continue }
+            if ($Proxy.Type -eq 'socks') {
+                $s = $p.Client.GetStream()
+                $s.ReadTimeout = [Math]::Max(1000, $TimeoutMs - [int]$sw.ElapsedMilliseconds)
+                $s.Write([byte[]](5, 2, 0, 2), 0, 4)
+                $b = New-Object byte[] 2
+                if ($s.Read($b, 0, 2) -ne 2 -or $b[0] -ne 5) { continue }
+            }
+            $live += $p.Address
+        } catch {} finally { $p.Client.Close() }
+    }
+    return $live
+}
+
+# У шлюза поставщика бывает несколько адресов (gw.dataimpulse.com — три), и не
+# все отвечают из любой сети. curl перебирает их сам, а Firefox берёт один и
+# ждёт тайм-аута: проверка проходит, а браузер в сеть не выходит. Поэтому и
+# curl, и браузеру лаунчер отдаёт живой адрес, один и тот же: выбор помнится
+# 15 минут в tmp (проверка идёт в фоновом процессе окна, запуск — в самом окне).
+# Не вышло (нет DNS, один адрес, никто не ответил) — имя как есть.
+$script:GatewayHostCache = @{}
+function Get-ProxyGatewayHost($Proxy) {
+    $h = [string]$Proxy.Host
+    $parsed = $null
+    if ([Net.IPAddress]::TryParse($h, [ref]$parsed)) { return $h }
+    if ($Proxy.Type -eq 'https') { return $h }   # TLS до прокси сверяет имя
+    $key = ('{0}-{1}-{2}' -f $h, $Proxy.Port, $Proxy.Type) -replace '[^\w.-]', '_'
+    $mem = $script:GatewayHostCache[$key]
+    if ($mem -and ((Get-Date) - $mem.Time).TotalSeconds -lt 60) { return $mem.Host }
+    try { $addrs = @([Net.Dns]::GetHostAddresses($h) | Where-Object { $_.AddressFamily -eq 'InterNetwork' }) } catch { return $h }
+    if ($addrs.Count -le 1) { return $h }
+    $file = Join-Path $env:LOCALAPPDATA "Camoufox\tmp\gateway-$key.txt"
+    $pick = $null
+    try {
+        if ([IO.File]::Exists($file) -and ((Get-Date) - [IO.File]::GetLastWriteTime($file)).TotalMinutes -lt 15) {
+            $cached = [IO.File]::ReadAllText($file).Trim()
+            $known = @($addrs | Where-Object { $_.IPAddressToString -eq $cached })
+            if ($known.Count -and @(Test-ProxyGatewayAddresses $known $Proxy 3000).Count) { $pick = $cached }
+        }
+    } catch {}
+    if (-not $pick) {
+        $live = @(Test-ProxyGatewayAddresses $addrs $Proxy 4000)
+        if (-not $live.Count) { return $h }
+        $pick = $live[0].IPAddressToString
+        try {
+            [void][IO.Directory]::CreateDirectory((Split-Path $file))
+            [IO.File]::WriteAllText($file, $pick)
+        } catch {}
+    }
+    $script:GatewayHostCache[$key] = @{ Host = $pick; Time = Get-Date }
+    return $pick
+}
+
 # Адрес прокси для curl (--proxy); логин и пароль отдельно (--proxy-user), не в адресе.
 function Get-ProxyCurlUrl($Proxy) {
-    $h = if ($Proxy.Host -match ':') { "[$($Proxy.Host)]" } else { $Proxy.Host }
+    $gw = Get-ProxyGatewayHost $Proxy
+    $h = if ($gw -match ':') { "[$gw]" } else { $gw }
     $scheme = if ($Proxy.Type -eq 'socks') { 'socks5h' } else { $Proxy.Type }
     return "${scheme}://${h}:$($Proxy.Port)"
 }
@@ -2595,6 +2661,20 @@ function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs) {
     # Без проверенного сеанса логин собран бы с прошлой меткой, а WebRTC отдал бы старый IP.
     if ($summary.ProxyRef -and -not $Plan.ProxySession) {
         throw "личность '$($Plan.Name)' с прокси через учётку запускается только после проверки IP (Resolve-IdentityProxySession)"
+    }
+    # Браузеру — живой адрес шлюза, тот же, через который прошла проверка
+    # (Get-ProxyGatewayHost): сам Firefox из нескольких адресов берёт один.
+    if ($summary.Proxy -and $Plan.UserPrefs) {
+        $gw = Get-ProxyGatewayHost $summary.Proxy
+        if ($gw -ne $summary.Proxy.Host) {
+            $live = $summary.Proxy.PSObject.Copy()
+            $live.Host = $gw
+            $summary.Proxy = $live
+            foreach ($k in 'network.proxy.socks', 'network.proxy.http', 'network.proxy.ssl') {
+                if ($Plan.UserPrefs.Contains($k) -and $Plan.UserPrefs[$k]) { $Plan.UserPrefs[$k] = $gw; $summary.Prefs[$k] = $gw }
+            }
+            $Plan.PrefsJson = ConvertTo-AsciiJson ($summary.Prefs | ConvertTo-Json -Depth 100 -Compress)
+        }
     }
     $arguments = @($BrowserArgs | Where-Object { $_ })
 

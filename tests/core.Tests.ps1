@@ -258,6 +258,34 @@ Describe 'Подпись расширений' {
     }
 }
 
+Describe 'New-CloneDocument (личность из пресета)' {
+    # Схема движка нужна для проверки собранной личности.
+    It 'без базы: железо из пресета, языки и пояс не подменяются' -Skip:(-not $HasEngine) {
+        $ProfilesDir = Join-Path $TestDrive 'identities'
+        $r = New-CloneDocument -FromName '' -Seed 1 -NoGpu -PresetScreen
+        @($r.Errors) -join '; ' | Should BeNullOrEmpty
+        $c = $r.Document['config']
+        $c.Contains('navigator.hardwareConcurrency') | Should Be $true
+        $c.Contains('screen.width') | Should Be $true
+        $c.Contains('timezone') | Should Be $false
+        $c.Contains('locale:all') | Should Be $false
+        @($c.Keys | Where-Object { $_ -like 'webGl:*' }).Count | Should Be 0
+        $r.OsKey | Should Be 'windows'
+    }
+    It 'с базой: язык и пояс из базы, тот же seed — тот же пресет' -Skip:(-not $HasEngine) {
+        $ProfilesDir = Join-Path $TestDrive 'identities'
+        [void](New-TestIdentity 'base-us' (New-BaseDocument))
+        $r = New-CloneDocument -FromName 'base-us' -Seed 1 -NoGpu -PresetScreen
+        @($r.Errors) -join '; ' | Should BeNullOrEmpty
+        $r.Document['config']['timezone'] | Should Be 'America/New_York'
+        $r.Item.Id | Should Be (New-CloneDocument -FromName '' -Seed 1 -NoGpu -PresetScreen).Item.Id
+    }
+    It 'нет такой базы — ошибка' {
+        $ProfilesDir = Join-Path $TestDrive 'identities'
+        (New-CloneDocument -FromName 'nope' -Seed 1).Errors[0] | Should Match 'не найден'
+    }
+}
+
 Describe 'Личности в identities\ (если есть)' {
     $real = @(Get-ChildItem $ProfilesDir -Filter '*.json' -File -ErrorAction SilentlyContinue)
     foreach ($f in $real) {

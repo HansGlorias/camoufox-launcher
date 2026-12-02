@@ -26,7 +26,8 @@
       -Info -Profile x    подробности профиля
       -Validate [-Profile x]  статическая проверка одного или всех профилей
       -Validate -Strict       код 1 также при неполноте или замечаниях статической проверки
-      -Generate -Profile x -From y  клонировать профиль: личность из y, железо из случайного пресета
+      -Generate -Profile x [-From y]  клонировать профиль: личность из y, железо из случайного пресета;
+                          без -From — языки и пояс настоящие с этой машины
       -Presets [-OS os]   пресеты железа: id, экран, ядра, GPU, участвует ли в жребии
       -Edit -Profile x    открыть профиль в блокноте, затем проверить
       -DryRun             напечатать итоговый конфиг и не запускать
@@ -51,7 +52,8 @@
       ublock    (true)  uBlock Origin в профиле
 
     Для -Generate:
-      -From <имя>         базовый профиль (регион/язык/GPU/таблицы берутся из него)
+      -From <имя>         базовый профиль (регион/язык/GPU/таблицы берутся из него);
+                          без него — пустая база (первая личность без генератора)
       -OS <windows|macos|linux>  ОС пресета (по умолчанию — ОС базы)
       -Seed <N>           seed жеребьёвки (0 — случайный)
       -Cores <N[,N]>      жребий только среди пресетов с таким числом ядер
@@ -917,7 +919,7 @@ if ($Generate) {
     }
     if ($result.Errors.Count) { Fail ($result.Errors -join "`n") }
     $result.Warnings | ForEach-Object { Warn $_ }
-    Write-Host "создан профиль '$($result.Name)' (ОС $($result.OsKey), железо из пресета $($result.PresetId)) из '$From'"
+    Write-Host "создан профиль '$($result.Name)' (ОС $($result.OsKey), железо из пресета $($result.PresetId)) $(if ($From) { "из '$From'" } else { 'без базы' })"
     Show-ProfileInfo (Join-Path $ProfilesDir ($result.Name + '.json'))
     return
 }

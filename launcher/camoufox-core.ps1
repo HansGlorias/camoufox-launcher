@@ -1941,18 +1941,22 @@ function New-CloneDocument {
     $warnings = [System.Collections.Generic.List[string]]::new()
     $r = [pscustomobject]@{ Errors = @(); Warnings = $warnings; OsKey = $null; Document = $null; Item = $null; Pool = 0; Problems = $null; Display = $null }
 
-    if (-not $FromName) { $r.Errors = @('укажите базовый профиль'); return $r }
-    if (!(Test-ProfileName $FromName)) { $r.Errors = @("недопустимое имя базы: '$FromName'"); return $r }
-
-    $fromPath = Join-Path $ProfilesDir ($FromName + '.json')
-    if (-not (Test-Path $fromPath)) { $r.Errors = @("базовый профиль не найден: $fromPath"); return $r }
+    # Без базы (первая личность, генератора нет) — пустая личность: железо из
+    # пресета, языки и пояс настоящие с этой машины.
+    if ($FromName -and !(Test-ProfileName $FromName)) { $r.Errors = @("недопустимое имя базы: '$FromName'"); return $r }
     if ($NewName) {
         $newPath = Join-Path $ProfilesDir ($NewName + '.json')
         if ((Test-Path $newPath) -and -not $Force) { $r.Errors = @("профиль '$NewName' уже существует (используйте -Force)"); return $r }
     }
 
-    try { $base = Read-ProfileDocument $fromPath }
-    catch { $r.Errors = @("профиль '$FromName' не читается: " + $_.Exception.Message); return $r }
+    if ($FromName) {
+        $fromPath = Join-Path $ProfilesDir ($FromName + '.json')
+        if (-not (Test-Path $fromPath)) { $r.Errors = @("базовый профиль не найден: $fromPath"); return $r }
+        try { $base = Read-ProfileDocument $fromPath }
+        catch { $r.Errors = @("профиль '$FromName' не читается: " + $_.Exception.Message); return $r }
+    } else {
+        $base = [ordered]@{ config = [ordered]@{} }
+    }
     if ($base -isnot [System.Collections.IDictionary]) { $r.Errors = @("профиль '$FromName' не является JSON-объектом"); return $r }
     if ($base['config'] -isnot [System.Collections.IDictionary]) { $r.Errors = @("у профиля '$FromName' нет объекта 'config'"); return $r }
 
@@ -2006,7 +2010,9 @@ function New-CloneDocument {
     $r.Item = $item
     $preset = $item.Preset
 
-    if (@($base['config'].Keys).Count -eq 0) {
+    if (-not $FromName) {
+        $warnings.Add('без базы: языки, часовой пояс и регион будут настоящие с этой машины')
+    } elseif (@($base['config'].Keys).Count -eq 0) {
         $warnings.Add("база '$FromName' без личности: генерирую только железо")
     }
 

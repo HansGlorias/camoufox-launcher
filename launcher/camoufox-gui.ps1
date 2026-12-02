@@ -1128,6 +1128,7 @@ $script:GenReady    = $false
 $script:GenNameAuto = ''      # имя, которое окно предложило само (пока его не правили)
 $script:GenResult   = $null
 $script:GenBaseOs   = 'windows'
+$GenNoBase = ':none'   # тег пункта «без базы» (имя личности таким быть не может)
 $script:GenForced   = ''      # пресет, выбранный в разделе «Пресеты» (может быть вне фильтра и исключённым)
 $script:GenGpuDefaultFor = '' # для какой базы уже выставлена галочка «не подменять GPU»
 
@@ -1160,13 +1161,28 @@ function Update-GenBases([string]$Select) {
         $note = if ($s.Errors.Count) { ' · с ошибками' } elseif ($s.OS -ne 'хост') { " · $($s.OS)" } else { '' }
         @{ Text = ("$($s.Name)  ·  $($s.LangTag) · $($s.TimeZone)$note"); Tag = $s.Name }
     })
-    if (-not $Select -and $items.Count) { $Select = $items[0].Tag }
+    # Без базы — первая личность или личность «как эта машина» с железом из пресета.
+    $items += @{ Text = 'без базы · языки и пояс этой машины'; Tag = $GenNoBase
+                 Tip = 'Пустая личность: железо из пресета, языки, часовой пояс и регион — настоящие с этой машины' }
+    if (-not $Select) { $Select = $items[0].Tag }
     Set-ComboItems $ui.GenBase $items $Select
     Update-GenBaseOs
 }
 
+# Имя базы из списка; '' — «без базы».
+function Get-GenBaseName {
+    $tag = Get-ComboTag $script:Ui.GenBase
+    if ($tag -ceq $GenNoBase) { return '' }
+    return $tag
+}
+
 function Update-GenBaseOs {
-    $name = Get-ComboTag $script:Ui.GenBase
+    $name = Get-GenBaseName
+    if (-not $name -and $script:GenGpuDefaultFor -cne $GenNoBase) {
+        # Без базы видеокарту по умолчанию не подменяем: личность «как эта машина».
+        $script:GenGpuDefaultFor = $GenNoBase
+        $script:Ui.GenNoGpu.IsChecked = $true
+    }
     $s = @($script:Summaries | Where-Object { $_.Name -ceq $name }) | Select-Object -First 1
     $os = $null
     if ($s -and $s.Readable) { $os = Get-OsKey ([string]$s.Config['navigator.platform']) }
@@ -1234,7 +1250,7 @@ function Update-GenPresets {
     $ui.GenPoolText.Text = if (Get-ComboTag $ui.GenPreset) { "Выбран конкретный пресет: seed не участвует. Пресетов $os всего $total$note." }
                            else { "Жребий среди $($pool.Count) из $total пресетов $os$note." }
     # Блок WebGL базы (строки и таблицы лимитов) переносится как есть, если ОС не меняется.
-    $baseName = Get-ComboTag $ui.GenBase
+    $baseName = Get-GenBaseName
     $base = @($script:Summaries | Where-Object { $_.Name -ceq $baseName }) | Select-Object -First 1
     $osTag = Get-ComboTag $ui.GenOs
     if ($base -and $base.Readable -and ($base.Config['webGl:renderer'] -or $base.Config['webGl:vendor']) -and (-not $osTag -or $osTag -eq $script:GenBaseOs)) {
@@ -1257,7 +1273,7 @@ function Get-GenSuggestedName([string]$Base) {
 function Update-GenName {
     $ui = $script:Ui
     if ($ui.GenName.Text -ceq $script:GenNameAuto) {
-        $suggested = Get-GenSuggestedName (Get-ComboTag $ui.GenBase)
+        $suggested = Get-GenSuggestedName (Get-GenBaseName)
         $script:GenNameAuto = $suggested
         $prev = $script:GenLoading; $script:GenLoading = $true
         try { $ui.GenName.Text = $suggested } finally { $script:GenLoading = $prev }
@@ -1368,7 +1384,8 @@ function Show-GenPreview($Built) {
 
     # Что меняется относительно базы.
     $base = $null
-    try { $base = Read-ProfileDocument (Get-IdentityPath (Get-ComboTag $ui.GenBase)) } catch { }
+    $baseName = Get-GenBaseName
+    if ($baseName) { try { $base = Read-ProfileDocument (Get-IdentityPath $baseName) } catch { } }
     $old = if ($base -and $base['config'] -is [System.Collections.IDictionary]) { $base['config'] } else { [ordered]@{} }
     $changes = @(); $same = 0
     foreach ($key in $config.Keys) {
@@ -1382,10 +1399,13 @@ function Show-GenPreview($Built) {
         if (-not $config.Contains($key)) { $changes += New-ChangeRow $key ('убран: ' + (Format-Short $key $old[$key])) 'WarnBrush' }
     }
     $prefs = if ($Built.Document['prefs']) { $Built.Document['prefs'].Count } else { 0 }
-    $baseName = Get-ComboTag $ui.GenBase
-    $changes += New-Text "Без изменений из «$baseName»: $same ключей config, prefs: $prefs." 'DimBrush' 12
-    if (@($changes).Count -eq 1) { $changes = @((New-Text 'Железо совпадает с базой: ключи config не меняются.' 'DimBrush' 12.5)) + $changes }
-    [void]$panel.Children.Add((New-Card "Что изменится относительно «$baseName»" $changes))
+    if ($baseName) {
+        $changes += New-Text "Без изменений из «$baseName»: $same ключей config, prefs: $prefs." 'DimBrush' 12
+        if (@($changes).Count -eq 1) { $changes = @((New-Text 'Железо совпадает с базой: ключи config не меняются.' 'DimBrush' 12.5)) + $changes }
+    } else {
+        $changes += New-Text 'Остальное (языки, часовой пояс, регион, шрифты) браузер возьмёт настоящее с этой машины.' 'DimBrush' 12
+    }
+    [void]$panel.Children.Add((New-Card $(if ($baseName) { "Что изменится относительно «$baseName»" } else { 'Что подменяется (без базы)' }) $changes))
 
     $notes = @($Built.Warnings) + @($Built.Problems.Warnings)
     if ($notes.Count) { [void]$panel.Children.Add((New-Card "Замечания · $($notes.Count)" @($notes | ForEach-Object { "· $_" }) 'warn')) }
@@ -1408,7 +1428,7 @@ function Update-GenPreview {
         $built = [pscustomobject]@{ Errors = @($seedError); Warnings = @(); Item = $null; Document = $null; Problems = $null; Pool = 0; OsKey = $null }
     } else {
         $osTag = Get-ComboTag $ui.GenOs
-        $built = New-CloneDocument -FromName (Get-ComboTag $ui.GenBase) -OsOverride $osTag -Seed $seed -Filter (Get-GenFilter) `
+        $built = New-CloneDocument -FromName (Get-GenBaseName) -OsOverride $osTag -Seed $seed -Filter (Get-GenFilter) `
             -PresetId $presetId -NoGpu:([bool]$ui.GenNoGpu.IsChecked) -PresetScreen:(-not $ui.GenRealScreen.IsChecked)
     }
     $script:GenResult = $built
@@ -1457,7 +1477,7 @@ function Invoke-GenCreate {
     Update-GenPreview
     if (-not $ui.GenCreate.IsEnabled) { return }
     $name = $ui.GenName.Text.Trim()
-    $base = Get-ComboTag $ui.GenBase
+    $base = Get-GenBaseName
     $presetId = Get-ComboTag $ui.GenPreset
     $seed = 0
     if (-not $presetId) { $seed = [int]$ui.GenSeed.Text.Trim() }
@@ -1473,7 +1493,7 @@ function Invoke-GenCreate {
     Import-Summaries $name
     $note = if ($result.Warnings.Count) { " · замечаний: $($result.Warnings.Count)" } else { '' }
     $how = if ($presetId) { "пресет $($result.PresetId)" } else { "пресет $($result.PresetId), seed $seed" }
-    Set-Status "Создана «$name»: база «$base», ОС $($result.OsKey), $how$note" $(if ($result.Warnings.Count) { 'warn' } else { 'ok' })
+    Set-Status "Создана «$name»: $(if ($base) { "база «$base»" } else { 'без базы' }), ОС $($result.OsKey), $how$note" $(if ($result.Warnings.Count) { 'warn' } else { 'ok' })
 }
 
 function Open-Generator([string]$Base, [string]$Os, [string]$PresetId) {

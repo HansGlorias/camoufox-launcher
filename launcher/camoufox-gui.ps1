@@ -2476,8 +2476,19 @@ function Start-RuntimeInstall {
     }
 }
 
+function Start-GeoipUpdate {
+    if (Start-BackgroundTask 'runtime' 'runtime' @{ args = @('-UpdateGeoip') } 'Complete-RuntimeInstall' @{ geoip = $true; Title = 'Обновление GeoIP' }) {
+        Set-Status 'Качаю базу GeoIP (~120 МБ)…'
+    }
+    if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
+}
+
 function Complete-RuntimeInstall($Result, $Context) {
-    if ($Result['ok']) { Set-Status 'Генератор установлен' 'ok' }
+    if ($Context -and $Context['geoip']) {
+        if ($Result['ok']) { Set-Status 'База GeoIP обновлена' 'ok' }
+        else { Set-Status "База GeoIP не обновлена: $($Result['error'])" 'err' }
+    }
+    elseif ($Result['ok']) { Set-Status 'Генератор установлен' 'ok' }
     else { Set-Status "Генератор не установлен: $($Result['error'])" 'err' }
     if ($script:Ui.PageGenerate.Visibility -eq 'Visible') { Show-CamouPanel; Update-GenCreateState }
     if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
@@ -2627,12 +2638,29 @@ function Show-EnginePage {
         $rows += @{ K = 'Python'; V = $(if ($info) { $info.python } else { 'есть' }) }
         $rows += @{ K = 'camoucore'; V = $(if ($info) { $info.camoucore } else { Get-RuntimeCamoucoreVersion }) }
         $rows += @{ K = 'Папка'; V = (Join-Path $Root 'runtime') }
+        # База GeoIP сама не обновляется (иначе camoucore качал бы 120 МБ посреди
+        # проверки прокси) — дата и кнопка здесь.
+        $mmdb = @(Get-ChildItem (Join-Path $Root 'runtime\data\geoip\mmdb') -Filter '*.mmdb' -File -ErrorAction SilentlyContinue |
+            Sort-Object LastWriteTime | Select-Object -Last 1)
+        $rows += @{ K = 'База GeoIP'; V = $(if ($mmdb.Count) {
+            $age = [int]((Get-Date) - $mmdb[0].LastWriteTime).TotalDays
+            '{0:yyyy-MM-dd} ({1} дн.){2}' -f $mmdb[0].LastWriteTime, $age, $(if ($age -gt 60) { ' — стоит обновить' } else { '' })
+        } else { 'нет (скачается при первой проверке прокси)' }) }
     } else { $rows += 'Не установлен: нужен для «Новая личность → По прокси» и «Проверить прокси» (страна, пояс).' }
     $running = Test-TaskRunning 'runtime'
     if ($running) { $rows += New-Text (Get-TaskLastLine 'runtime') 'DimBrush' 12 }
-    $b = New-Button $(if ($running) { 'Ставится…' } elseif (Test-RuntimeReady) { 'Проверить и достроить' } else { 'Установить' }) ([string][char]0xE896) { Start-RuntimeInstall } $null
-    $b.IsEnabled = -not $running; $b.HorizontalAlignment = 'Left'; $b.Margin = '0,8,0,0'
-    $rows += $b
+    $btns = New-Object System.Windows.Controls.WrapPanel
+    $btns.Margin = '0,8,0,0'
+    $b = New-Button $(if ($running) { 'Идёт…' } elseif (Test-RuntimeReady) { 'Проверить и достроить' } else { 'Установить' }) ([string][char]0xE896) { Start-RuntimeInstall } $null
+    $b.IsEnabled = -not $running; $b.Margin = '0,0,8,0'
+    [void]$btns.Children.Add($b)
+    if (Test-RuntimeReady) {
+        $g = New-Button 'Обновить GeoIP' ([string][char]0xE72C) { Start-GeoipUpdate } $null
+        $g.ToolTip = 'Перекачать базу «страна и пояс по IP» (~120 МБ)'
+        $g.IsEnabled = -not $running
+        [void]$btns.Children.Add($g)
+    }
+    $rows += $btns
     [void]$panel.Children.Add((New-Card '' $rows $(if (Test-RuntimeReady) { '' } else { 'warn' })))
 }
 

@@ -1,0 +1,26 @@
+# Тесты ядра лаунчера (tests\core.Tests.ps1) на каждый пуш и пулреквест.
+# Windows PowerShell 5.1 и встроенный Pester 3.4 — как у пользователя. Движка
+# в Actions нет: тесты, которым он нужен, пропускаются сами.
+#
+# В шагах run — только ASCII (см. release-exe.yml).
+name: Тесты
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  pester:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Pester
+        shell: powershell
+        run: |
+          $PSVersionTable.PSVersion.ToString()
+          .\tests\run-tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw "failed tests: $LASTEXITCODE" }

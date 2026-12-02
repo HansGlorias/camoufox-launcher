@@ -12,6 +12,8 @@
                 "preset": true | {...} | null,
                 "screen": {"width": 1920, "height": 1080} | null}   экран монитора, CSS px
                -> {"config": {...}, "prefs": {...}, "warnings": [...], "info": {...}}
+    geoip-update {} -> перекачать базу GeoIP (сам camoucore больше не качает её
+               посреди проверки прокси, см. _redirect_geoip)
 
 Ответ — JSON в stdout (UTF-8). Ошибка — текст в stderr и код 1.
 
@@ -35,18 +37,51 @@ GEOIP_DIR = RUNTIME / 'data' / 'geoip'
 
 
 def _redirect_geoip() -> None:
-    """База GeoIP — в runtime\\data\\geoip (одна на VM и хост), а не в профиль пользователя."""
+    """База GeoIP — в runtime\\data\\geoip (одна на VM и хост), а не в профиль пользователя.
+
+    camoucore сам перекачивает базу (~120 МБ), если она собрана больше 8 дней
+    назад и не проверялась сутки, — прямо внутри get_geolocation(). На медленной
+    сети это минуты ожидания раз в сутки посреди «Проверить прокси» или
+    генерации. Поэтому есть база — берём её как есть; обновление — отдельной
+    командой geoip-update. Нет базы — camoucore качает её, как раньше.
+    """
     import camoucore.geolocation as geo
 
     geo.GEOIP_DIR = GEOIP_DIR
     geo.MMDB_DIR = GEOIP_DIR / 'mmdb'
     geo.GEOIP_CONFIG = GEOIP_DIR / 'config.yml'
+    geo.needs_update = lambda config=None: False
+
+
+def _geoip_age_days():
+    """Возраст данных базы GeoIP в днях (по её метаданным) или None."""
+    import camoucore.geolocation as geo
+
+    try:
+        return geo._build_age_days(geo.get_mmdb_path('ipv4', geo.load_geoip_config()))
+    except Exception:
+        return None
+
+
+def cmd_geoip_update(req: dict) -> dict:
+    """Перекачать базу GeoIP (то, что camoucore делал сам раз в неделю)."""
+    import camoucore.geolocation as geo
+
+    _redirect_geoip()
+    before = _geoip_age_days()
+    geo.download_mmdb()
+    after = _geoip_age_days()
+    return {'before_days': before, 'after_days': after}
 
 
 # Предупреждения camoucore, которые для лаунчера значат другое или ничего.
 _WARNING_TEXTS = (
     # Отпечаток рисует тот же fpgen, только с условием страны.
     ('Passing your own fingerprint', None),
+    # Без прокси (только страна) пояс ставим сами — от типичного пользователя страны.
+    ('Please use the `geoip` parameter',
+     'без прокси пояс взят у типичного пользователя страны, координат нет: '
+     'когда появится прокси, «Проверить прокси» впишет пояс и координаты по его адресу'),
     ('Canvas and WebGL readback return random data',
      'canvas и WebGL отдают шум, как в LibreWolf: личность заявляет другую видеокарту, '
      'чем та, на которой рисует эта машина (VM, программная отрисовка или другая ОС). '
@@ -85,6 +120,7 @@ def cmd_geo(req: dict) -> dict:
         'accuracy': g.accuracy,
         'locale': loc.as_string,
         'config': g.as_config(),
+        'dbAgeDays': _geoip_age_days(),
     }
 
 
@@ -166,6 +202,10 @@ def cmd_generate(req: dict) -> dict:
     config.pop('addons', None)
     prefs = dict(opts.get('firefox_user_prefs') or {})
     notes = _warning_texts(caught)
+    age = _geoip_age_days() if ip else None
+    if age is not None and age > 60:
+        notes.append(f'база GeoIP собрана {int(age)} дн. назад: страна и пояс по IP могут быть устаревшими '
+                     '(обновить: install-runtime.cmd -UpdateGeoip)')
 
     # Ключи, которых нет в схеме этого движка (properties.json рядом с exe),
     # браузер всё равно не прочтёт: убираем и говорим об этом.
@@ -198,7 +238,7 @@ def _all_default_addons():
     return list(DefaultAddons)
 
 
-COMMANDS = {'geo': cmd_geo, 'generate': cmd_generate}
+COMMANDS = {'geo': cmd_geo, 'generate': cmd_generate, 'geoip-update': cmd_geoip_update}
 
 
 def main() -> int:

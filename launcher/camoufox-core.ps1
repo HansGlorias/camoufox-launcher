@@ -453,9 +453,13 @@ function New-GeneratedIdentity {
     $doc['prefs'] = $prefs
     $doc['config'] = $config
     $saved = Save-IdentityText $Name (ConvertTo-IdentityText $doc)
+    $notes = @($gen['warnings'])
+    if ($display -and $vmGpu) {
+        $notes += "экран личности взят с монитора VM ($($display.Text)): в VirtualBox это размер окна VM. Если такого разрешения не бывает у живых мониторов, зафиксируйте разрешение VM и пересоздайте личность или нажмите «Экран по монитору»"
+    }
     return [pscustomobject]@{
         Name = $Name; Saved = $saved.Saved; Summary = $saved.Summary
-        Warnings = @($gen['warnings']); Ip = $(if ($exit) { $exit.Ip }); Country = $Country; Info = $gen['info']
+        Warnings = $notes; Ip = $(if ($exit) { $exit.Ip }); Country = $Country; Info = $gen['info']
     }
 }
 
@@ -503,9 +507,12 @@ $IdentitySwitches = [ordered]@{
         Default = $false; Title = 'Выключить WebRTC'
         Hint = 'WebRTC выключен всегда, даже с прокси. Без прокси он и так выключен. Ломает звонки в браузере, а у обычного Firefox WebRTC включён.'
     }
+    # Включено по умолчанию: наши правки движка (engine-overrides\overrides.json,
+    # set browser.startup.page = 3) и так восстанавливают сеанс у всех личностей.
+    # Выключенный переключатель пишет в user.js 0 — пустая страница, как у стокового Camoufox.
     restoreSession = @{
-        Default = $false; Title = 'Открывать вкладки прошлого сеанса'
-        Hint = 'При запуске браузер восстанавливает вкладки, открытые при прошлом закрытии (browser.startup.page = 3).'
+        Default = $true; Title = 'Открывать вкладки прошлого сеанса'
+        Hint = 'При запуске браузер восстанавливает вкладки, открытые при прошлом закрытии (browser.startup.page = 3). Выключено — открывается пустая страница.'
     }
     ublock = @{
         Default = $true; Title = 'uBlock Origin'
@@ -850,6 +857,11 @@ function Set-ManagedUserPrefs([string]$ProfileDir, $Prefs) {
         $old = @([regex]::Matches($m.Value, 'user_pref\("([^"]+)"') | ForEach-Object { $_.Groups[1].Value })
         $text = $text.Remove($m.Index, $m.Length)
     }
+    # Те же ключи вне блока (старые лаунчеры писали intl.accept_languages
+    # отдельной строкой) убираются: значение одно — из блока.
+    $text = (@($text -split "`r?`n" | Where-Object {
+        -not ($_ -match '^\s*user_pref\("([^"]+)"' -and $Prefs.Contains($Matches[1]))
+    }) -join "`r`n")
     $lines = @($UserJsBegin) + @($Prefs.Keys | ForEach-Object { ConvertTo-UserPrefLine $_ $Prefs[$_] }) + @($UserJsEnd)
     $text = $text.TrimEnd() + $(if ($text.Trim()) { "`r`n" } else { '' }) + ($lines -join "`r`n") + "`r`n"
     [IO.File]::WriteAllText($userJs, $text, (New-Object Text.UTF8Encoding($false)))
@@ -1254,6 +1266,12 @@ function Get-ProfileSummary([string]$Path) {
                 $problems.Warnings = @($problems.Warnings) + "${shown}: развёрнутое окно окажется больше экрана, это видно странице. Экран должен совпадать с монитором машины, где живёт личность"
             } elseif ($w -gt $display.Width -or $h -gt $display.Height) {
                 $problems.Warnings = @($problems.Warnings) + "${shown}: окно личности не поместится на монитор. Экран должен совпадать с монитором машины, где живёт личность"
+            }
+            # В VirtualBox разрешение гостя по умолчанию следует за размером окна VM
+            # (1920 × 984 и т.п.) — подгонять под него личность значит дать ей
+            # экран, которого у людей не бывает.
+            if ($vmGpu -and ($w -ne $display.Width -or $h -ne $display.Height)) {
+                $problems.Warnings[-1] += '. В VM разрешение меняется вместе с окном VirtualBox: сначала зафиксируйте его (полный экран или «Вид» → снять «Автоподстройку размера экрана гостевой ОС»), потом подгоняйте личность'
             }
         }
         $summary.Errors    = $problems.Errors
@@ -1716,8 +1734,11 @@ function Update-ConfigBrowserVersion($Config) {
 # per-monitor DPI, чтобы ответ не зависел от того, знает ли процесс (консоль
 # или WPF-окно) о масштабе. $null, если узнать не удалось. Кэшируется.
 $script:DisplayScreen = $null
+$script:DisplayScreenAt = [datetime]::MinValue
 function Get-DisplayScreen {
-    if ($script:DisplayScreen) { return $script:DisplayScreen }
+    # Кэш на 30 с: окно лаунчера живёт долго, а разрешение может смениться
+    # (в VM — вместе с размером окна VirtualBox).
+    if ($script:DisplayScreen -and ((Get-Date) - $script:DisplayScreenAt).TotalSeconds -lt 30) { return $script:DisplayScreen }
     if (-not ('CamoufoxDisplay' -as [type])) {
         # Имя типа не меняется между версиями: Add-Type живёт до конца процесса.
         try {
@@ -1769,6 +1790,7 @@ public static class CamoufoxDisplay {
         Scale = [Math]::Round($scale, 4)
         Text = '{0} × {1}' -f (& $css $raw[0]), (& $css $raw[1])
     }
+    $script:DisplayScreenAt = Get-Date
     return $script:DisplayScreen
 }
 
@@ -2394,7 +2416,12 @@ function Get-LaunchPlan([string]$Path) {
         # Переключатели — в тот же блок: выключенный переключатель лаунчер
         # из user.js и prefs.js вычищает, браузер возвращается к своему значению.
         if ($sw['noWebRtc']) { $plan.UserPrefs['media.peerconnection.enabled'] = $false }
-        if ($sw['restoreSession']) { $plan.UserPrefs['browser.startup.page'] = 3 }
+        $plan.UserPrefs['browser.startup.page'] = $(if ($sw['restoreSession']) { 3 } else { 0 })
+        # Языки — тоже в блок лаунчера: раньше строка писалась в user.js один раз
+        # при создании профиля и после правки языков личности оставалась старой.
+        if ($summary.Prefs['intl.accept_languages']) {
+            $plan.UserPrefs['intl.accept_languages'] = (($summary.Prefs['intl.accept_languages'] -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ', '
+        }
         foreach ($k in $plan.UserPrefs.Keys) { $summary.Prefs[$k] = $plan.UserPrefs[$k] }
         if ($summary.Proxy -and $summary.Proxy.Username) {
             $plan.ProxyAddon = Get-ProxyAddonDir $summary.Name
@@ -2426,7 +2453,12 @@ function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs) {
     if ($summary.Errors.Count) { throw ("профиль '{0}': {1}" -f $Plan.Name, ($summary.Errors -join "`n")) }
     if (-not (Test-Path $ExePath)) { throw "camoufox.exe не найден: $ExePath (поставьте движок install-engine.cmd или укажите путь через -Exe)" }
     $exe = (Resolve-Path $ExePath).Path
-    $prefs = $Plan.Prefs
+    # Профиль уже открыт (ярлык или командная строка по запущенной личности):
+    # Firefox с -no-remote ответил бы окном «уже запущен», а лаунчер до этого
+    # успел бы переписать user.js, prefs.js и расширения под работающим браузером.
+    if ($summary.BrowserDataDir -and (Test-BrowserProfileInUse $summary.BrowserDataDir)) {
+        throw "браузер с личностью '$($Plan.Name)' уже открыт"
+    }
     $arguments = @($BrowserArgs | Where-Object { $_ })
 
     if ($summary.BrowserProfileArgs.Count) {
@@ -2437,18 +2469,8 @@ function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs) {
             [void][IO.Directory]::CreateDirectory($summary.BrowserDataDir)
             $off = @(foreach ($k in $SwitchAddonIds.Keys) { if (-not $summary.Switches[$k]) { $SwitchAddonIds[$k] } })
             Install-ProfileAddons $summary.BrowserDataDir $off
-            $userJs = Join-Path $summary.BrowserDataDir 'user.js'
-            if ($prefs['intl.accept_languages'] -and ![IO.File]::Exists($userJs)) {
-                # В Firefox 158 navigator.languages читает пользовательскую ветку prefs.
-                $languages = (($prefs['intl.accept_languages'] -split ',') | ForEach-Object { $_.Trim() }) -join ', '
-                $value = ConvertTo-Json $languages -Compress
-                $tmp = Join-Path $summary.BrowserDataDir ('.user-' + [guid]::NewGuid())
-                try {
-                    [IO.File]::WriteAllText($tmp, "user_pref(`"intl.accept_languages`", $value);`r`n")
-                    try { [IO.File]::Move($tmp,$userJs) }
-                    catch [IO.IOException] { if (![IO.File]::Exists($userJs)) { throw } }
-                } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
-            }
+            # В Firefox 158 navigator.languages читает пользовательскую ветку prefs:
+            # intl.accept_languages идёт в user.js вместе с прокси (Get-LaunchPlan).
             if ($Plan.UserPrefs) { Set-ManagedUserPrefs $summary.BrowserDataDir $Plan.UserPrefs }
         }
         if ($Plan.ProxyAddon) { [void](Install-ProxyAddon $Plan.Name $summary.Proxy) }

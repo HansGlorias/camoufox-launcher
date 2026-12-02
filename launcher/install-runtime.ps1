@@ -8,6 +8,8 @@
       install-runtime.cmd -Check     что стоит, ничего не качать
       install-runtime.cmd -Force     переставить Python и пакеты заново
                                      (скачанное из runtime\cache берётся повторно)
+      install-runtime.cmd -UpdateGeoip  перекачать базу GeoIP (~120 МБ). Сама она
+                                     больше не обновляется посреди проверки прокси
 
     runtime\ лежит рядом с лаунчером (на Z:, общей папке VirtualBox), поэтому
     виртуалка и хост пользуются одной копией и качают всё один раз. В git не хранится.
@@ -16,7 +18,8 @@
                                   (SHA512 пакета сверяется с каталогом nuget.org)
       runtime\cache\              скачанный пакет Python и колёса pip — переустановка
                                   без интернета
-      runtime\data\geoip\         база GeoIP (daijro/geoip-all-in-one), обновляет генератор
+      runtime\data\geoip\         база GeoIP (daijro/geoip-all-in-one): качается при первой
+                                  проверке прокси, обновляется -UpdateGeoip
       runtime\runtime.json        что и когда поставлено
 
     Модель fpgen (scrapfly) ставит сам camoucore при первом запуске генератора,
@@ -26,6 +29,7 @@
 param(
     [switch]$Check,
     [switch]$Force,
+    [switch]$UpdateGeoip,
     [string]$PythonVersion = '3.14.10',
     [string]$CamoucoreVersion = '0.6.3'
 )
@@ -151,8 +155,21 @@ try {
     if ($Check) {
         Say "Python:    $(if ($state.Python) { "$($state.Python) ($PythonDir)" } else { 'нет' })"
         Say "camoucore: $(if ($state.Camoucore) { $state.Camoucore } else { 'нет' })"
+        $mmdb = @(Get-ChildItem (Join-Path $RuntimeDir 'data\geoip\mmdb') -Filter '*.mmdb' -File -ErrorAction SilentlyContinue)
+        Say "GeoIP:     $(if ($mmdb.Count) { 'скачана {0:yyyy-MM-dd}' -f ($mmdb | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime } else { 'нет (скачается при первой проверке прокси)' })"
         if (Test-Path $StampFile) { Say (Get-Content $StampFile -Raw -Encoding UTF8) 'DarkGray' }
         exit $(if ($state.Python -and $state.Camoucore) { 0 } else { 1 })
+    }
+    if ($UpdateGeoip) {
+        if (-not $state.Camoucore) { throw 'генератор не установлен: сначала install-runtime.cmd' }
+        Say 'Качаю базу GeoIP...'
+        $env:PYTHONNOUSERSITE = '1'
+        $ErrorActionPreference = 'Continue'
+        $out = '{}' | & $PythonExe -I (Join-Path $PSScriptRoot 'camoucore_bridge.py') 'geoip-update' 2>&1 | ForEach-Object { "$_" }
+        if ($LASTEXITCODE -ne 0) { throw "geoip-update: $(@($out)[-1])" }
+        $r = (@($out)[-1]) | ConvertFrom-Json
+        Say ('База GeoIP обновлена: данные были {0} дн., стали {1} дн.' -f [int]$r.before_days, [int]$r.after_days) 'Green'
+        exit 0
     }
     [void][IO.Directory]::CreateDirectory($RuntimeDir)
     if ($Force -or -not $state.Python -or $state.Python -ne $PythonVersion) { Install-PortablePython }

@@ -37,11 +37,17 @@
       -CheckUpdate        есть ли новая версия лаунчера на GitHub
       -Update             поставить её поверх этой папки (личности, движок, генератор не трогаются)
       -Backup [-BackupPath x.zip]  zip с identities\ и своими пресетами (по умолчанию — в Документы)
+      -CheckProxy -Profile x [-ApplyProxy]  адрес выхода прокси, страна, пояс и что в личности
+                          не сходится; -ApplyProxy вписывает пояс, координаты и WebRTC (как в окне)
+      -New -Profile x -Proxy socks5://логин:пароль@host:port [-Country XX] [-Locale ru-RU,ru] [-OS os]
+                          новая личность через camoucore под страну выхода прокси (нужен
+                          install-runtime.cmd); без -Proxy — под -Country; -PresetScreen — экран
+                          от генератора, а не монитор; -Force — перезаписать
 
     Переключатели личности ("switches" в её JSON, в окне — карточка «Переключатели»):
       realMedia (false) настоящие микрофон и камера вместо подменённых
       noWebRtc  (false) WebRTC выключен даже с прокси
-      restoreSession (false) открывать вкладки прошлого сеанса
+      restoreSession (true) открывать вкладки прошлого сеанса (false — пустая страница)
       ublock    (true)  uBlock Origin в профиле
 
     Для -Generate:
@@ -98,6 +104,12 @@ param(
     [switch]$Update,
     [switch]$Backup,
     [string]$BackupPath,
+    [switch]$CheckProxy,
+    [switch]$ApplyProxy,
+    [switch]$New,
+    [string]$Proxy,
+    [string]$Country,
+    [string]$Locale,
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$BrowserArgs
 )
 
@@ -710,12 +722,14 @@ Initialize-CamoufoxEngine $Exe
 if (-not $Exe) { $engineProblem = Get-EngineProblem; if ($engineProblem) { Warn $engineProblem } }
 
 if ($Strict -and (!$Validate -or $List)) { Fail 'используйте -Strict только с -Validate' }
+if ($ApplyProxy -and !$CheckProxy) { Fail 'используйте -ApplyProxy только с -CheckProxy' }
+if (($Proxy -or $Country -or $Locale) -and !$New) { Fail '-Proxy, -Country и -Locale — только для -New' }
 
 if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое имя профиля: '$Profile'" }
 
 # Порядок ниже фиксирован; при нескольких режимах честно предупреждаем, какой
 # из них выполнится, вместо молчаливого выбора.
-$modeNames = 'List', 'Presets', 'Validate', 'Generate', 'Edit', 'Info', 'Menu'
+$modeNames = 'List', 'Presets', 'Validate', 'CheckProxy', 'New', 'Generate', 'Edit', 'Info', 'Menu'
 $given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
 if ($given.Count -gt 1) {
     Warn ("указано несколько режимов (" + ($given -join ', ') + "): выполняется " + $given[0])
@@ -819,6 +833,65 @@ if ($CheckUpdate -or $Update) {
 if ($Backup) {
     try { $r = Backup-Identities $BackupPath } catch { Fail $_.Exception.Message }
     Write-Host ('Бэкап: {0} ({1} файлов, {2:N0} КБ). Профили браузера в него не входят.' -f $r.Path, $r.Count, ($r.Size / 1KB)) -ForegroundColor Green
+    return
+}
+
+if ($CheckProxy) {
+    if (-not $Profile) { Fail 'укажите -Profile <имя> (личность с прокси)' }
+    if (-not (Test-Path -LiteralPath (Get-IdentityPath $Profile))) { Fail "личность не найдена: $(Get-IdentityPath $Profile)" }
+    if (-not $Json) { Write-Host "проверяю прокси '$Profile'..." -ForegroundColor DarkGray }
+    try { $check = Test-IdentityProxy $Profile } catch { Fail $_.Exception.Message }
+    $applied = $false
+    if ($ApplyProxy -and $check.Diff.Count) {
+        $saved = Set-IdentityFromProxyCheck $Profile $check
+        if (-not $saved.Saved) { Fail ('не записано: ' + ($saved.Summary.Errors -join '; ')) }
+        $applied = $true
+    }
+    if ($Json) {
+        [pscustomobject]@{
+            Profile = $Profile; Proxy = $check.Proxy; Ip = $check.Ip; Ms = $check.Ms
+            Country = $(if ($check.Geo) { $check.Geo['country'] }); TimeZone = $(if ($check.Geo) { $check.Geo['timezone'] })
+            GeoError = $check.GeoError; Diff = @($check.Diff); Applied = $applied
+        } | ConvertTo-Json -Depth 4
+        return
+    }
+    $where = if ($check.Geo) { "$($check.Geo['country']), $($check.Geo['timezone'])" } else { "страна не определена: $($check.GeoError)" }
+    Write-Host ("{0}: выход {1} ({2} мс), {3}" -f $check.Proxy, $check.Ip, $check.Ms, $where) -ForegroundColor Green
+    if (-not $check.Diff.Count) {
+        if ($check.Geo) { Write-Host 'личность сходится с прокси' } else { Write-Host 'WebRTC-адрес сходится; пояс и координаты не проверены (нет страны)' -ForegroundColor Yellow }
+        return
+    }
+    $check.Diff | ForEach-Object { Write-Host "  не сходится: $_" -ForegroundColor Yellow }
+    if ($applied) { Write-Host 'вписано в личность (пояс, координаты, WebRTC; язык не трогается)' -ForegroundColor Green }
+    else { Write-Host 'вписать: добавьте -ApplyProxy' }
+    return
+}
+
+if ($New) {
+    if (-not $Profile) { Fail 'укажите -Profile <имя новой личности>' }
+    if (-not $Proxy -and -not $Country) { Fail 'укажите -Proxy socks5://логин:пароль@host:port и/или -Country XX' }
+    $os = if ($OS) { $OS } else { 'windows' }
+    $proxyValue = if ($Proxy) {
+        # Как в окне: логин и пароль — отдельными полями, не в адресе.
+        try { $spec = ConvertTo-ProxySpec $Proxy.Trim() } catch { Fail $_.Exception.Message }
+        $p = [ordered]@{ server = '{0}://{1}:{2}' -f $spec.Scheme, $(if ($spec.Host -match ':') { "[$($spec.Host)]" } else { $spec.Host }), $spec.Port }
+        if ($spec.Username) { $p['username'] = $spec.Username; $p['password'] = $spec.Password }
+        $p
+    } else { $null }
+    try {
+        $r = New-GeneratedIdentity -Name $Profile -Os $os -Proxy $proxyValue -Country $Country -Locale $Locale `
+            -DrawnScreen:$PresetScreen -Force:$Force -Progress { param($t) if (-not $Json) { Write-Host "  $t" -ForegroundColor DarkGray } }
+    } catch { Fail $_.Exception.Message }
+    if ($Json) {
+        [pscustomobject]@{ Name = $r.Name; Ok = [bool]$r.Saved; Ip = $r.Ip; Country = $r.Country; Warnings = @($r.Warnings)
+            Errors = @($r.Summary.Errors) } | ConvertTo-Json -Depth 4
+        if (-not $r.Saved) { exit 1 }
+        return
+    }
+    if (-not $r.Saved) { Fail ('не записано: ' + ($r.Summary.Errors -join '; ')) }
+    $r.Warnings | ForEach-Object { Warn $_ }
+    Write-Host ("создана личность '{0}' ({1}{2})" -f $r.Name, $os, $(if ($r.Country) { ", $($r.Country)" })) -ForegroundColor Green
+    Show-ProfileInfo (Get-IdentityPath $r.Name)
     return
 }
 

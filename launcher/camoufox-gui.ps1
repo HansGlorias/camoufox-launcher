@@ -2101,7 +2101,7 @@ function Complete-ProxyCheck($Result, $Name) {
     if ($Result['ok']) {
         $d = $Result['data']
         $diff = @($d['Diff'] | Where-Object { $_ }).Count
-        Set-Status ("Прокси «$Name»: выход $($d['Ip']), $($d['Ms']) мс" + $(if ($diff) { " · не сходится с личностью: $diff" } else { ' · всё совпадает' })) $(if ($diff) { 'warn' } else { 'ok' })
+        Set-Status ("Прокси «$Name»: выход $($d['Ip']), $($d['Ms']) мс" + $(if ($diff) { " · не сходится с личностью: $diff" } elseif (-not $d['Geo']) { ' · страна не определилась, пояс и координаты не проверены' } else { ' · всё совпадает' })) $(if ($diff -or -not $d['Geo']) { 'warn' } else { 'ok' })
     } else { Set-Status "Прокси «$Name» не прошёл проверку: $($Result['error'])" 'err' }
 }
 

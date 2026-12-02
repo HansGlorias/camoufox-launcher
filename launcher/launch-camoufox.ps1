@@ -640,7 +640,7 @@ function Show-ProfileInfo([string]$Path) {
         Write-Host ('Переключ.: ' + $(if ($changed.Count) { $changed -join ' · ' } else { 'по умолчанию' }))
     }
     if ($s.Proxy -or $s.ProxyRef) {
-        Write-Host ('Прокси   : ' + $s.ProxyText + $(if ($s.ProxyRef -and $s.ProxyRef.SessionId) { " · сеанс $(Get-ProxySessionLabel $s.ProxyRef.SessionId $s.ProxyRef.N)" } else { '' }))
+        Write-Host ('Прокси   : ' + $s.ProxyText + $(if ($s.ProxyRef -and $s.ProxyRef.SessionId) { " · сеанс $(if ($s.Proxy) { $s.Proxy.Label } else { Get-ProxySessionLabel $s.ProxyRef.SessionId $s.ProxyRef.N })" } else { '' }))
         if ($s.ProxyRef) { Write-Host ('Привязка : ' + $(if ($s.ProxyPin) { Format-ProxyPin $s.ProxyPin } else { 'ещё нет (запомнится при первой проверке)' })) }
     }
 
@@ -900,7 +900,7 @@ if ($CheckProxy) {
             GeoError = $check.GeoError; Diff = @($check.Diff); Applied = $applied
         }
         if ($check.IsRef) {
-            $o['Label'] = $check.Label; $o['N'] = $check.N; $o['Asn'] = $check.Info.Asn; $o['AsnOrg'] = $check.Info.AsnOrg
+            $o['Label'] = $check.Label; $o['N'] = $check.N; $o['Port'] = $check.Port; $o['Asn'] = $check.Info.Asn; $o['AsnOrg'] = $check.Info.AsnOrg
             $o['City'] = $check.Info.City; $o['Hosting'] = $check.Info.Hosting; $o['Mobile'] = $check.Info.Mobile
             $o['Pin'] = $check.Pin; $o['PinCreated'] = $check.PinCreated; $o['Warnings'] = @($check.Warnings); $o['Attempts'] = @($check.Attempts)
         }

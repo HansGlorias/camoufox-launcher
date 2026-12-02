@@ -159,20 +159,35 @@ function Read-ProxyAccounts {
 }
 
 function ConvertTo-ProxyAccount([string]$Name, $Value) {
-    $a = [pscustomobject]@{ Name = $Name; Server = $null; Username = ''; Password = ''; Ttl = $null; Note = $null; Errors = @(); Host = $null }
+    $a = [pscustomobject]@{
+        Name = $Name; Server = $null; Username = ''; Password = ''; Ttl = $null; Note = $null; Errors = @(); Host = $null
+        PortFrom = $null; PortTo = $null; HoldMinutes = 120   # липкость портом: socks5://шлюз:{port}, ports "10000-10099"
+    }
     if ($Name -notmatch '^[\w.-]+$') { $a.Errors += "имя '$Name': латиница, цифры, точка, дефис" }
     if ($Value -isnot [System.Collections.IDictionary]) { $a.Errors += 'нужен объект { server, username, password }'; return $a }
     foreach ($k in $Value.Keys) {
-        if ($k -notin 'server', 'username', 'password', 'ttl', 'note', 'provider' -and -not $k.StartsWith('_')) {
-            $a.Errors += "неизвестное поле '$k' (есть server, username, password, ttl, note)"
+        if ($k -notin 'server', 'username', 'password', 'ttl', 'ports', 'holdMinutes', 'note', 'provider' -and -not $k.StartsWith('_')) {
+            $a.Errors += "неизвестное поле '$k' (есть server, username, password, ttl, ports, holdMinutes, note)"
         }
     }
     $a.Note = $Value['note']
     $server = $Value['server']
+    $portMode = $server -is [string] -and $server.Contains('{port}')
+    if ($portMode) {
+        $ports = [string]$Value['ports']
+        if ($ports -match '^\s*(\d{1,5})\s*-\s*(\d{1,5})\s*$' -and [int]$Matches[1] -ge 1 -and [int]$Matches[2] -le 65535 -and [int]$Matches[1] -le [int]$Matches[2]) {
+            $a.PortFrom = [int]$Matches[1]; $a.PortTo = [int]$Matches[2]
+        } else { $a.Errors += 'в server есть {port}: нужен диапазон портов ports, например "10000-10099" (порты липких IP из кабинета)' }
+    } elseif ($null -ne $Value['ports']) { $a.Errors += 'ports задан, а в server нет {port}' }
+    $hold = $Value['holdMinutes']
+    if ($null -ne $hold) {
+        if (-not (Test-Number $hold) -or $hold -le 0) { $a.Errors += 'holdMinutes: положительное число минут' } else { $a.HoldMinutes = $hold }
+    }
     if ($server -isnot [string] -or -not $server.Trim()) { $a.Errors += 'нет server (вида http://хост:порт)' }
     else {
         try {
-            $spec = ConvertTo-ProxySpec $server.Trim()
+            $probe = if ($portMode) { $server.Trim().Replace('{port}', [string]$(if ($a.PortFrom) { $a.PortFrom } else { 1 })) } else { $server.Trim() }
+            $spec = ConvertTo-ProxySpec $probe
             if ($spec.Username) { $a.Errors += 'логин — в username, не в server' }
             $a.Server = $server.Trim(); $a.Host = $spec
         } catch { $a.Errors += "$($_.Exception.Message)" }
@@ -187,8 +202,8 @@ function ConvertTo-ProxyAccount([string]$Name, $Value) {
     if (-not $a.Username) { $a.Errors += 'нет username (шаблон логина)' }
     if (($a.Username + $a.Password) -match 'ВАШ_') { $a.Errors += 'учётка не заполнена: замените ВАШ_ЛОГИН и ВАШ_ПАРОЛЬ своими из кабинета' }
     $names = @(Get-ProxyTemplateNames ($a.Username + ' ' + $a.Password))
-    if ($names -notcontains 'session') {
-        $a.Errors += 'в шаблоне нет {session}: без метки сеанса IP менялся бы на каждом запросе'
+    if ($names -notcontains 'session' -and -not $portMode) {
+        $a.Errors += 'нет липкости: нужна метка {session} в логине или {port} в server (порт на липкий IP), иначе IP менялся бы на каждом запросе'
     }
     $ttl = $Value['ttl']
     if ($null -ne $ttl) {
@@ -218,7 +233,7 @@ function Test-ProxyRefValue($Value) { return $Value -is [System.Collections.IDic
 function ConvertTo-ProxyRef($Value) {
     if (-not (Test-ProxyRefValue $Value)) { throw 'proxy: нужен объект с полем account' }
     foreach ($k in $Value.Keys) {
-        if ($k -notin 'account', 'values', 'sessionId', 'n') { throw "proxy: неизвестное поле '$k' (есть account, values, sessionId, n)" }
+        if ($k -notin 'account', 'values', 'sessionId', 'n', 'port') { throw "proxy: неизвестное поле '$k' (есть account, values, sessionId, n, port)" }
     }
     $acc = $Value['account']
     if ($acc -isnot [string] -or $acc -notmatch '^[\w.-]+$') { throw 'proxy.account: имя учётки из presets\proxy-accounts.json' }
@@ -244,7 +259,10 @@ function ConvertTo-ProxyRef($Value) {
     $n = $Value['n']
     if ($null -eq $n) { $n = 1 }
     elseif (-not (Test-Number $n) -or $n -lt 1 -or [math]::Floor($n) -ne $n) { throw 'proxy.n: целое число от 1' }
-    return [pscustomobject]@{ Account = $acc; Values = $values; SessionId = $sid; N = [int]$n }
+    # Учётка с липкостью портом: порт этой личности (свой липкий IP).
+    $port = $Value['port']
+    if ($null -ne $port -and (-not (Test-Number $port) -or $port -lt 1 -or $port -gt 65535 -or [math]::Floor($port) -ne $port)) { throw 'proxy.port: порт 1..65535' }
+    return [pscustomobject]@{ Account = $acc; Values = $values; SessionId = $sid; N = [int]$n; Port = $(if ($null -ne $port) { [int]$port } else { $null }) }
 }
 
 # Обратно в объект для файла личности.
@@ -253,6 +271,7 @@ function ConvertFrom-ProxyRef($Ref) {
     if ($Ref.Values.Count) { $o['values'] = $Ref.Values }
     if ($Ref.SessionId) { $o['sessionId'] = $Ref.SessionId }
     $o['n'] = [int]$Ref.N
+    if ($Ref.Port) { $o['port'] = [int]$Ref.Port }
     return $o
 }
 
@@ -270,6 +289,7 @@ function ConvertFrom-KeyValueText([string]$Text) {
 function ConvertFrom-ProxyRefText([string]$Text) {
     $t = $Text.Trim()
     if ($t -notmatch '^@([\w.-]+)(?:\s+(.*))?$') { throw 'учётка: @имя ключ=значение ..., например @dataimpulse country=id city=jakarta asn=7713' }
+    if ($Matches[2] -match '(^|\s)port=') { throw 'port лаунчер выдаёт сам (свободный порт из диапазона учётки)' }
     $acc = $Matches[1]
     $values = ConvertFrom-KeyValueText $Matches[2]
     return ConvertTo-ProxyRef ([ordered]@{ account = $acc; values = $values })
@@ -290,17 +310,53 @@ function Get-ProxyTemplateValues($Ref, $Account, [string]$Label) {
     return $v
 }
 
-# Прокси (как ConvertTo-ProxySpec) для захода номер $N; Label — метка сеанса.
-function Get-ProxyRefSpec($Ref, $Account, [int]$N) {
+function Test-ProxyPortMode($Account) { return [bool]$Account.PortFrom }
+
+# Прокси (как ConvertTo-ProxySpec) для захода номер $N; Label — метка сеанса
+# (у липкости портом — порт: «:10023»). $Port — порт захода (иначе порт личности
+# или первый из диапазона).
+function Get-ProxyRefSpec($Ref, $Account, [int]$N, $Port) {
     $sid = if ($Ref.SessionId) { $Ref.SessionId } else { 'new' }
-    $label = Get-ProxySessionLabel $sid $N
-    $values = Get-ProxyTemplateValues $Ref $Account $label
+    $session = Get-ProxySessionLabel $sid $N
+    $values = Get-ProxyTemplateValues $Ref $Account $session
     $user = Expand-ProxyTemplate $Account.Username $values
     $pass = if ($Account.Password) { Expand-ProxyTemplate $Account.Password $values } else { '' }
-    $spec = ConvertTo-ProxySpec ([ordered]@{ server = $Account.Server; username = $user; password = $pass })
+    $server = $Account.Server
+    $label = $session
+    $usedPort = $null
+    if (Test-ProxyPortMode $Account) {
+        $usedPort = if ($Port) { [int]$Port } elseif ($Ref.Port) { [int]$Ref.Port } else { $Account.PortFrom }
+        $server = $server.Replace('{port}', [string]$usedPort)
+        $usesSession = @(Get-ProxyTemplateNames ($Account.Username + ' ' + $Account.Password)) -contains 'session'
+        $label = if ($usesSession) { "${session}:$usedPort" } else { ":$usedPort" }
+    }
+    $spec = ConvertTo-ProxySpec ([ordered]@{ server = $server; username = $user; password = $pass })
     $spec | Add-Member -NotePropertyName Label -NotePropertyValue $label
     $spec | Add-Member -NotePropertyName Account -NotePropertyValue $Account.Name
+    $spec | Add-Member -NotePropertyName StickyPort -NotePropertyValue $usedPort
     return $spec
+}
+
+# Порты учётки, которые держат другие личности: их удачный заход на этом порту
+# за последние HoldMinutes (липкий IP порта ещё не сменился). Своя личность — по имени или sessionId.
+function Get-HeldProxyPorts($Entries, $Account, [string]$Name, [string]$SessionId) {
+    $cutoff = (Get-Date).AddMinutes(-[double]$Account.HoldMinutes).ToString('yyyy-MM-dd HH:mm:ss')
+    $held = @{}
+    foreach ($e in @($Entries)) {
+        if (-not $e -or -not $e.ok -or $null -eq $e.port -or $e.account -ne $Account.Name) { continue }
+        if ($e.name -eq $Name -or ($SessionId -and $e.sid -ceq $SessionId)) { continue }
+        if ([string]$e.t -lt $cutoff) { continue }
+        $held[[int]$e.port] = [string]$e.name
+    }
+    return $held
+}
+
+# Порт для следующей попытки: свободный от других личностей и ещё не пробованный
+# в этом подборе; случайный, чтобы личности расходились по диапазону. $null — нет свободных.
+function Select-ProxyPort($Account, $Held, [int[]]$Tried) {
+    $free = @(for ($p = $Account.PortFrom; $p -le $Account.PortTo; $p++) { if (-not $Held.ContainsKey($p) -and $Tried -notcontains $p) { $p } })
+    if (-not $free.Count) { return $null }
+    return $free[(Get-Random -Maximum $free.Count)]
 }
 
 # Текст из окна или командной строки: адрес прокси или @учётка. $null — годится.
@@ -532,8 +588,9 @@ function Invoke-WithProxyJournalLock([scriptblock]$Body) {
     try { return (& $Body) } finally { $lockStream.Dispose() }
 }
 
-function New-ProxyJournalEntry([string]$Name, [string]$SessionId, [string]$Label, [string]$Account, $Info, [bool]$Ok, [string]$Why) {
+function New-ProxyJournalEntry([string]$Name, [string]$SessionId, [string]$Label, [string]$Account, $Info, [bool]$Ok, [string]$Why, $Port) {
     $e = [ordered]@{ t = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); name = $Name; sid = $SessionId; label = $Label; account = $Account }
+    if ($Port) { $e['port'] = [int]$Port }
     if ($Info) {
         $e['ip'] = $Info.Ip
         if ($null -ne $Info.Asn) { $e['asn'] = $Info.Asn }
@@ -561,13 +618,13 @@ function Add-ProxyJournalEntry($Entry, [string]$Path = $ProxyJournalPath) {
 
 # Сверка с журналом и запись итога одной попытки — под замком.
 function Register-ProxyAttempt {
-    param([string]$Name, [string]$SessionId, [string]$Label, [string]$Account, $Info, [string[]]$Problems, [int]$Days)
+    param([string]$Name, [string]$SessionId, [string]$Label, [string]$Account, $Info, [string[]]$Problems, [int]$Days, $Port)
     return Invoke-WithProxyJournalLock {
         $col = Test-ProxyJournalCollision (Read-ProxyJournal $Days) $Name $SessionId $Info.Ip
         $all = @($Problems | Where-Object { $_ })
         if ($col.Busy) { $all += ('IP {0} уже был у личности «{1}» ({2})' -f $Info.Ip, $col.Busy.name, $col.Busy.t) }
         $ok = $all.Count -eq 0
-        Add-ProxyJournalEntry (New-ProxyJournalEntry $Name $SessionId $Label $Account $Info $ok ($all -join '; '))
+        Add-ProxyJournalEntry (New-ProxyJournalEntry $Name $SessionId $Label $Account $Info $ok ($all -join '; ') $Port)
         [pscustomobject]@{ Ok = $ok; Problems = $all; Near = $col.Near }
     }
 }
@@ -688,23 +745,39 @@ function Format-ProxyIpInfo($Info) {
 
 # Перебирает метки сеанса с $StartN, пока адрес не сойдётся с привязкой и
 # журналом. 407 и недоступный шлюз — сразу ошибка; 503 NO_RAY дважды — тоже.
-# Итог: Ok, N (метка удачи или следующая неиспробованная), Spec, Exit, Info, Near, Attempts.
+# Учётка с липкостью портом: каждая попытка — свой порт (первая — $StartPort,
+# если его не держит другая личность), «следующая метка» = другой свободный порт.
+# Итог: Ok, N (метка удачи или следующая неиспробованная), Port, Spec, Exit, Info, Near, Attempts.
 function Find-ProxySession {
-    param([string]$Name, $Ref, $Account, $Pin, $Options, [int]$StartN, [scriptblock]$Progress)
+    param([string]$Name, $Ref, $Account, $Pin, $Options, [int]$StartN, $StartPort, [int[]]$SkipPorts = @(), [scriptblock]$Progress)
     $say = { param($t) if ($Progress) { & $Progress $t } }
     $n = $StartN
     $max = [int]$Options['maxTries']
     $attempts = @()
     $noIp = 0
+    $portMode = Test-ProxyPortMode $Account
+    $held = @{}
+    $tried = @($SkipPorts | Where-Object { $_ })
+    if ($portMode) { $held = Get-HeldProxyPorts @(Read-ProxyJournal 2) $Account $Name $Ref.SessionId }
     for ($try = 1; $try -le $max; $try++) {
-        $spec = Get-ProxyRefSpec $Ref $Account $n
+        $port = $null
+        if ($portMode) {
+            $port = if ($try -eq 1 -and $StartPort -and -not $held.ContainsKey([int]$StartPort) -and $tried -notcontains [int]$StartPort) { [int]$StartPort }
+                    else { Select-ProxyPort $Account $held $tried }
+            if (-not $port) {
+                if ($try -eq 1) { throw "учётка '$($Account.Name)': все порты $($Account.PortFrom)-$($Account.PortTo) держат другие личности (последние $($Account.HoldMinutes) мин). Расширьте ports в учётке или подождите" }
+                break
+            }
+            $tried += $port
+        }
+        $spec = Get-ProxyRefSpec $Ref $Account $n $port
         & $say ('попытка {0}/{1}, сеанс {2}...' -f $try, $max, $spec.Label)
         try { $exit = Get-ProxyExitIp $spec ([int]$Options['timeoutSec']) }
         catch {
             $kind = [string]$_.Exception.Data['kind']
             $msg = $_.Exception.Message
-            $attempts += [pscustomobject]@{ N = $n; Label = $spec.Label; Ip = $null; Problems = @($msg) }
-            Invoke-WithProxyJournalLock { Add-ProxyJournalEntry (New-ProxyJournalEntry $Name $Ref.SessionId $spec.Label $Account.Name $null $false $msg) }
+            $attempts += [pscustomobject]@{ N = $n; Port = $port; Label = $spec.Label; Ip = $null; Problems = @($msg) }
+            Invoke-WithProxyJournalLock { Add-ProxyJournalEntry (New-ProxyJournalEntry $Name $Ref.SessionId $spec.Label $Account.Name $null $false $msg $port) }
             & $say "  $msg"
             $stop = switch ($kind) {
                 'auth' { "учётка '$($Account.Name)': прокси не принял логин или пароль (407). Сверьте логин, пароль и шаблон с кабинетом поставщика" }
@@ -721,37 +794,42 @@ function Find-ProxySession {
         if ($info.OnlineIp -and $info.OnlineIp -ne $exit.Ip) {
             $problems += "второй запрос ушёл с другого IP ($($info.OnlineIp)): сеанс не липкий, проверьте {session} в шаблоне учётки"
         }
-        $reg = Register-ProxyAttempt -Name $Name -SessionId $Ref.SessionId -Label $spec.Label -Account $Account.Name -Info $info -Problems $problems -Days ([int]$Options['journalDays'])
-        $attempts += [pscustomobject]@{ N = $n; Label = $spec.Label; Ip = $exit.Ip; Info = $info; Problems = @($reg.Problems) }
+        $reg = Register-ProxyAttempt -Name $Name -SessionId $Ref.SessionId -Label $spec.Label -Account $Account.Name -Info $info -Problems $problems -Days ([int]$Options['journalDays']) -Port $port
+        $attempts += [pscustomobject]@{ N = $n; Port = $port; Label = $spec.Label; Ip = $exit.Ip; Info = $info; Problems = @($reg.Problems) }
         if ($reg.Ok) {
             & $say ('  {0} — подходит' -f (Format-ProxyIpInfo $info))
-            return [pscustomobject]@{ Ok = $true; N = $n; Spec = $spec; Exit = $exit; Info = $info; Near = $reg.Near; Attempts = $attempts }
+            return [pscustomobject]@{ Ok = $true; N = $n; Port = $port; Spec = $spec; Exit = $exit; Info = $info; Near = $reg.Near; Attempts = $attempts }
         }
         & $say ('  {0} — {1}' -f (Format-ProxyIpInfo $info), ($reg.Problems -join '; '))
         $n++
     }
-    return [pscustomobject]@{ Ok = $false; N = $n; Spec = $null; Exit = $null; Info = $null; Near = @(); Attempts = $attempts }
+    # Неудача: порт личности — последний испробованный (следующий подбор начнёт с другого).
+    $lastPort = if ($portMode -and $tried.Count) { $tried[-1] } else { $StartPort }
+    return [pscustomobject]@{ Ok = $false; N = $n; Port = $lastPort; Spec = $null; Exit = $null; Info = $null; Near = @(); Attempts = $attempts }
 }
 
 function Format-ProxySessionFailure($Found, $Ref) {
-    $lines = @("за $(@($Found.Attempts).Count) попыток не нашлось подходящего IP:")
+    $c = @($Found.Attempts).Count
+    $word = if ($c % 10 -eq 1 -and $c % 100 -ne 11) { 'попытку' } elseif ($c % 10 -ge 2 -and $c % 10 -le 4 -and ($c % 100 -lt 12 -or $c % 100 -gt 14)) { 'попытки' } else { 'попыток' }
+    $lines = @("за $c $word не нашлось подходящего IP:")
     foreach ($a in $Found.Attempts) { $lines += ('  {0}: {1}{2}' -f $a.Label, $(if ($a.Ip) { "$($a.Ip) — " } else { '' }), ($a.Problems -join '; ')) }
     $asnMiss = @($Found.Attempts | Where-Object { ($_.Problems -join ' ') -match 'провайдер AS' }).Count
     $ips = @($Found.Attempts | Where-Object { $_.Ip } | ForEach-Object { $_.Ip })
     if ($ips.Count -ge 3 -and @($ips | Select-Object -Unique).Count -eq 1) {
-        $lines += 'IP не меняется при смене метки: в шаблоне учётки {session} стоит не там, где поставщик берёт сеанс, или это не ротируемый шлюз.'
+        $lines += 'IP не меняется при смене метки или порта: в шаблоне учётки {session} стоит не там, где поставщик берёт сеанс, порты не те, или это не ротируемый шлюз.'
     } elseif ($asnMiss -and -not $Ref.Values.Contains('asn')) { $lines += "Провайдер каждый раз другой: добавьте asn=… в фильтр личности (@$($Ref.Account) … asn=7713)." }
     else { $lines += 'Если так каждый раз — сузьте фильтр личности (asn=, city=) или поправьте привязку.' }
     return $lines -join "`n"
 }
 
 # Записывает в личность метку (sessionId, n) и привязку. Остальное не трогает.
-function Save-IdentityProxyState([string]$Name, [string]$SessionId, [int]$N, $Pin) {
+function Save-IdentityProxyState([string]$Name, [string]$SessionId, [int]$N, $Pin, $Port) {
     $doc = Read-ProfileDocument (Get-IdentityPath $Name)
     if (-not (Test-ProxyRefValue $doc['proxy'])) { return $null }
     $ref = ConvertTo-ProxyRef $doc['proxy']
     $ref.SessionId = $SessionId
     $ref.N = $N
+    if ($Port) { $ref.Port = [int]$Port }
     $new = [ordered]@{ proxy = (ConvertFrom-ProxyRef $ref) }
     if ($Pin) { $new['proxyPin'] = ConvertFrom-ProxyPin $Pin }
     foreach ($k in $doc.Keys) { if ($k -ne 'proxy' -and -not ($Pin -and $k -eq 'proxyPin')) { $new[$k] = $doc[$k] } }
@@ -777,10 +855,14 @@ function Resolve-IdentityProxySession {
     $sidNew = -not $ref.SessionId
     if ($sidNew) { $ref.SessionId = New-ProxySessionId }
     $startN = $ref.N + $(if ($NewIp) { 1 } else { 0 })
-    $found = Find-ProxySession -Name $Name -Ref $ref -Account $account -Pin $pin -Options $options -StartN $startN -Progress $Progress
+    # Липкость портом: свой порт личности, «Сменить IP» — любой другой свободный.
+    $skip = if ($NewIp -and $ref.Port) { @([int]$ref.Port) } else { @() }
+    $found = Find-ProxySession -Name $Name -Ref $ref -Account $account -Pin $pin -Options $options -StartN $startN `
+        -StartPort $(if ($NewIp) { $null } else { $ref.Port }) -SkipPorts $skip -Progress $Progress
     $newPin = $null
     if ($found.Ok -and -not $pinSaved) { $newPin = New-ProxyPinFromInfo $found.Info $ref.Values ([double]$options['radiusKm']) }
-    if ($sidNew -or $found.N -ne $ref.N -or $newPin) { [void](Save-IdentityProxyState $Name $ref.SessionId $found.N $newPin) }
+    $portChanged = $found.Port -and $found.Port -ne $ref.Port
+    if ($sidNew -or $found.N -ne $ref.N -or $newPin -or $portChanged) { [void](Save-IdentityProxyState $Name $ref.SessionId $found.N $newPin $found.Port) }
     if (-not $found.Ok) { throw (Format-ProxySessionFailure $found $ref) }
 
     $warnings = @()
@@ -795,19 +877,19 @@ function Resolve-IdentityProxySession {
     }
     return [pscustomobject]@{
         Name = $Name; Spec = $found.Spec; Ip = $found.Exit.Ip; IPv6 = $found.Exit.IPv6; Ms = $found.Exit.Ms
-        Label = $found.Spec.Label; N = $found.N; Info = $info
+        Label = $found.Spec.Label; N = $found.N; Port = $found.Port; Info = $info
         Pin = $(if ($pinSaved) { $pinSaved } else { $newPin }); PinCreated = [bool]$newPin
         Warnings = $warnings; Attempts = $found.Attempts
     }
 }
 
 # Сеанс для плана запуска по уже проверенной метке (окно: проверка шла в фоне).
-function Get-IdentityProxySession([string]$Name, [int]$N, [string]$Ip, [bool]$IPv6) {
+function Get-IdentityProxySession([string]$Name, [int]$N, [string]$Ip, [bool]$IPv6, $Port) {
     $doc = Read-ProfileDocument (Get-IdentityPath $Name)
     $ref = ConvertTo-ProxyRef $doc['proxy']
     if (-not $ref.SessionId) { throw "у личности '$Name' ещё нет метки сеанса: сначала проверка прокси" }
-    $spec = Get-ProxyRefSpec $ref (Get-ProxyAccount $ref.Account) $N
-    return [pscustomobject]@{ Name = $Name; Spec = $spec; Ip = $Ip; IPv6 = $IPv6; Label = $spec.Label; N = $N }
+    $spec = Get-ProxyRefSpec $ref (Get-ProxyAccount $ref.Account) $N $Port
+    return [pscustomobject]@{ Name = $Name; Spec = $spec; Ip = $Ip; IPv6 = $IPv6; Label = $spec.Label; N = $N; Port = $spec.StickyPort }
 }
 
 # Привязка из окна или командной строки: текст вида Format-ProxyPinText; пусто — убрать

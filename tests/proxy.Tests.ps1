@@ -320,7 +320,7 @@ Describe 'Подбор метки сеанса (сеть — моки)' {
         New-RefIdentity $ProfilesDir 'p4'
         $script:FakeExits = @{}
         foreach ($i in 1..4) { $script:FakeExits["sess0001$i"] = New-TestInfo "36.80.0.$i" -Asn 17974 }
-        { Resolve-IdentityProxySession 'p4' } | Should Throw 'за 4 попыток'
+        { Resolve-IdentityProxySession 'p4' } | Should Throw 'за 4 попытки'
         (Read-ProfileDocument (Join-Path $ProfilesDir 'p4.json'))['proxy']['n'] | Should Be 5
     }
     It 'адрес дата-центра отбраковывается' {
@@ -331,6 +331,9 @@ Describe 'Подбор метки сеанса (сеть — моки)' {
         $dc = New-TestInfo '36.68.6.6'; $dc.Hosting = $true
         $script:FakeExits = @{ 'sess00011' = $dc; 'sess00012' = (New-TestInfo '36.68.6.7') }
         (Resolve-IdentityProxySession 'p5').Ip | Should Be '36.68.6.7'
+    }
+    It 'Set-IdentityProxy: port из текста не берётся, его выдаёт лаунчер' {
+        { ConvertFrom-ProxyRefText '@di country=id port=10001' } | Should Throw 'сам'
     }
     It 'Set-IdentityProxy: @учётка сохраняет метку, другой фильтр сбрасывает привязку' {
         $ProfilesDir = Join-Path $TestDrive 'ids-s6'
@@ -348,5 +351,99 @@ Describe 'Подбор метки сеанса (сеть — моки)' {
         $d = Read-ProfileDocument (Join-Path $ProfilesDir 'p6.json')
         $d['proxy']['server'] | Should Be 'socks5://1.2.3.4:1080'
         $d.Contains('proxyPin') | Should Be $false
+    }
+}
+
+Describe 'Липкость портом (DataImpulse sticky: порт на липкий IP)' {
+    $PortTemplate = 'user__cr.{country}[;state.{state}][;city.{city}][;asn.{asn}]'
+    $ProxyAccountsFile = New-TestAccountsFile (Join-Path $TestDrive 'acc-p') ([ordered]@{
+        dip = [ordered]@{ server = 'socks5://gw.example.com:{port}'; ports = '10000-10003'; holdMinutes = 120; username = $PortTemplate; password = 'pw' }
+    }) ([ordered]@{ maxTries = 4; onlineCheck = $false })
+    $script:PortExits = @{}
+    Mock Get-ProxyExitIp {
+        $x = $script:PortExits[[int]$Proxy.Port]
+        if (-not $x) { $x = New-TestInfo ('36.68.50.' + ($Proxy.Port - 10000)) }
+        [pscustomobject]@{ Ip = $x.Ip; Ms = 5; Service = 'mock'; IPv6 = $false }
+    }
+    Mock Get-ProxyIpInfo {
+        foreach ($v in $script:PortExits.Values) { if ($v.Ip -eq $Ip) { return $v } }
+        return New-TestInfo $Ip
+    }
+    function New-PortIdentity([string]$Dir, [string]$Name, $Port) {
+        [void][IO.Directory]::CreateDirectory($Dir)
+        $p = [ordered]@{ account = 'dip'; values = [ordered]@{ country = 'id'; state = 'jakarta'; city = 'jakarta'; asn = '7713' }; sessionId = 'port0001'; n = 1 }
+        if ($Port) { $p['port'] = $Port }
+        $doc = [ordered]@{ proxy = $p; config = [ordered]@{ timezone = 'Asia/Jakarta' } }
+        [IO.File]::WriteAllText((Join-Path $Dir "$Name.json"), (ConvertTo-IdentityText $doc))
+    }
+
+    It 'учётка: {port} в server требует ports, {session} тогда не нужен' {
+        $a = ConvertTo-ProxyAccount 'dip' ([ordered]@{ server = 'socks5://gw.example.com:{port}'; ports = '10000-10099'; username = $PortTemplate })
+        @($a.Errors).Count | Should Be 0
+        $a.PortFrom | Should Be 10000
+        $a.PortTo | Should Be 10099
+        (ConvertTo-ProxyAccount 'x' ([ordered]@{ server = 'socks5://h:{port}'; username = 'u' })).Errors -join ' ' | Should Match 'ports'
+        (ConvertTo-ProxyAccount 'x' ([ordered]@{ server = 'socks5://h:{port}'; ports = '20-10'; username = 'u' })).Errors -join ' ' | Should Match 'ports'
+        (ConvertTo-ProxyAccount 'x' ([ordered]@{ server = 'socks5://h:824'; username = 'u' })).Errors -join ' ' | Should Match 'липкост'
+    }
+    It 'логин и адрес: порт личности в адресе, штат и город в логине' {
+        $ref = ConvertTo-ProxyRef ([ordered]@{ account = 'dip'; values = [ordered]@{ country = 'id'; state = 'jakarta'; asn = '9340' }; sessionId = 'abcd1234'; port = 10002 })
+        $spec = Get-ProxyRefSpec $ref (Get-ProxyAccount 'dip') 1
+        $spec.Host | Should Be 'gw.example.com'
+        $spec.Port | Should Be 10002
+        $spec.Type | Should Be 'socks'
+        $spec.Username | Should BeExactly 'user__cr.id;state.jakarta;asn.9340'
+        $spec.Label | Should Be ':10002'
+        (ConvertFrom-ProxyRef $ref)['port'] | Should Be 10002
+    }
+    It 'занятые порты: недавний удачный заход другой личности; свой и старый — нет' {
+        $acc = Get-ProxyAccount 'dip'
+        $now = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss')
+        $old = (Get-Date).AddHours(-5).ToString('yyyy-MM-dd HH:mm:ss')
+        $entries = @(
+            [pscustomobject]@{ t = $now; name = 'other'; sid = 'o1'; account = 'dip'; port = 10001; ok = $true }
+            [pscustomobject]@{ t = $old; name = 'other2'; sid = 'o2'; account = 'dip'; port = 10002; ok = $true }
+            [pscustomobject]@{ t = $now; name = 'me'; sid = 'm1'; account = 'dip'; port = 10003; ok = $true }
+            [pscustomobject]@{ t = $now; name = 'other3'; sid = 'o3'; account = 'dip'; port = 10000; ok = $false }
+        )
+        $held = Get-HeldProxyPorts $entries $acc 'me' 'm1'
+        @($held.Keys) | Should Be @(10001)
+        foreach ($i in 1..20) { Select-ProxyPort $acc $held @(10000, 10002) | Should Be 10003 }
+        Select-ProxyPort $acc $held @(10000, 10002, 10003) | Should BeNullOrEmpty
+    }
+    It 'свой порт держится; занят другой личностью или не подошёл — другой порт, он пишется в личность' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-p1'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-PortIdentity $ProfilesDir 'q1' 10001
+        $script:PortExits = @{}
+        $s = Resolve-IdentityProxySession 'q1'
+        $s.Port | Should Be 10001
+        $s.Spec.Port | Should Be 10001
+        (Read-ProfileDocument (Join-Path $ProfilesDir 'q1.json'))['proxy']['port'] | Should Be 10001
+        @(Read-ProxyJournal 0 $ProxyJournalPath)[-1].port | Should Be 10001
+
+        # Другая личность заняла 10002 и 10003, у 10000 чужой провайдер: q2 со своим 10001 не пустят (держит q1).
+        New-PortIdentity $ProfilesDir 'q2' 10001
+        $script:PortExits = @{ 10000 = (New-TestInfo '36.80.0.1' -Asn 17974) }
+        Add-ProxyJournalEntry (New-ProxyJournalEntry 'q3' 'q3sid' ':10002' 'dip' (New-TestInfo '36.68.60.2') $true '' 10002) $ProxyJournalPath
+        Add-ProxyJournalEntry (New-ProxyJournalEntry 'q3' 'q3sid' ':10003' 'dip' (New-TestInfo '36.68.60.3') $true '' 10003) $ProxyJournalPath
+        $doc = Read-ProfileDocument (Join-Path $ProfilesDir 'q2.json'); $doc['proxy']['sessionId'] = 'port0002'
+        [IO.File]::WriteAllText((Join-Path $ProfilesDir 'q2.json'), (ConvertTo-IdentityText $doc))
+        { Resolve-IdentityProxySession 'q2' } | Should Throw 'за 1 попытку'
+        (Read-ProfileDocument (Join-Path $ProfilesDir 'q2.json'))['proxy']['port'] | Should Be 10000
+        # Все порты заняты другими — понятная ошибка до запросов.
+        Add-ProxyJournalEntry (New-ProxyJournalEntry 'q3' 'q3sid' ':10000' 'dip' (New-TestInfo '36.68.60.0') $true '' 10000) $ProxyJournalPath
+        { Resolve-IdentityProxySession 'q2' } | Should Throw 'держат другие личности'
+    }
+    It '«Сменить IP» берёт другой порт' {
+        $ProfilesDir = Join-Path $TestDrive 'ids-p2'
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-PortIdentity $ProfilesDir 'r1' 10002
+        $script:PortExits = @{}
+        $s = Resolve-IdentityProxySession 'r1' -NewIp
+        $s.Port | Should Not Be 10002
+        (Read-ProfileDocument (Join-Path $ProfilesDir 'r1.json'))['proxy']['port'] | Should Be $s.Port
     }
 }

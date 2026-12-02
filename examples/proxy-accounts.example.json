@@ -1,5 +1,5 @@
 {
-  "_": "Образец presets\\proxy-accounts.json (свой файл в git не хранится: там пароли). Шаблон логина: {country} {city} {asn} {ttl} {session} и любые свои {ключ} из values личности. [ ... ] — необязательная часть: выпадает целиком, если значение пустое. {session} обязателен: его ставит лаунчер (id личности + номер захода). Синтаксис поставщиков ниже — ПРИМЕР, сверьте с кабинетом.",
+  "_": "Образец presets\\proxy-accounts.json (свой файл в git не хранится: там пароли). Шаблон логина: {country} {state} {city} {asn} {ttl} {session} и любые свои {ключ} из values личности. [ ... ] — необязательная часть: выпадает целиком, если значение пустое. Липкость (один IP на заход) — либо метка {session} в логине, либо {port} в server с диапазоном ports (порт на липкий IP): лаунчер выдаёт личности свободный порт, «Сменить IP» — другой порт.",
   "options": {
     "maxTries": 5,
     "radiusKm": 50,
@@ -10,14 +10,22 @@
   },
   "accounts": {
     "dataimpulse": {
-      "note": "СВЕРИТЬ С КАБИНЕТОМ. По документации: параметры после логина через __, разделитель ;, sessid держит IP, sessttl — минуты. Нет IP под фильтр — 503 NO_RAY. Город и ASN вместе — не подтверждено.",
-      "server": "http://gw.dataimpulse.com:823",
-      "username": "ВАШ_ЛОГИН__cr.{country}[;city.{city}][;asn.{asn}];sessid.{session};sessttl.{ttl}",
+      "note": "Подтверждено генератором в кабинете: ЛОГИН__cr.id;state.jakarta;city.jakarta;asn.9340, страна, штат, город и ASN сочетаются. Sticky — отдельный порт на каждый липкий IP (10000, 10001, …), сколько портов — смотрите в генераторе кабинета и поправьте ports. Срок жизни липкого IP (Rotation interval, до 120 мин) задаётся в кабинете на весь план; holdMinutes — столько же, сколько там.",
+      "server": "socks5://gw.dataimpulse.com:{port}",
+      "ports": "10000-10099",
+      "holdMinutes": 120,
+      "username": "ВАШ_ЛОГИН__cr.{country}[;state.{state}][;city.{city}][;asn.{asn}]",
+      "password": "ВАШ_ПАРОЛЬ"
+    },
+    "dataimpulse-sessid": {
+      "note": "НЕ ПОДТВЕРЖДЕНО: липкость меткой на ротируемом порту (824 socks5, 823 http) через sessid и sessttl (минуты) из документации. Если проверка покажет, что работает, — можно пользоваться этой учёткой вместо портов.",
+      "server": "socks5://gw.dataimpulse.com:824",
+      "username": "ВАШ_ЛОГИН__cr.{country}[;state.{state}][;city.{city}][;asn.{asn}];sessid.{session};sessttl.{ttl}",
       "password": "ВАШ_ПАРОЛЬ",
-      "ttl": 60
+      "ttl": 120
     },
     "nodemaven": {
-      "note": "СВЕРИТЬ С КАБИНЕТОМ: точный синтаксис NodeMaven не подтверждён (вид примерно user-country-…-city-…-isp-…-sid-…-ttl-…). Скопируйте строку из генератора в кабинете и замените в ней значения на {country}, {city}, {session}, {ttl}.",
+      "note": "СВЕРИТЬ С КАБИНЕТОМ: синтаксис NodeMaven не подтверждён (вид примерно user-country-…-city-…-isp-…-sid-…-ttl-…). Скопируйте строку из генератора в кабинете и замените в ней значения на {country}, {city}, {session}, {ttl}.",
       "server": "http://gate.nodemaven.com:8080",
       "username": "ВАШ_ЛОГИН-country-{country}[-city-{city}][-isp-{isp}]-sid-{session}-ttl-{ttl}m",
       "password": "ВАШ_ПАРОЛЬ",

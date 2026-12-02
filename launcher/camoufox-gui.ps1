@@ -2080,7 +2080,7 @@ function New-ProxyCard($s) {
         $acc = (Read-ProxyAccounts).Accounts[$ref.Account]
         $rows += @{ K = 'Учётка'; V = ('{0}{1}' -f $ref.Account, $(if ($acc -and $acc.Server) { " · $($acc.Server)" } else { '' })) }
         $rows += @{ K = 'Фильтр'; V = $(if ($ref.Values.Count) { (@($ref.Values.Keys | ForEach-Object { "$_=$($ref.Values[$_])" }) -join ' ') } else { 'нет (любой IP учётки)' }); Mono = $true }
-        $rows += @{ K = 'Сеанс'; V = $(if ($ref.SessionId) { "$(Get-ProxySessionLabel $ref.SessionId $ref.N) (заход № $($ref.N))" } else { 'метка появится при первой проверке' }); Mono = $true }
+        $rows += @{ K = 'Сеанс'; V = $(if ($ref.SessionId) { "$(if ($s.Proxy) { $s.Proxy.Label } else { Get-ProxySessionLabel $ref.SessionId $ref.N }) (заход № $($ref.N))" } else { 'метка появится при первой проверке' }); Mono = $true }
         $pinText = if ($s.ProxyPin) { Format-ProxyPin $s.ProxyPin (Read-ProxyAccounts).Options['radiusKm'] } else { 'ещё нет — запомнится при первой удачной проверке' }
         $rows += @{ K = 'Привязка'; V = $pinText }
         if ($s.ProxyRefError) { $rows += New-Text $s.ProxyRefError 'ErrBrush' 12.5; $tone = 'err' }
@@ -2217,7 +2217,7 @@ function Complete-ProxyLaunch($Result, $Name) {
     $d = $Result['data']
     if ($script:Running[$Name]) { Set-Status "«$Name» уже запущена" 'warn'; return }
     $script:WarnLog.Clear()
-    try { $session = Get-IdentityProxySession $Name ([int]$d['N']) ([string]$d['Ip']) ([bool]$d['IPv6']) }
+    try { $session = Get-IdentityProxySession $Name ([int]$d['N']) ([string]$d['Ip']) ([bool]$d['IPv6']) $d['Port'] }
     catch { Set-Status "«$Name» не запущена: $($_.Exception.Message)" 'err'; return }
     $session | Add-Member -NotePropertyName Info -NotePropertyValue $d['Info']
     $plan = Get-LaunchPlan (Get-IdentityPath $Name) $session

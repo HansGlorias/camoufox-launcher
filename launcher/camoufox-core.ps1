@@ -373,7 +373,7 @@ function Test-IdentityProxy([string]$Name, [switch]$NewIp, [scriptblock]$Progres
         return [pscustomobject]@{
             Name = $Name; Proxy = $summary.ProxyText; Ip = $s.Ip; Ms = $s.Ms; IPv6 = $s.IPv6
             Geo = $geo; GeoError = $i.GeoError; Diff = $diff; IsRef = $true
-            Label = $s.Label; N = $s.N; Info = $i; Pin = $(if ($s.Pin) { Format-ProxyPin $s.Pin }); PinCreated = $s.PinCreated
+            Label = $s.Label; N = $s.N; Port = $s.Port; Info = $i; Pin = $(if ($s.Pin) { Format-ProxyPin $s.Pin }); PinCreated = $s.PinCreated
             Warnings = @($s.Warnings); Attempts = @($s.Attempts | ForEach-Object { '{0}: {1}{2}' -f $_.Label, $(if ($_.Ip) { "$($_.Ip) " } else { '' }), $(if ($_.Problems.Count) { '— ' + ($_.Problems -join '; ') } else { '— подходит' }) })
         }
     }
@@ -454,6 +454,7 @@ function New-GeneratedIdentity {
             -Options $options -StartN $ref.N -Progress $Progress
         if (-not $found.Ok) { throw (Format-ProxySessionFailure $found $ref) }
         $ref.N = $found.N
+        $ref.Port = $found.Port
         $exit = $found.Exit
         $pin = New-ProxyPinFromInfo $found.Info $ref.Values ([double]$options['radiusKm'])
         $geo = @{ country = $found.Info.Country }
@@ -527,7 +528,7 @@ function Set-IdentityProxy([string]$Name, [string]$Text) {
         $old = if (Test-ProxyRefValue $doc['proxy']) { try { ConvertTo-ProxyRef $doc['proxy'] } catch { $null } } else { $null }
         $keepPin = $false
         if ($old) {
-            $ref.SessionId = $old.SessionId; $ref.N = $old.N
+            $ref.SessionId = $old.SessionId; $ref.N = $old.N; if ($old.Account -eq $ref.Account) { $ref.Port = $old.Port }
             $keepPin = $old.Account -eq $ref.Account -and (Format-ProxyRefText $old) -eq (Format-ProxyRefText $ref)
         }
         $new = [ordered]@{ proxy = (ConvertFrom-ProxyRef $ref) }

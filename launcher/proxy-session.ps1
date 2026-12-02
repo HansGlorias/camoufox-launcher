@@ -24,6 +24,16 @@
     дата-центра) -> сверка с привязкой и журналом IP. Не подошло — n + 1 и
     заново, до maxTries попыток.
 
+    Автопривязка (options.autoPin): личности не важно, какие провайдер и
+    регион, важно, чтобы в следующий раз были те же. Первый заход — только с
+    фильтром личности (обычно страна); по удачному IP лаунчер запоминает
+    привязку и дописывает в фильтр asn и state (если они есть в шаблоне
+    учётки, а личность их не задала сама) — список дописанного в proxy.learned.
+    Дальше логин уже с ними, сверка — ASN и радиус. Регион, которого
+    поставщик не знает (503), выпадает, остаются ASN и радиус. «Перепривязать»
+    (-Repin) снимает дописанное и привязку и берёт заново, по возможности
+    провайдера и регион, которых нет у других личностей.
+
     Журнал IP — identities\.proxy-journal.log (JSON-строки): лежит рядом с
     личностями, в git не попадает, общий для VM и хоста на общей папке.
 #>
@@ -35,12 +45,14 @@ $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
 $AsnDbPath            = Join-Path $Root 'runtime\data\asn\dbip-asn-lite.mmdb'
 # Только http: https у ip-api платный. Запрос идёт через прокси личности, так
 # что ip-api видит адрес выхода, а не машину.
-$ProxyOnlineUrl = 'http://ip-api.com/json/?fields=status,message,query,countryCode,city,lat,lon,timezone,as,isp,mobile,proxy,hosting'
+# Регион (regionName) — тоже отсюда: в GeoIP camoucore регионов нет.
+$ProxyOnlineUrl = 'http://ip-api.com/json/?fields=status,message,query,countryCode,regionName,city,lat,lon,timezone,as,isp,mobile,proxy,hosting'
 
 # Умолчания блока "options" файла учёток.
 $ProxyOptionDefaults = [ordered]@{
     maxTries      = 5      # сколько меток перебрать, прежде чем сдаться
-    radiusKm      = 50     # допуск по координатам, если в привязке не задан свой
+    radiusKm      = 75     # допуск по координатам, если в привязке не задан свой (у DataImpulse IP «города» — в 30–50 км от него)
+    autoPin       = $true  # дописывать в фильтр личности asn и state по первому удачному IP
     journalDays   = 30     # сколько дней IP считается занятым другой личностью
     onlineCheck   = $true  # ip-api через прокси: город, дата-центр, мобильный
     rejectHosting = $true  # адрес дата-центра (ip-api hosting) — отбраковать
@@ -78,6 +90,13 @@ function Split-ProxyTemplate([string]$Template) {
 
 function Get-ProxyTemplateNames([string]$Template) {
     return @([regex]::Matches($Template, '\{([a-z][a-z0-9_]*)\}') | ForEach-Object { $_.Groups[1].Value } | Select-Object -Unique)
+}
+
+# Подстановки из необязательных частей [ ... ]: их значение можно выкинуть.
+function Get-ProxyTemplateOptionalNames([string]$Template) {
+    $names = @()
+    foreach ($p in @(Split-ProxyTemplate $Template)) { if ($p.Optional) { $names += @(Get-ProxyTemplateNames $p.Text) } }
+    return @($names | Select-Object -Unique)
 }
 
 # Подставляет значения в шаблон. Пустое значение в [ ... ] убирает всю часть,
@@ -162,15 +181,20 @@ function ConvertTo-ProxyAccount([string]$Name, $Value) {
     $a = [pscustomobject]@{
         Name = $Name; Server = $null; Username = ''; Password = ''; Ttl = $null; Note = $null; Errors = @(); Host = $null
         PortFrom = $null; PortTo = $null; HoldMinutes = 120   # липкость портом: socks5://шлюз:{port}, ports "10000-10099"
+        StateJoin = ''   # чем склеивать слова региона в токен state: '' — westjava, '_' — west_java
     }
     if ($Name -notmatch '^[\w.-]+$') { $a.Errors += "имя '$Name': латиница, цифры, точка, дефис" }
     if ($Value -isnot [System.Collections.IDictionary]) { $a.Errors += 'нужен объект { server, username, password }'; return $a }
     foreach ($k in $Value.Keys) {
-        if ($k -notin 'server', 'username', 'password', 'ttl', 'ports', 'holdMinutes', 'note', 'provider' -and -not $k.StartsWith('_')) {
-            $a.Errors += "неизвестное поле '$k' (есть server, username, password, ttl, ports, holdMinutes, note)"
+        if ($k -notin 'server', 'username', 'password', 'ttl', 'ports', 'holdMinutes', 'stateJoin', 'note', 'provider' -and -not $k.StartsWith('_')) {
+            $a.Errors += "неизвестное поле '$k' (есть server, username, password, ttl, ports, holdMinutes, stateJoin, note)"
         }
     }
     $a.Note = $Value['note']
+    $join = $Value['stateJoin']
+    if ($null -ne $join) {
+        if ($join -isnot [string] -or $join -notin '', '_', '-', '+') { $a.Errors += 'stateJoin: "" (westjava), "_" (west_java), "-" или "+"' } else { $a.StateJoin = $join }
+    }
     $server = $Value['server']
     $portMode = $server -is [string] -and $server.Contains('{port}')
     if ($portMode) {
@@ -233,7 +257,7 @@ function Test-ProxyRefValue($Value) { return $Value -is [System.Collections.IDic
 function ConvertTo-ProxyRef($Value) {
     if (-not (Test-ProxyRefValue $Value)) { throw 'proxy: нужен объект с полем account' }
     foreach ($k in $Value.Keys) {
-        if ($k -notin 'account', 'values', 'sessionId', 'n', 'port') { throw "proxy: неизвестное поле '$k' (есть account, values, sessionId, n, port)" }
+        if ($k -notin 'account', 'values', 'sessionId', 'n', 'port', 'learned') { throw "proxy: неизвестное поле '$k' (есть account, values, sessionId, n, port, learned)" }
     }
     $acc = $Value['account']
     if ($acc -isnot [string] -or $acc -notmatch '^[\w.-]+$') { throw 'proxy.account: имя учётки из presets\proxy-accounts.json' }
@@ -262,13 +286,22 @@ function ConvertTo-ProxyRef($Value) {
     # Учётка с липкостью портом: порт этой личности (свой липкий IP).
     $port = $Value['port']
     if ($null -ne $port -and (-not (Test-Number $port) -or $port -lt 1 -or $port -gt 65535 -or [math]::Floor($port) -ne $port)) { throw 'proxy.port: порт 1..65535' }
-    return [pscustomobject]@{ Account = $acc; Values = $values; SessionId = $sid; N = [int]$n; Port = $(if ($null -ne $port) { [int]$port } else { $null }) }
+    # Автопривязка: какие ключи values дописал лаунчер (их снимает «Перепривязать»).
+    $learned = @()
+    foreach ($x in @($Value['learned'])) {
+        if ($null -eq $x) { continue }
+        if ($x -isnot [string] -or $x -cnotmatch '^[a-z][a-z0-9_]*$') { throw 'proxy.learned: список ключей values (["asn", "state"])' }
+        if ($learned -notcontains $x) { $learned += $x }
+    }
+    return [pscustomobject]@{ Account = $acc; Values = $values; SessionId = $sid; N = [int]$n; Port = $(if ($null -ne $port) { [int]$port } else { $null }); Learned = $learned }
 }
 
 # Обратно в объект для файла личности.
 function ConvertFrom-ProxyRef($Ref) {
     $o = [ordered]@{ account = $Ref.Account }
     if ($Ref.Values.Count) { $o['values'] = $Ref.Values }
+    $learned = @(@($Ref.Learned) | Where-Object { $Ref.Values.Contains($_) })
+    if ($learned.Count) { $o['learned'] = $learned }
     if ($Ref.SessionId) { $o['sessionId'] = $Ref.SessionId }
     $o['n'] = [int]$Ref.N
     if ($Ref.Port) { $o['port'] = [int]$Ref.Port }
@@ -375,7 +408,7 @@ function Test-ProxyInputText([string]$Text) {
 function ConvertTo-ProxyPin($Value) {
     if ($null -eq $Value) { return $null }
     if ($Value -isnot [System.Collections.IDictionary]) { throw 'proxyPin должен быть объектом' }
-    $pin = [pscustomobject]@{ Country = $null; Asn = @(); City = $null; Lat = $null; Lon = $null; RadiusKm = $null; TimeZone = $null }
+    $pin = [pscustomobject]@{ Country = $null; Asn = @(); Region = $null; City = $null; Lat = $null; Lon = $null; RadiusKm = $null; TimeZone = $null }
     foreach ($k in $Value.Keys) {
         $v = $Value[$k]
         switch -CaseSensitive ($k) {
@@ -392,12 +425,13 @@ function ConvertTo-ProxyPin($Value) {
                 }
                 $pin.Asn = $list
             }
+            'region' { if ($v -isnot [string]) { throw 'proxyPin.region должен быть строкой' }; $pin.Region = $v }
             'city' { if ($v -isnot [string]) { throw 'proxyPin.city должен быть строкой' }; $pin.City = $v }
             'lat' { if (-not (Test-Number $v) -or $v -lt -90 -or $v -gt 90) { throw 'proxyPin.lat: широта -90..90' }; $pin.Lat = [double]$v }
             'lon' { if (-not (Test-Number $v) -or $v -lt -180 -or $v -gt 180) { throw 'proxyPin.lon: долгота -180..180' }; $pin.Lon = [double]$v }
             'radiusKm' { if (-not (Test-Number $v) -or $v -le 0) { throw 'proxyPin.radiusKm: положительное число' }; $pin.RadiusKm = [double]$v }
             'timezone' { if ($v -isnot [string] -or -not $v) { throw 'proxyPin.timezone: пояс вида Asia/Jakarta' }; $pin.TimeZone = $v }
-            default { throw "proxyPin: неизвестное поле '$k' (есть country, asn, city, lat, lon, radiusKm, timezone)" }
+            default { throw "proxyPin: неизвестное поле '$k' (есть country, asn, region, city, lat, lon, radiusKm, timezone)" }
         }
     }
     if (($null -eq $pin.Lat) -ne ($null -eq $pin.Lon)) { throw 'proxyPin: lat и lon задаются вместе' }
@@ -408,6 +442,7 @@ function ConvertFrom-ProxyPin($Pin) {
     $o = [ordered]@{}
     if ($Pin.Country) { $o['country'] = $Pin.Country }
     if (@($Pin.Asn).Count) { $o['asn'] = @($Pin.Asn | ForEach-Object { [int64]$_ }) }
+    if ($Pin.Region) { $o['region'] = $Pin.Region }
     if ($Pin.City) { $o['city'] = $Pin.City }
     if ($null -ne $Pin.Lat) { $o['lat'] = [math]::Round($Pin.Lat, 4); $o['lon'] = [math]::Round($Pin.Lon, 4) }
     if ($null -ne $Pin.RadiusKm) { $o['radiusKm'] = $Pin.RadiusKm }
@@ -415,12 +450,13 @@ function ConvertFrom-ProxyPin($Pin) {
     return $o
 }
 
-# Для окна: 'ID · AS7713 · Jakarta ±50 км (-6.2087, 106.8455) · Asia/Jakarta'.
-function Format-ProxyPin($Pin, $DefaultRadiusKm = 50) {
+# Для окна: 'ID · AS7713 · West Java · Jakarta ±75 км (-6.2087, 106.8455) · Asia/Jakarta'.
+function Format-ProxyPin($Pin, $DefaultRadiusKm = 75) {
     if (-not $Pin) { return '' }
     $parts = @()
     if ($Pin.Country) { $parts += $Pin.Country }
     if (@($Pin.Asn).Count) { $parts += (@($Pin.Asn) | ForEach-Object { "AS$_" }) -join ', ' }
+    if ($Pin.Region) { $parts += $Pin.Region }
     if ($null -ne $Pin.Lat) {
         $r = if ($null -ne $Pin.RadiusKm) { $Pin.RadiusKm } else { $DefaultRadiusKm }
         $parts += ('{0}±{1} км ({2}, {3})' -f $(if ($Pin.City) { "$($Pin.City) " } else { '' }), $r,
@@ -441,6 +477,7 @@ function Format-ProxyPinText($Pin) {
     if ($null -ne $Pin.Lat) { $parts += 'near={0},{1}' -f ([math]::Round($Pin.Lat, 4)).ToString($inv), ([math]::Round($Pin.Lon, 4)).ToString($inv) }
     if ($null -ne $Pin.RadiusKm) { $parts += 'radius=' + $Pin.RadiusKm.ToString($inv) }
     if ($Pin.TimeZone) { $parts += "tz=$($Pin.TimeZone)" }
+    if ($Pin.Region) { $parts += 'region=' + $Pin.Region.Replace(' ', '_') }
     if ($Pin.City) { $parts += 'city=' + $Pin.City.Replace(' ', '_') }
     return $parts -join ' '
 }
@@ -464,8 +501,9 @@ function ConvertFrom-ProxyPinText([string]$Text) {
             'lon' { $o['lon'] = & $num $v 'lon' }
             { $_ -in 'radius', 'radiuskm' } { $o['radiusKm'] = & $num $v 'radius' }
             { $_ -in 'tz', 'timezone' } { $o['timezone'] = $v }
+            'region' { $o['region'] = $v.Replace('_', ' ') }
             'city' { $o['city'] = $v.Replace('_', ' ') }
-            default { throw "привязка: неизвестный ключ '$k' (есть country, asn, near, radius, tz, city)" }
+            default { throw "привязка: неизвестный ключ '$k' (есть country, asn, near, radius, tz, region, city)" }
         }
     }
     return ConvertTo-ProxyPin $o
@@ -489,10 +527,75 @@ function New-ProxyPinFromInfo($Info, $Values, [double]$RadiusKm) {
     elseif ($null -ne $Info.Asn) { $o['asn'] = @([int64]$Info.Asn) }
     # Город — подпись из фильтра личности (city=jakarta), а не от ip-api: его
     # город часто не сходится с точкой GeoIP, по которой считается радиус.
+    # Регион — от ip-api (в GeoIP camoucore его нет): для разнесения личностей и подписи.
+    if ($Info.Region) { $o['region'] = [string]$Info.Region }
     if ($Values -and $Values['city']) { $o['city'] = [string]$Values['city'] }
     if ((Test-Number $Info.Lat) -and (Test-Number $Info.Lon)) { $o['lat'] = [double]$Info.Lat; $o['lon'] = [double]$Info.Lon; $o['radiusKm'] = $RadiusKm }
     if ($Info.TimeZone) { $o['timezone'] = $Info.TimeZone }
     return ConvertTo-ProxyPin $o
+}
+
+# Регион ip-api -> токен для логина: 'West Java' -> 'westjava' (нижний регистр,
+# латиница без знаков; слова склеиваются через $Join — stateJoin учётки).
+function ConvertTo-ProxyRegionToken([string]$Region, [string]$Join = '') {
+    if (-not $Region) { return $null }
+    $norm = $Region.Replace([string][char]0x0111, 'd').Replace([string][char]0x0110, 'D').Normalize([Text.NormalizationForm]::FormD)
+    $sb = New-Object Text.StringBuilder
+    foreach ($ch in $norm.ToCharArray()) {
+        if ([Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch) -ne [Globalization.UnicodeCategory]::NonSpacingMark) { [void]$sb.Append($ch) }
+    }
+    $words = @([regex]::Split($sb.ToString().ToLowerInvariant(), '[^a-z0-9]+') | Where-Object { $_ })
+    if (-not $words.Count) { return $null }
+    return $words -join $Join
+}
+
+# Автопривязка: что дописать в фильтр личности по первому удачному IP — провайдер
+# (asn) и регион (state), если они есть в шаблоне учётки, а личность их не задала.
+# Регион — только из необязательной части шаблона ([;state.{state}]): если
+# поставщик такого токена не знает (503), лаунчер выкинет его и останется на ASN
+# и радиусе. Город не закрепляется: у поставщиков свои названия городов, а мелкий
+# город быстро пустеет. Задан свой city — свой state не дописывается.
+function Get-ProxyAutoValues($Ref, $Account, $Info) {
+    $add = [ordered]@{}
+    $names = @(Get-ProxyTemplateNames ($Account.Username + ' ' + $Account.Password))
+    if ($names -contains 'asn' -and -not $Ref.Values.Contains('asn') -and $null -ne $Info.Asn) { $add['asn'] = [string]$Info.Asn }
+    $optional = @(Get-ProxyTemplateOptionalNames $Account.Username)
+    if ($optional -contains 'state' -and -not $Ref.Values.Contains('state') -and -not $Ref.Values.Contains('city') -and $Info.Region) {
+        $tok = ConvertTo-ProxyRegionToken $Info.Region $Account.StateJoin
+        if ($tok) { $add['state'] = $tok }
+    }
+    return $add
+}
+
+# Привязки других личностей (имя и привязка) — для разнесения по провайдерам и регионам.
+function Get-OtherProxyPins([string]$Name) {
+    $out = @()
+    foreach ($other in @(Get-ProfileNames)) {
+        if ($other -eq $Name) { continue }
+        try { $p = ConvertTo-ProxyPin (Read-ProfileDocument (Get-IdentityPath $other))['proxyPin'] } catch { continue }
+        if ($p -and @($p.Asn).Count) { $out += [pscustomobject]@{ Name = $other; Pin = $p } }
+    }
+    return $out
+}
+
+# Те же провайдер и регион: общий ASN, а регион — по названию или, если его
+# нет у одной из привязок, точка в радиусе.
+function Test-ProxyPinOverlap($A, $B, $DefaultRadiusKm = 75) {
+    if (-not $A -or -not $B -or -not @($A.Asn).Count -or -not @($B.Asn).Count) { return $false }
+    if ($A.Country -and $B.Country -and $A.Country -ne $B.Country) { return $false }
+    $bAsn = @($B.Asn | ForEach-Object { [int64]$_ })
+    if (-not @($A.Asn | Where-Object { $bAsn -contains [int64]$_ }).Count) { return $false }
+    if ($A.Region -and $B.Region) { return $A.Region -eq $B.Region }
+    if ($null -ne $A.Lat -and $null -ne $B.Lat) {
+        $r = if ($null -ne $A.RadiusKm) { $A.RadiusKm } else { $DefaultRadiusKm }
+        return (Get-GeoDistanceKm $A.Lat $A.Lon $B.Lat $B.Lon) -le $r
+    }
+    return $true
+}
+
+# Имена личностей, у которых те же провайдер и регион, что в $Pin.
+function Get-ProxyPinOwners($Others, $Pin, $DefaultRadiusKm = 75) {
+    return @(@($Others) | Where-Object { $_ -and (Test-ProxyPinOverlap $Pin $_.Pin $DefaultRadiusKm) } | ForEach-Object { $_.Name })
 }
 
 function Get-GeoDistanceKm([double]$Lat1, [double]$Lon1, [double]$Lat2, [double]$Lon2) {
@@ -504,7 +607,7 @@ function Get-GeoDistanceKm([double]$Lat1, [double]$Lon1, [double]$Lat2, [double]
 }
 
 # Что в адресе не сходится с привязкой (строки); ничего — сходится. Звать как @(Test-ProxyPin ...).
-function Test-ProxyPin($Pin, $Info, $DefaultRadiusKm = 50) {
+function Test-ProxyPin($Pin, $Info, $DefaultRadiusKm = 75) {
     $problems = @()
     if (-not $Pin) { return }
     if ($Pin.Country) {
@@ -693,7 +796,7 @@ function Get-ProxyOnlineInfo($Proxy, [int]$TimeoutSec = 15) {
     if ($j.status -ne 'success') { throw "ip-api: $($j.message)" }
     $asn = if ([string]$j.as -match '^AS(\d+)') { [int64]$Matches[1] } else { $null }
     return [pscustomobject]@{
-        Ip = [string]$j.query; Country = [string]$j.countryCode; City = [string]$j.city
+        Ip = [string]$j.query; Country = [string]$j.countryCode; Region = [string]$j.regionName; City = [string]$j.city
         Lat = $j.lat; Lon = $j.lon; TimeZone = [string]$j.timezone
         Asn = $asn; AsnOrg = ([string]$j.as -replace '^AS\d+\s*', ''); Isp = [string]$j.isp
         Mobile = [bool]$j.mobile; ProxyFlag = [bool]$j.proxy; Hosting = [bool]$j.hosting
@@ -706,7 +809,7 @@ function Get-ProxyOnlineInfo($Proxy, [int]$TimeoutSec = 15) {
 function Get-ProxyIpInfo($Proxy, [string]$Ip, $Options) {
     $info = [pscustomobject]@{
         Ip = $Ip; Country = $null; TimeZone = $null; Lat = $null; Lon = $null
-        Asn = $null; AsnOrg = $null; AsnSource = $null; City = $null
+        Asn = $null; AsnOrg = $null; AsnSource = $null; Region = $null; City = $null
         Hosting = $null; Mobile = $null; ProxyFlag = $null; OnlineIp = $null
         GeoError = $null; AsnError = $null; OnlineError = $null; GeoAgeDays = $null; AsnAgeDays = $null
     }
@@ -723,7 +826,7 @@ function Get-ProxyIpInfo($Proxy, [string]$Ip, $Options) {
     if ($Options -and $Options['onlineCheck']) {
         try {
             $o = Get-ProxyOnlineInfo $Proxy ([int]$Options['timeoutSec'])
-            $info.City = $o.City; $info.Hosting = $o.Hosting; $info.Mobile = $o.Mobile; $info.ProxyFlag = $o.ProxyFlag; $info.OnlineIp = $o.Ip
+            $info.Region = $o.Region; $info.City = $o.City; $info.Hosting = $o.Hosting; $info.Mobile = $o.Mobile; $info.ProxyFlag = $o.ProxyFlag; $info.OnlineIp = $o.Ip
             if (-not $info.Country) { $info.Country = $o.Country; $info.TimeZone = $o.TimeZone; $info.Lat = $o.Lat; $info.Lon = $o.Lon }
             if ($null -eq $info.Asn -and $null -ne $o.Asn) { $info.Asn = $o.Asn; $info.AsnOrg = $o.AsnOrg; $info.AsnSource = 'ip-api' }
         } catch { $info.OnlineError = $_.Exception.Message }
@@ -735,7 +838,7 @@ function Format-ProxyIpInfo($Info) {
     $parts = @($Info.Ip)
     if ($null -ne $Info.Asn) { $parts += "AS$($Info.Asn)$(if ($Info.AsnOrg) { " $($Info.AsnOrg)" })" }
     if ($Info.Country) { $parts += $Info.Country }
-    if ($Info.City) { $parts += "ip-api: $($Info.City)" }
+    if ($Info.City -or $Info.Region) { $parts += 'ip-api: ' + ((@($Info.City, $Info.Region) | Where-Object { $_ } | Select-Object -Unique) -join ', ') }
     if ($Info.Mobile) { $parts += 'мобильный' }
     if ($Info.Hosting) { $parts += 'дата-центр' }
     return $parts -join ' · '
@@ -749,12 +852,16 @@ function Format-ProxyIpInfo($Info) {
 # если его не держит другая личность), «следующая метка» = другой свободный порт.
 # Итог: Ok, N (метка удачи или следующая неиспробованная), Port, Spec, Exit, Info, Near, Attempts.
 function Find-ProxySession {
-    param([string]$Name, $Ref, $Account, $Pin, $Options, [int]$StartN, $StartPort, [int[]]$SkipPorts = @(), [scriptblock]$Progress)
-    $say = { param($t) if ($Progress) { & $Progress $t } }
+    param([string]$Name, $Ref, $Account, $Pin, $Options, [int]$StartN, $StartPort, [int[]]$SkipPorts = @(), $Avoid, [scriptblock]$Progress)
+    $say = { param($t) if ($Progress) { [void](& $Progress $t) } }
     $n = $StartN
     $max = [int]$Options['maxTries']
     $attempts = @()
     $noIp = 0
+    $droppedState = $null
+    # Разнесение ($Avoid — привязки других личностей): адрес с их провайдером и
+    # регионом откладывается про запас, ищется другой; не нашлось — берётся запасной.
+    $spare = $null
     $portMode = Test-ProxyPortMode $Account
     $held = @{}
     $tried = @($SkipPorts | Where-Object { $_ })
@@ -779,10 +886,25 @@ function Find-ProxySession {
             $attempts += [pscustomobject]@{ N = $n; Port = $port; Label = $spec.Label; Ip = $null; Problems = @($msg) }
             Invoke-WithProxyJournalLock { Add-ProxyJournalEntry (New-ProxyJournalEntry $Name $Ref.SessionId $spec.Label $Account.Name $null $false $msg $port) }
             & $say "  $msg"
+            # Регион из автопривязки поставщик не знает (или под него нет IP) —
+            # выкидываю его из логина: дальше держат провайдер и радиус.
+            if ($kind -eq 'noip' -and $Ref.Values.Contains('state') -and @($Ref.Learned) -contains 'state') {
+                $droppedState = $Ref.Values['state']
+                $Ref.Values.Remove('state')
+                & $say "  регион state.$droppedState поставщик не принял (503): дальше без него, сверка по провайдеру и радиусу"
+                $n++
+                continue
+            }
             $stop = switch ($kind) {
                 'auth' { "учётка '$($Account.Name)': прокси не принял логин или пароль (407). Сверьте логин, пароль и шаблон с кабинетом поставщика" }
                 'down' { "учётка '$($Account.Name)': шлюз $($Account.Host.Host):$($Account.Host.Port) не отвечает ($msg)" }
-                'noip' { $noIp++; if ($noIp -ge 2) { "у поставщика нет IP под фильтр «$(Format-ProxyRefText $Ref)» (503 NO_RAY). Ослабьте фильтр: уберите город или ASN" } }
+                'noip' {
+                    $noIp++
+                    if ($noIp -ge 2) {
+                        if (@($Ref.Learned) -contains 'asn') { "провайдер AS$($Ref.Values['asn']) из автопривязки у поставщика сейчас не выдаётся (503 NO_RAY, фильтр «$(Format-ProxyRefText $Ref)»). Подождите или «Перепривязать» — возьмётся другой провайдер" }
+                        else { "у поставщика нет IP под фильтр «$(Format-ProxyRefText $Ref)» (503 NO_RAY). Ослабьте фильтр: уберите город или ASN" }
+                    }
+                }
             }
             if ($stop) { $ex = New-Object Exception $stop; $ex.Data['kind'] = $kind; throw $ex }
             $n++
@@ -794,43 +916,75 @@ function Find-ProxySession {
         if ($info.OnlineIp -and $info.OnlineIp -ne $exit.Ip) {
             $problems += "второй запрос ушёл с другого IP ($($info.OnlineIp)): сеанс не липкий, проверьте {session} в шаблоне учётки"
         }
+        $owners = @()
+        $deferred = $false
+        if ($Avoid -and -not $problems.Count) {
+            $owners = @(Get-ProxyPinOwners $Avoid (New-ProxyPinFromInfo $info $Ref.Values ([double]$Options['radiusKm'])) $Options['radiusKm'])
+            if ($owners.Count -and $try -lt $max) {
+                $problems += ('провайдер и регион уже у {0}: ищу другие' -f (Format-IdentityNameList $owners))
+                $deferred = $true
+            }
+        }
         $reg = Register-ProxyAttempt -Name $Name -SessionId $Ref.SessionId -Label $spec.Label -Account $Account.Name -Info $info -Problems $problems -Days ([int]$Options['journalDays']) -Port $port
         $attempts += [pscustomobject]@{ N = $n; Port = $port; Label = $spec.Label; Ip = $exit.Ip; Info = $info; Problems = @($reg.Problems) }
         if ($reg.Ok) {
             & $say ('  {0} — подходит' -f (Format-ProxyIpInfo $info))
-            return [pscustomobject]@{ Ok = $true; N = $n; Port = $port; Spec = $spec; Exit = $exit; Info = $info; Near = $reg.Near; Attempts = $attempts }
+            return [pscustomobject]@{ Ok = $true; N = $n; Port = $port; Spec = $spec; Exit = $exit; Info = $info; Near = $reg.Near; Attempts = $attempts; DroppedState = $droppedState; Owners = $owners }
+        }
+        # Отложенный адрес годится, если кроме разнесения к нему претензий нет.
+        if ($deferred -and -not $spare -and @($reg.Problems).Count -eq $problems.Count) {
+            $spare = [pscustomobject]@{ N = $n; Port = $port; Spec = $spec; Exit = $exit; Info = $info; Owners = $owners }
         }
         & $say ('  {0} — {1}' -f (Format-ProxyIpInfo $info), ($reg.Problems -join '; '))
         $n++
     }
+    if ($spare) {
+        # Свободных провайдера и региона не нашлось: берётся первый отложенный адрес.
+        $reg = Register-ProxyAttempt -Name $Name -SessionId $Ref.SessionId -Label $spare.Spec.Label -Account $Account.Name -Info $spare.Info -Problems @() -Days ([int]$Options['journalDays']) -Port $spare.Port
+        if ($reg.Ok) {
+            & $say ('  других провайдера и региона не нашлось, беру {0}' -f (Format-ProxyIpInfo $spare.Info))
+            return [pscustomobject]@{ Ok = $true; N = $spare.N; Port = $spare.Port; Spec = $spare.Spec; Exit = $spare.Exit; Info = $spare.Info; Near = $reg.Near; Attempts = $attempts; DroppedState = $droppedState; Owners = $spare.Owners }
+        }
+    }
     # Неудача: порт личности — последний испробованный (следующий подбор начнёт с другого).
     $lastPort = if ($portMode -and $tried.Count) { $tried[-1] } else { $StartPort }
-    return [pscustomobject]@{ Ok = $false; N = $n; Port = $lastPort; Spec = $null; Exit = $null; Info = $null; Near = @(); Attempts = $attempts }
+    return [pscustomobject]@{ Ok = $false; N = $n; Port = $lastPort; Spec = $null; Exit = $null; Info = $null; Near = @(); Attempts = $attempts; DroppedState = $droppedState; Owners = @() }
+}
+
+# '«a», «b»' (до трёх имён, дальше — «и ещё N»).
+function Format-IdentityNameList($Names) {
+    $list = @($Names)
+    $text = (@($list | Select-Object -First 3) | ForEach-Object { "«$_»" }) -join ', '
+    if ($list.Count -gt 3) { $text += " и ещё $($list.Count - 3)" }
+    return $text
+}
+
+# '1 попытку', '3 попытки', '5 попыток' (для «за ...»).
+function Format-AttemptCount([int]$C) {
+    $word = if ($C % 10 -eq 1 -and $C % 100 -ne 11) { 'попытку' } elseif ($C % 10 -ge 2 -and $C % 10 -le 4 -and ($C % 100 -lt 12 -or $C % 100 -gt 14)) { 'попытки' } else { 'попыток' }
+    return "$C $word"
 }
 
 function Format-ProxySessionFailure($Found, $Ref) {
-    $c = @($Found.Attempts).Count
-    $word = if ($c % 10 -eq 1 -and $c % 100 -ne 11) { 'попытку' } elseif ($c % 10 -ge 2 -and $c % 10 -le 4 -and ($c % 100 -lt 12 -or $c % 100 -gt 14)) { 'попытки' } else { 'попыток' }
-    $lines = @("за $c $word не нашлось подходящего IP:")
+    $lines = @("за $(Format-AttemptCount @($Found.Attempts).Count) не нашлось подходящего IP:")
     foreach ($a in $Found.Attempts) { $lines += ('  {0}: {1}{2}' -f $a.Label, $(if ($a.Ip) { "$($a.Ip) — " } else { '' }), ($a.Problems -join '; ')) }
     $asnMiss = @($Found.Attempts | Where-Object { ($_.Problems -join ' ') -match 'провайдер AS' }).Count
     $ips = @($Found.Attempts | Where-Object { $_.Ip } | ForEach-Object { $_.Ip })
     if ($ips.Count -ge 3 -and @($ips | Select-Object -Unique).Count -eq 1) {
         $lines += 'IP не меняется при смене метки или порта: в шаблоне учётки {session} стоит не там, где поставщик берёт сеанс, порты не те, или это не ротируемый шлюз.'
+    } elseif (@($Ref.Learned) -contains 'asn') {
+        $lines += "Привязка держит провайдера AS$($Ref.Values['asn']) (автопривязка): провайдер тот же не попадается или IP уходят за радиус. Подождите или «Перепривязать» (-Repin) — возьмутся новые провайдер и регион."
     } elseif ($asnMiss -and -not $Ref.Values.Contains('asn')) { $lines += "Провайдер каждый раз другой: добавьте asn=… в фильтр личности (@$($Ref.Account) … asn=7713)." }
     else { $lines += 'Если так каждый раз — сузьте фильтр личности (asn=, city=) или поправьте привязку.' }
     return $lines -join "`n"
 }
 
-# Записывает в личность метку (sessionId, n) и привязку. Остальное не трогает.
-function Save-IdentityProxyState([string]$Name, [string]$SessionId, [int]$N, $Pin, $Port) {
+# Записывает в личность прокси (метка, порт, фильтр с дописанным автопривязкой)
+# и, если задана, новую привязку. Остальное не трогает.
+function Save-IdentityProxyState([string]$Name, $Ref, $Pin) {
     $doc = Read-ProfileDocument (Get-IdentityPath $Name)
     if (-not (Test-ProxyRefValue $doc['proxy'])) { return $null }
-    $ref = ConvertTo-ProxyRef $doc['proxy']
-    $ref.SessionId = $SessionId
-    $ref.N = $N
-    if ($Port) { $ref.Port = [int]$Port }
-    $new = [ordered]@{ proxy = (ConvertFrom-ProxyRef $ref) }
+    $new = [ordered]@{ proxy = (ConvertFrom-ProxyRef $Ref) }
     if ($Pin) { $new['proxyPin'] = ConvertFrom-ProxyPin $Pin }
     foreach ($k in $doc.Keys) { if ($k -ne 'proxy' -and -not ($Pin -and $k -eq 'proxyPin')) { $new[$k] = $doc[$k] } }
     $saved = Save-IdentityText $Name (ConvertTo-IdentityText $new)
@@ -840,9 +994,13 @@ function Save-IdentityProxyState([string]$Name, [string]$SessionId, [int]$N, $Pi
 
 # Проверка перед запуском личности с учёткой: подбирает метку, сверяет адрес
 # с привязкой и журналом, записывает в личность новую метку и (первый раз)
-# привязку. $NewIp — начать со следующей метки («Сменить IP»).
+# привязку, а с автопривязкой — дописывает в фильтр asn и state.
+# $NewIp — начать со следующей метки («Сменить IP»). $Repin — «Перепривязать»:
+# снять привязку и дописанное автопривязкой и взять заново, по возможности
+# с провайдером и регионом, которых нет у других личностей. Не вышло — старая
+# привязка остаётся.
 function Resolve-IdentityProxySession {
-    param([string]$Name, [switch]$NewIp, [scriptblock]$Progress)
+    param([string]$Name, [switch]$NewIp, [switch]$Repin, [scriptblock]$Progress)
     $path = Get-IdentityPath $Name
     if (-not (Test-Path -LiteralPath $path)) { throw "личность не найдена: $path" }
     $doc = Read-ProfileDocument $path
@@ -851,22 +1009,53 @@ function Resolve-IdentityProxySession {
     $account = Get-ProxyAccount $ref.Account
     $options = (Read-ProxyAccounts).Options
     $pinSaved = ConvertTo-ProxyPin $doc['proxyPin']
+    $keepValues = [ordered]@{}; foreach ($k in $ref.Values.Keys) { $keepValues[$k] = $ref.Values[$k] }
+    $keepLearned = @($ref.Learned)
+    $avoid = $null
+    if ($Repin) {
+        foreach ($k in $keepLearned) { [void]$ref.Values.Remove($k) }
+        $ref.Learned = @()
+        $pinSaved = $null
+        $avoid = @(Get-OtherProxyPins $Name)
+    }
     $pin = if ($pinSaved) { $pinSaved } else { New-ProxyPinFromValues $ref.Values }
     $sidNew = -not $ref.SessionId
     if ($sidNew) { $ref.SessionId = New-ProxySessionId }
-    $startN = $ref.N + $(if ($NewIp) { 1 } else { 0 })
+    $next = $NewIp -or $Repin
+    $startN = $ref.N + $(if ($next) { 1 } else { 0 })
     # Липкость портом: свой порт личности, «Сменить IP» — любой другой свободный.
-    $skip = if ($NewIp -and $ref.Port) { @([int]$ref.Port) } else { @() }
+    $skip = if ($next -and $ref.Port) { @([int]$ref.Port) } else { @() }
     $found = Find-ProxySession -Name $Name -Ref $ref -Account $account -Pin $pin -Options $options -StartN $startN `
-        -StartPort $(if ($NewIp) { $null } else { $ref.Port }) -SkipPorts $skip -Progress $Progress
+        -StartPort $(if ($next) { $null } else { $ref.Port }) -SkipPorts $skip -Avoid $avoid -Progress $Progress
     $newPin = $null
-    if ($found.Ok -and -not $pinSaved) { $newPin = New-ProxyPinFromInfo $found.Info $ref.Values ([double]$options['radiusKm']) }
-    $portChanged = $found.Port -and $found.Port -ne $ref.Port
-    if ($sidNew -or $found.N -ne $ref.N -or $newPin -or $portChanged) { [void](Save-IdentityProxyState $Name $ref.SessionId $found.N $newPin $found.Port) }
+    $learnedNow = [ordered]@{}
+    $owners = @()
+    # Фильтр, с которым получен этот IP: запуск идёт с ним, а дописанное
+    # автопривязкой войдёт в логин со следующего захода.
+    $usedValues = [ordered]@{}; foreach ($k in $ref.Values.Keys) { $usedValues[$k] = $ref.Values[$k] }
+    if ($found.Ok -and -not $pinSaved) {
+        $newPin = New-ProxyPinFromInfo $found.Info $ref.Values ([double]$options['radiusKm'])
+        if ($options['autoPin']) {
+            $learnedNow = Get-ProxyAutoValues $ref $account $found.Info
+            foreach ($k in $learnedNow.Keys) { $ref.Values[$k] = $learnedNow[$k]; $ref.Learned = @($ref.Learned) + $k }
+        }
+        $owners = if ($Repin) { @($found.Owners) } else { @(Get-ProxyPinOwners @(Get-OtherProxyPins $Name) $newPin $options['radiusKm']) }
+    }
+    if ($Repin -and -not $found.Ok) { $ref.Values = $keepValues; $ref.Learned = $keepLearned }
+    $changed = $sidNew -or $found.N -ne $ref.N -or $newPin -or ($found.Port -and $found.Port -ne $ref.Port) -or $found.DroppedState
+    $ref.N = $found.N
+    if ($found.Port) { $ref.Port = [int]$found.Port }
+    if ($changed) { [void](Save-IdentityProxyState $Name $ref $newPin) }
     if (-not $found.Ok) { throw (Format-ProxySessionFailure $found $ref) }
 
     $warnings = @()
     foreach ($e in $found.Near) { $warnings += ('та же подсеть {0}, что у личности «{1}» ({2}, {3})' -f (Get-IpPrefix $found.Exit.Ip), $e.name, $e.ip, $e.t) }
+    if ($owners.Count) {
+        $what = (@(@($newPin.Asn) | ForEach-Object { "AS$_" }) + @($newPin.Region) | Where-Object { $_ }) -join ', '
+        $warnings += $(if ($Repin) { "других провайдера и региона за $(Format-AttemptCount @($found.Attempts).Count) не нашлось: $what — как у $(Format-IdentityNameList $owners)" }
+                       else { "провайдер и регион ($what) — как у $(Format-IdentityNameList $owners): чтобы развести, «Перепривязать» (-Repin)" })
+    }
+    if ($found.DroppedState) { $warnings += "регион state.$($found.DroppedState) поставщик не принял (503): он убран из фильтра, держат провайдер и радиус" }
     $info = $found.Info
     if ($info.AsnError) { $warnings += $info.AsnError }
     if ($info.GeoError) { $warnings += "GeoIP: $($info.GeoError)" }
@@ -880,24 +1069,39 @@ function Resolve-IdentityProxySession {
         Label = $found.Spec.Label; N = $found.N; Port = $found.Port; Info = $info
         Pin = $(if ($pinSaved) { $pinSaved } else { $newPin }); PinCreated = [bool]$newPin
         Warnings = $warnings; Attempts = $found.Attempts
+        Values = $usedValues; Learned = $learnedNow; Owners = $owners; DroppedState = $found.DroppedState; Repinned = [bool]$Repin
+        Filter = (Format-ProxyRefText $ref)
     }
 }
 
 # Сеанс для плана запуска по уже проверенной метке (окно: проверка шла в фоне).
-function Get-IdentityProxySession([string]$Name, [int]$N, [string]$Ip, [bool]$IPv6, $Port) {
+# $Values — фильтр, с которым проверка получила IP (автопривязка могла уже
+# дописать в личность новый).
+function Get-IdentityProxySession([string]$Name, [int]$N, [string]$Ip, [bool]$IPv6, $Port, $Values) {
     $doc = Read-ProfileDocument (Get-IdentityPath $Name)
     $ref = ConvertTo-ProxyRef $doc['proxy']
     if (-not $ref.SessionId) { throw "у личности '$Name' ещё нет метки сеанса: сначала проверка прокси" }
+    if ($Values -is [System.Collections.IDictionary]) {
+        $ref.Values = [ordered]@{}
+        foreach ($k in $Values.Keys) { if ($null -ne $Values[$k] -and [string]$Values[$k] -ne '') { $ref.Values[$k] = [string]$Values[$k] } }
+    }
     $spec = Get-ProxyRefSpec $ref (Get-ProxyAccount $ref.Account) $N $Port
     return [pscustomobject]@{ Name = $Name; Spec = $spec; Ip = $Ip; IPv6 = $IPv6; Label = $spec.Label; N = $N; Port = $spec.StickyPort }
 }
 
 # Привязка из окна или командной строки: текст вида Format-ProxyPinText; пусто — убрать
-# (запомнится заново при следующей удачной проверке).
+# (запомнится заново при следующей удачной проверке, вместе с тем, что
+# автопривязка дописала в фильтр).
 function Set-IdentityProxyPin([string]$Name, [string]$Text) {
     $doc = Read-ProfileDocument (Get-IdentityPath $Name)
     $new = [ordered]@{}
     $pin = if ($Text.Trim()) { ConvertFrom-ProxyPinText $Text.Trim() } else { $null }
+    if (-not $pin -and (Test-ProxyRefValue $doc['proxy'])) {
+        $ref = ConvertTo-ProxyRef $doc['proxy']
+        foreach ($k in @($ref.Learned)) { [void]$ref.Values.Remove($k) }
+        $ref.Learned = @()
+        $doc['proxy'] = ConvertFrom-ProxyRef $ref
+    }
     foreach ($k in $doc.Keys) {
         if ($k -eq 'proxyPin') { continue }
         $new[$k] = $doc[$k]

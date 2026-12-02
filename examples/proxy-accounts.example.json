@@ -1,28 +1,30 @@
 {
-  "_": "Образец presets\\proxy-accounts.json (свой файл в git не хранится: там пароли). Шаблон логина: {country} {state} {city} {asn} {ttl} {session} и любые свои {ключ} из values личности. [ ... ] — необязательная часть: выпадает целиком, если значение пустое. Липкость (один IP на заход) — либо метка {session} в логине, либо {port} в server с диапазоном ports (порт на липкий IP): лаунчер выдаёт личности свободный порт, «Сменить IP» — другой порт.",
+  "_": "Образец presets\\proxy-accounts.json (свой файл в git не хранится: там пароли). Шаблон логина: {country} {state} {city} {asn} {ttl} {session} и любые свои {ключ} из values личности. [ ... ] — необязательная часть: выпадает целиком, если значение пустое. Липкость (один IP на заход) — либо метка {session} в логине, либо {port} в server с диапазоном ports (порт на липкий IP): лаунчер выдаёт личности свободный порт, «Сменить IP» — другой порт. Автопривязка (options.autoPin): личность задаёт только страну, а провайдер (asn) и регион (state) после первого удачного захода лаунчер дописывает в её фильтр сам — если они есть в шаблоне.",
   "options": {
     "maxTries": 5,
-    "radiusKm": 50,
+    "radiusKm": 75,
     "journalDays": 30,
     "onlineCheck": true,
     "rejectHosting": true,
-    "timeoutSec": 15
+    "timeoutSec": 15,
+    "autoPin": true
   },
   "accounts": {
     "dataimpulse": {
-      "note": "Подтверждено генератором в кабинете: ЛОГИН__cr.id;state.jakarta;city.jakarta;asn.9340, страна, штат, город и ASN сочетаются. Sticky — отдельный порт на каждый липкий IP (10000, 10001, …), сколько портов — смотрите в генераторе кабинета и поправьте ports. Срок жизни липкого IP (Rotation interval, до 120 мин) задаётся в кабинете на весь план; holdMinutes — столько же, сколько там.",
+      "note": "Проверено 03.12: метка sessid на общем порту 824 (socks5; 823 — http) держит IP, другая метка — другой IP; cr, state, city, asn, sessid, sessttl сочетаются в одной строке. sessttl — минуты (проверяли 120). Названия городов у DataImpulse свои (city.jakarta отдаёт Bogor и окрестности), поэтому город сверяется только радиусом. Токен state — нижний регистр без пробелов (state.jakarta); как пишутся регионы из двух слов (West Java), не подтверждено — разделитель слов задаёт stateJoin (по умолчанию слитно: westjava).",
+      "server": "socks5://gw.dataimpulse.com:824",
+      "username": "ВАШ_ЛОГИН__cr.{country}[;state.{state}][;city.{city}][;asn.{asn}];sessid.{session};sessttl.{ttl}",
+      "password": "ВАШ_ПАРОЛЬ",
+      "ttl": 120,
+      "stateJoin": ""
+    },
+    "dataimpulse-ports": {
+      "note": "Запасной способ: Sticky — отдельный порт на каждый липкий IP (10000, 10001, …; проверено 03.12: 10000–10004 дали 5 разных IP). Сколько портов — смотрите в генераторе кабинета и поправьте ports. Срок жизни липкого IP (Rotation interval, до 120 мин) задаётся в кабинете на весь план; holdMinutes — столько же, сколько там.",
       "server": "socks5://gw.dataimpulse.com:{port}",
       "ports": "10000-10099",
       "holdMinutes": 120,
       "username": "ВАШ_ЛОГИН__cr.{country}[;state.{state}][;city.{city}][;asn.{asn}]",
       "password": "ВАШ_ПАРОЛЬ"
-    },
-    "dataimpulse-sessid": {
-      "note": "НЕ ПОДТВЕРЖДЕНО: липкость меткой на ротируемом порту (824 socks5, 823 http) через sessid и sessttl (минуты) из документации. Если проверка покажет, что работает, — можно пользоваться этой учёткой вместо портов.",
-      "server": "socks5://gw.dataimpulse.com:824",
-      "username": "ВАШ_ЛОГИН__cr.{country}[;state.{state}][;city.{city}][;asn.{asn}];sessid.{session};sessttl.{ttl}",
-      "password": "ВАШ_ПАРОЛЬ",
-      "ttl": 120
     },
     "nodemaven": {
       "note": "СВЕРИТЬ С КАБИНЕТОМ: синтаксис NodeMaven не подтверждён (вид примерно user-country-…-city-…-isp-…-sid-…-ttl-…). Скопируйте строку из генератора в кабинете и замените в ней значения на {country}, {city}, {session}, {ttl}.",

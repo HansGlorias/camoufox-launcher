@@ -2080,6 +2080,13 @@ function New-ProxyCard($s) {
         $acc = (Read-ProxyAccounts).Accounts[$ref.Account]
         $rows += @{ K = 'Учётка'; V = ('{0}{1}' -f $ref.Account, $(if ($acc -and $acc.Server) { " · $($acc.Server)" } else { '' })) }
         $rows += @{ K = 'Фильтр'; V = $(if ($ref.Values.Count) { (@($ref.Values.Keys | ForEach-Object { "$_=$($ref.Values[$_])" }) -join ' ') } else { 'нет (любой IP учётки)' }); Mono = $true }
+        $learned = @(@($ref.Learned) | Where-Object { $ref.Values.Contains($_) })
+        if ($learned.Count) {
+            $what = @($learned | ForEach-Object { switch ($_) { 'asn' { "провайдер AS$($ref.Values['asn'])" } 'state' { "регион $($ref.Values['state'])" } default { "$_=$($ref.Values[$_])" } } })
+            $rows += @{ K = 'Закреплено'; V = (($what -join ', ') + ' — автопривязка по первому IP') }
+        } elseif (-not $s.ProxyPin -and (Read-ProxyAccounts).Options['autoPin']) {
+            $rows += @{ K = 'Закреплено'; V = 'пока ничего: провайдер и регион возьмутся с первого удачного IP' }
+        }
         $rows += @{ K = 'Сеанс'; V = $(if ($ref.SessionId) { "$(if ($s.Proxy) { $s.Proxy.Label } else { Get-ProxySessionLabel $ref.SessionId $ref.N }) (заход № $($ref.N))" } else { 'метка появится при первой проверке' }); Mono = $true }
         $pinText = if ($s.ProxyPin) { Format-ProxyPin $s.ProxyPin (Read-ProxyAccounts).Options['radiusKm'] } else { 'ещё нет — запомнится при первой удачной проверке' }
         $rows += @{ K = 'Привязка'; V = $pinText }
@@ -2098,6 +2105,11 @@ function New-ProxyCard($s) {
         $newIp.ToolTip = 'Следующая метка сеанса (n + 1) и проверка. Открытый браузер останется на прежнем IP до перезапуска.'
         $newIp.Margin = '0,0,8,6'
         [void]$buttons.Children.Add($newIp)
+        $repin = New-Button 'Перепривязать' ([string][char]0xE895) { param($n) Start-ProxyRepin $n } $name
+        $repin.IsEnabled = -not $running
+        $repin.ToolTip = 'Снять привязку и то, что автопривязка дописала в фильтр (провайдер, регион), и взять заново — по возможности провайдера и регион, которых нет у других личностей. Не найдётся подходящий IP — останется старая привязка.'
+        $repin.Margin = '0,0,8,6'
+        [void]$buttons.Children.Add($repin)
         $pinBtn = New-Button 'Привязка…' ([string][char]0xE707) { param($n) Edit-IdentityProxyPin $n } $name
         $pinBtn.Margin = '0,0,8,6'
         [void]$buttons.Children.Add($pinBtn)
@@ -2165,12 +2177,25 @@ function New-ProxyCard($s) {
                 $i = $d['Info']
                 $rows += @{ K = 'Провайдер'; V = $(if ($null -ne $i['Asn']) { "AS$($i['Asn']) $($i['AsnOrg'])$(if ($i['AsnSource'] -eq 'ip-api') { ' (по ip-api)' })" } else { 'не определился' }) }
                 $flags = @()
-                if ($i['City']) { $flags += "ip-api: $($i['City'])" }
+                $place = @(@($i['City'], $i['Region']) | Where-Object { $_ } | Select-Object -Unique)
+                if ($place.Count) { $flags += "ip-api: $($place -join ', ')" }
                 if ($i['Mobile']) { $flags += 'мобильный' }
                 if ($i['Hosting']) { $flags += 'дата-центр' }
                 if ($flags.Count) { $rows += @{ K = 'Онлайн'; V = ($flags -join ' · ') } }
-                if ($d['PinCreated']) { $rows += New-Text ('Привязка запомнена: ' + $d['Pin']) 'OkBrush' 12.5 }
+                if ($d['PinCreated']) { $rows += New-Text ($(if ($d['Repinned']) { 'Перепривязано: ' } else { 'Привязка запомнена: ' }) + $d['Pin']) 'OkBrush' 12.5 }
+                $learnedNow = $d['Learned']
+                if ($learnedNow -is [System.Collections.IDictionary] -and $learnedNow.Count) {
+                    $rows += New-Text ('В фильтр дописано: ' + (@($learnedNow.Keys | ForEach-Object { "$_=$($learnedNow[$_])" }) -join ' ') + ' — со следующего захода логин с ними') 'OkBrush' 12.5
+                }
                 foreach ($w in @($d['Warnings'] | Where-Object { $_ })) { $rows += New-Text "! $w" 'WarnBrush' 12.5 }
+                # Провайдер и регион совпали с другой личностью — предложить взять ещё раз.
+                if (@($d['Owners'] | Where-Object { $_ }).Count -and -not $d['Repinned']) {
+                    $again = New-Button 'Взять другие провайдера и регион' ([string][char]0xE895) { param($n) Start-ProxyCheck $n -Repin } $name
+                    $again.ToolTip = 'То же, что «Перепривязать»: новый IP, по возможности с провайдером и регионом, которых нет у других личностей'
+                    $again.Margin = '0,4,0,4'
+                    $again.HorizontalAlignment = 'Left'
+                    $rows += $again
+                }
                 if (@($d['Attempts']).Count -gt 1) { foreach ($a in @($d['Attempts'])) { $rows += @{ NoLabel = $true; V = "· $a"; Mono = $true } } }
             }
             if ($d['Geo']) {
@@ -2196,13 +2221,25 @@ function New-ProxyCard($s) {
     return New-Card 'Прокси' $rows $tone
 }
 
-function Start-ProxyCheck([string]$Name, [switch]$NewIp) {
+function Start-ProxyCheck([string]$Name, [switch]$NewIp, [switch]$Repin) {
     if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON: проверка пишет метку сеанса в личность' 'warn'; return }
     $script:ProxyResults.Remove($Name)
-    if (Start-BackgroundTask "proxy:$Name" 'proxy-check' @{ name = $Name; newIp = [bool]$NewIp } 'Complete-ProxyCheck' $Name) {
-        Set-Status $(if ($NewIp) { "«$Name»: беру следующую метку сеанса…" } else { "Проверяю прокси «$Name»…" })
+    if (Start-BackgroundTask "proxy:$Name" 'proxy-check' @{ name = $Name; newIp = [bool]$NewIp; repin = [bool]$Repin } 'Complete-ProxyCheck' $Name) {
+        Set-Status $(if ($Repin) { "«$Name»: перепривязываю — ищу IP с другими провайдером и регионом…" } elseif ($NewIp) { "«$Name»: беру следующую метку сеанса…" } else { "Проверяю прокси «$Name»…" })
         if ($script:Current -and $script:Current.Name -eq $Name) { Show-Overview $script:Current }
     }
+}
+
+# «Перепривязать»: снять привязку и дописанное автопривязкой, взять заново.
+function Start-ProxyRepin([string]$Name) {
+    $s = Get-ProfileSummary (Get-IdentityPath $Name)
+    if ($s.ProxyPin) {
+        $answer = Show-Dialog -Title "Перепривязать «$Name»?" -Buttons @('Перепривязать', 'Отмена') `
+            -Message ("Сейчас: $(Format-ProxyPin $s.ProxyPin (Read-ProxyAccounts).Options['radiusKm']).`n" +
+                      'Лаунчер возьмёт новый IP только по стране (и тому, что вы задали в фильтре сами), запомнит его провайдера и регион и будет держать их дальше. По возможности — не те, что у других личностей. Не найдётся подходящий IP — останется старая привязка.')
+        if ($answer.Index -ne 0) { return }
+    }
+    Start-ProxyCheck $Name -Repin
 }
 
 # Проверка перед запуском закончилась: удача — запуск с этим сеансом.
@@ -2217,7 +2254,7 @@ function Complete-ProxyLaunch($Result, $Name) {
     $d = $Result['data']
     if ($script:Running[$Name]) { Set-Status "«$Name» уже запущена" 'warn'; return }
     $script:WarnLog.Clear()
-    try { $session = Get-IdentityProxySession $Name ([int]$d['N']) ([string]$d['Ip']) ([bool]$d['IPv6']) $d['Port'] }
+    try { $session = Get-IdentityProxySession $Name ([int]$d['N']) ([string]$d['Ip']) ([bool]$d['IPv6']) $d['Port'] $d['Values'] }
     catch { Set-Status "«$Name» не запущена: $($_.Exception.Message)" 'err'; return }
     $session | Add-Member -NotePropertyName Info -NotePropertyValue $d['Info']
     $plan = Get-LaunchPlan (Get-IdentityPath $Name) $session
@@ -2278,8 +2315,8 @@ function Edit-IdentityProxyPin([string]$Name) {
     if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
     $s = Get-ProfileSummary (Get-IdentityPath $Name)
     $answer = Show-Dialog -Title "Привязка прокси «$Name»" -WithInput -InputText (Format-ProxyPinText $s.ProxyPin) -Buttons @('Сохранить', 'Отмена') `
-        -Message ("Что держится от захода к заходу, хотя IP каждый раз новый: country=ID (страна), asn=7713 или asn=4775,132199 (провайдер), near=широта,долгота и radius=км (район: так надёжнее названия города — GeoIP путает, например, Кесон-Сити и Макати), tz=Asia/Jakarta (пояс), city=Jakarta (подпись).`n" +
-                  'Пусто — сбросить: привязка запомнится заново при следующей удачной проверке.') `
+        -Message ("Что держится от захода к заходу, хотя IP каждый раз новый: country=ID (страна), asn=7713 или asn=4775,132199 (провайдер), near=широта,долгота и radius=км (район: так надёжнее названия города — GeoIP путает, например, Кесон-Сити и Макати), tz=Asia/Jakarta (пояс), region=West_Java и city=Jakarta (подписи; регион ещё и для разнесения личностей).`n" +
+                  'Пусто — сбросить: привязка (и то, что автопривязка дописала в фильтр) запомнится заново при следующей удачной проверке.') `
         -Validate { param($text) if (-not $text.Trim()) { return $null }; try { [void](ConvertFrom-ProxyPinText $text.Trim()); return $null } catch { return $_.Exception.Message } }
     if ($answer.Index -ne 0) { return }
     $saved = Set-IdentityProxyPin $Name $answer.Text

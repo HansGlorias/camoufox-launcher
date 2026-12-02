@@ -10,7 +10,7 @@
     Итог — {"ok": true, "data": ...} или {"ok": false, "error": "..."}.
 
     Виды:
-      proxy-check     {name, newIp}                       Test-IdentityProxy (с учёткой — подбор метки сеанса)
+      proxy-check     {name, newIp, repin}                Test-IdentityProxy (с учёткой — подбор метки сеанса)
       proxy-apply     {name, check}                       Set-IdentityFromProxyCheck
       generate        {name, os, proxy, country, preset, drawnScreen}  New-GeneratedIdentity
       releases        {}                                  релизы движка на GitHub
@@ -70,7 +70,7 @@ try {
     switch ($Kind) {
         'proxy-check' {
             Add-Log "проверяю прокси личности $($req['name'])..."
-            $data = Test-IdentityProxy $req['name'] -NewIp:([bool]$req['newIp']) -Progress { param($t) Add-Log $t }
+            $data = Test-IdentityProxy $req['name'] -NewIp:([bool]$req['newIp']) -Repin:([bool]$req['repin']) -Progress { param($t) Add-Log $t }
         }
         'proxy-apply' {
             $c = $req['check']

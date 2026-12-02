@@ -41,7 +41,9 @@
       -CheckProxy -Profile x [-ApplyProxy] [-NewIp]  адрес выхода прокси, страна, пояс и что в личности
                           не сходится; -ApplyProxy вписывает пояс, координаты и WebRTC (как в окне).
                           Прокси через учётку: подбор метки сеанса, ASN, привязка, журнал IP;
-                          -NewIp — сразу следующая метка («Сменить IP»)
+                          -NewIp — сразу следующая метка («Сменить IP»); -Repin — перепривязать:
+                          снять привязку и дописанное автопривязкой (asn, state) и взять заново,
+                          по возможности с провайдером и регионом, которых нет у других личностей
       -New -Profile x -Proxy socks5://логин:пароль@host:port [-Country XX] [-Locale ru-RU,ru] [-OS os]
                           новая личность через camoucore под страну выхода прокси (нужен
                           install-runtime.cmd); без -Proxy — под -Country; -PresetScreen — экран
@@ -51,7 +53,9 @@
 
     Личность с прокси через учётку (@учётка) перед каждым запуском проверяет IP:
     метка сеанса -> адрес выхода -> страна, пояс, ASN, расстояние до привязки и
-    журнал IP; не подошло — следующая метка. -NewIp при запуске — начать со следующей.
+    журнал IP; не подошло — следующая метка. -NewIp при запуске — начать со следующей,
+    -Repin — перепривязать и запустить. Автопривязка: первый заход — с фильтром личности
+    (обычно только страна), его провайдер и регион дописываются в фильтр, дальше держатся.
 
     Переключатели личности ("switches" в её JSON, в окне — карточка «Переключатели»):
       realMedia (false) настоящие микрофон и камера вместо подменённых
@@ -123,6 +127,7 @@ param(
     [string]$Country,
     [string]$Locale,
     [switch]$NewIp,
+    [switch]$Repin,
     [switch]$ProxyAccounts,
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$BrowserArgs
 )
@@ -642,6 +647,9 @@ function Show-ProfileInfo([string]$Path) {
     if ($s.Proxy -or $s.ProxyRef) {
         Write-Host ('Прокси   : ' + $s.ProxyText + $(if ($s.ProxyRef -and $s.ProxyRef.SessionId) { " · сеанс $(if ($s.Proxy) { $s.Proxy.Label } else { Get-ProxySessionLabel $s.ProxyRef.SessionId $s.ProxyRef.N })" } else { '' }))
         if ($s.ProxyRef) { Write-Host ('Привязка : ' + $(if ($s.ProxyPin) { Format-ProxyPin $s.ProxyPin } else { 'ещё нет (запомнится при первой проверке)' })) }
+        if ($s.ProxyRef -and @($s.ProxyRef.Learned).Count) {
+            Write-Host ('Автопривязка: ' + (@($s.ProxyRef.Learned | ForEach-Object { "$_=$($s.ProxyRef.Values[$_])" }) -join ' ') + ' (снять и взять заново: -CheckProxy -Repin)')
+        }
     }
 
     $renderer = [string]$s.Config['webGl:renderer']
@@ -747,8 +755,8 @@ if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое
 
 # Порядок ниже фиксирован; при нескольких режимах честно предупреждаем, какой
 # из них выполнится, вместо молчаливого выбора.
-if ($NewIp -and ($List -or $Presets -or $Validate -or $New -or $Generate -or $Edit -or $Info -or $ProxyAccounts -or $DryRun)) {
-    Fail '-NewIp — только с -CheckProxy или при запуске личности'
+if (($NewIp -or $Repin) -and ($List -or $Presets -or $Validate -or $New -or $Generate -or $Edit -or $Info -or $ProxyAccounts -or $DryRun)) {
+    Fail '-NewIp и -Repin — только с -CheckProxy или при запуске личности'
 }
 $modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'CheckProxy', 'New', 'Generate', 'Edit', 'Info', 'Menu'
 $given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
@@ -885,8 +893,8 @@ if ($CheckProxy) {
     if (-not (Test-Path -LiteralPath (Get-IdentityPath $Profile))) { Fail "личность не найдена: $(Get-IdentityPath $Profile)" }
     if (-not $Json) { Write-Host "проверяю прокси '$Profile'..." -ForegroundColor DarkGray }
     $say = { param($t) if (-not $Json) { Write-Host "  $t" -ForegroundColor DarkGray } }
-    try { $check = Test-IdentityProxy $Profile -NewIp:$NewIp -Progress $say } catch { Fail $_.Exception.Message }
-    if ($NewIp -and -not $check.IsRef) { Warn '-NewIp действует только для прокси через учётку: здесь адрес задан жёстко' }
+    try { $check = Test-IdentityProxy $Profile -NewIp:$NewIp -Repin:$Repin -Progress $say } catch { Fail $_.Exception.Message }
+    if (($NewIp -or $Repin) -and -not $check.IsRef) { Warn '-NewIp и -Repin действуют только для прокси через учётку: здесь адрес задан жёстко' }
     $applied = $false
     if ($ApplyProxy -and $check.Diff.Count) {
         $saved = Set-IdentityFromProxyCheck $Profile $check
@@ -903,6 +911,8 @@ if ($CheckProxy) {
             $o['Label'] = $check.Label; $o['N'] = $check.N; $o['Port'] = $check.Port; $o['Asn'] = $check.Info.Asn; $o['AsnOrg'] = $check.Info.AsnOrg
             $o['City'] = $check.Info.City; $o['Hosting'] = $check.Info.Hosting; $o['Mobile'] = $check.Info.Mobile
             $o['Pin'] = $check.Pin; $o['PinCreated'] = $check.PinCreated; $o['Warnings'] = @($check.Warnings); $o['Attempts'] = @($check.Attempts)
+            $o['Region'] = $check.Info.Region; $o['Filter'] = $check.Filter; $o['Learned'] = $check.Learned; $o['Owners'] = @($check.Owners)
+            $o['DroppedState'] = $check.DroppedState; $o['Repinned'] = $check.Repinned
         }
         [pscustomobject]$o | ConvertTo-Json -Depth 4
         return
@@ -911,13 +921,17 @@ if ($CheckProxy) {
     Write-Host ("{0}: выход {1} ({2} мс), {3}" -f $check.Proxy, $check.Ip, $check.Ms, $where) -ForegroundColor Green
     if ($check.IsRef) {
         Write-Host ("  сеанс {0} · {1}" -f $check.Label, (Format-ProxyIpInfo $check.Info))
-        Write-Host ("  привязка: {0}{1}" -f $check.Pin, $(if ($check.PinCreated) { ' (запомнена сейчас)' } else { '' }))
+        Write-Host ("  привязка: {0}{1}" -f $check.Pin, $(if ($check.Repinned) { ' (перепривязано)' } elseif ($check.PinCreated) { ' (запомнена сейчас)' } else { '' }))
+        if ($check.Learned -and $check.Learned.Count) {
+            Write-Host ("  автопривязка: в фильтр дописано {0} — теперь {1}" -f (@($check.Learned.Keys | ForEach-Object { "$_=$($check.Learned[$_])" }) -join ' '), $check.Filter)
+        }
         $check.Warnings | ForEach-Object { Write-Host "  ! $_" -ForegroundColor Yellow }
         $s = Get-ProfileSummary (Get-IdentityPath $Profile)
-        $last = @(Get-IdentityProxyJournal $Profile $s.ProxyRef.SessionId 5)
-        if ($last.Count) {
+        # Не $last: это ключ -Last скрипта (переменные без учёта регистра).
+        $recent = @(Get-IdentityProxyJournal $Profile $s.ProxyRef.SessionId 5)
+        if ($recent.Count) {
             Write-Host '  журнал:' -ForegroundColor DarkGray
-            foreach ($e in $last) { Write-Host ('    {0} {1} {2} {3}{4}' -f $e.t, $(if ($e.ok) { '+' } else { '-' }), $e.label, $(if ($e.ip) { $e.ip } else { '—' }), $(if ($e.why) { "  $($e.why)" } else { '' })) -ForegroundColor DarkGray }
+            foreach ($e in $recent) { Write-Host ('    {0} {1} {2} {3}{4}' -f $e.t, $(if ($e.ok) { '+' } else { '-' }), $e.label, $(if ($e.ip) { $e.ip } else { '—' }), $(if ($e.why) { "  $($e.why)" } else { '' })) -ForegroundColor DarkGray }
         }
     }
     if (-not $check.Diff.Count) {
@@ -1053,7 +1067,7 @@ $summary.Warnings | ForEach-Object { Warn $_ }
 if ($summary.Errors.Count) {
     Fail ("профиль '{0}': {1}" -f $ProfileName, ($summary.Errors -join "`n"))
 }
-if ($NewIp -and -not $summary.ProxyRef) { Warn '-NewIp действует только для прокси через учётку (@учётка)' }
+if (($NewIp -or $Repin) -and -not $summary.ProxyRef) { Warn '-NewIp и -Repin действуют только для прокси через учётку (@учётка)' }
 
 # Прокси через учётку: перед запуском — свой IP этого захода (метка сеанса,
 # ASN, привязка, журнал). -DryRun сеть не трогает и показывает логин с текущей меткой.
@@ -1061,9 +1075,10 @@ if ($summary.ProxyRef -and -not $DryRun) {
     if ($summary.BrowserDataDir -and (Test-BrowserProfileInUse $summary.BrowserDataDir)) { Fail "браузер с личностью '$ProfileName' уже открыт" }
     if (-not $Json) { Write-Host "прокси: подбираю IP для '$ProfileName' ($($summary.ProxyText))..." -ForegroundColor DarkGray }
     $say = { param($t) if ($Json) { [Console]::Error.WriteLine($t) } else { Write-Host "  $t" -ForegroundColor DarkGray } }
-    try { $session = Resolve-IdentityProxySession $ProfileName -NewIp:$NewIp -Progress $say } catch { Fail $_.Exception.Message }
+    try { $session = Resolve-IdentityProxySession $ProfileName -NewIp:$NewIp -Repin:$Repin -Progress $say } catch { Fail $_.Exception.Message }
     $session.Warnings | ForEach-Object { Warn $_ }
-    if ($session.PinCreated) { Warn ("привязка прокси запомнена: " + (Format-ProxyPin $session.Pin)) }
+    if ($session.PinCreated) { Warn ("привязка прокси $(if ($session.Repinned) { 'перепривязана' } else { 'запомнена' }): " + (Format-ProxyPin $session.Pin)) }
+    if ($session.Learned.Count) { Warn ("автопривязка: в фильтр дописано " + (@($session.Learned.Keys | ForEach-Object { "$_=$($session.Learned[$_])" }) -join ' ')) }
     $plan = Get-LaunchPlan $path $session
     $summary = $plan.Summary
     if ($summary.Errors.Count) { Fail ("профиль '{0}': {1}" -f $ProfileName, ($summary.Errors -join "`n")) }

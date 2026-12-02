@@ -351,10 +351,10 @@ function Get-ProxyExitIp($Proxy, [int]$TimeoutSec = 20) {
 # в личности с ними не сходится. Прокси через учётку проверяется так же, как
 # перед запуском (Resolve-IdentityProxySession): с перебором меток, привязкой
 # и журналом; $NewIp — начать со следующей метки.
-function Test-IdentityProxy([string]$Name, [switch]$NewIp, [scriptblock]$Progress) {
+function Test-IdentityProxy([string]$Name, [switch]$NewIp, [switch]$Repin, [scriptblock]$Progress) {
     $summary = Get-ProfileSummary (Get-IdentityPath $Name)
     if ($summary.ProxyRef) {
-        $s = Resolve-IdentityProxySession $Name -NewIp:$NewIp -Progress $Progress
+        $s = Resolve-IdentityProxySession $Name -NewIp:$NewIp -Repin:$Repin -Progress $Progress
         $config = $summary.Config
         $i = $s.Info
         $geo = $null
@@ -371,9 +371,10 @@ function Test-IdentityProxy([string]$Name, [switch]$NewIp, [scriptblock]$Progres
             }
         }
         return [pscustomobject]@{
-            Name = $Name; Proxy = $summary.ProxyText; Ip = $s.Ip; Ms = $s.Ms; IPv6 = $s.IPv6
+            Name = $Name; Proxy = $(if ($s.Filter) { $s.Filter } else { $summary.ProxyText }); Ip = $s.Ip; Ms = $s.Ms; IPv6 = $s.IPv6
             Geo = $geo; GeoError = $i.GeoError; Diff = $diff; IsRef = $true
             Label = $s.Label; N = $s.N; Port = $s.Port; Info = $i; Pin = $(if ($s.Pin) { Format-ProxyPin $s.Pin }); PinCreated = $s.PinCreated
+            Values = $s.Values; Learned = $s.Learned; Owners = @($s.Owners); DroppedState = $s.DroppedState; Repinned = $s.Repinned; Filter = $s.Filter
             Warnings = @($s.Warnings); Attempts = @($s.Attempts | ForEach-Object { '{0}: {1}{2}' -f $_.Label, $(if ($_.Ip) { "$($_.Ip) " } else { '' }), $(if ($_.Problems.Count) { '— ' + ($_.Problems -join '; ') } else { '— подходит' }) })
         }
     }
@@ -457,6 +458,14 @@ function New-GeneratedIdentity {
         $ref.Port = $found.Port
         $exit = $found.Exit
         $pin = New-ProxyPinFromInfo $found.Info $ref.Values ([double]$options['radiusKm'])
+        # Автопривязка: провайдер и регион первого IP — в фильтр личности.
+        if ($options['autoPin']) {
+            $add = Get-ProxyAutoValues $ref $account $found.Info
+            foreach ($k in $add.Keys) { $ref.Values[$k] = $add[$k]; $ref.Learned = @($ref.Learned) + $k }
+            if ($add.Count) { & $say ('автопривязка: в фильтр дописано ' + (@($add.Keys | ForEach-Object { "$_=$($add[$_])" }) -join ' ')) }
+        }
+        $owners = @(Get-ProxyPinOwners @(Get-OtherProxyPins $Name) $pin $options['radiusKm'])
+        if ($owners.Count) { & $say "внимание: провайдер и регион — как у $(Format-IdentityNameList $owners); развести: -CheckProxy -Repin или «Перепривязать» в окне" }
         $geo = @{ country = $found.Info.Country }
         if (-not $Country) { $Country = $found.Info.Country }
         if (-not $Country) { throw "страна выхода $($exit.Ip) не определилась: нужен генератор с базой GeoIP" }
@@ -530,6 +539,8 @@ function Set-IdentityProxy([string]$Name, [string]$Text) {
         if ($old) {
             $ref.SessionId = $old.SessionId; $ref.N = $old.N; if ($old.Account -eq $ref.Account) { $ref.Port = $old.Port }
             $keepPin = $old.Account -eq $ref.Account -and (Format-ProxyRefText $old) -eq (Format-ProxyRefText $ref)
+            # Тот же фильтр — дописанное автопривязкой остаётся её (снимется при «Перепривязать»).
+            if ($keepPin) { $ref.Learned = @($old.Learned) }
         }
         $new = [ordered]@{ proxy = (ConvertFrom-ProxyRef $ref) }
         if ($keepPin -and $doc.Contains('proxyPin')) { $new['proxyPin'] = $doc['proxyPin'] }

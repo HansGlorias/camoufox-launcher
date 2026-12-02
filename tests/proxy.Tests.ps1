@@ -21,10 +21,10 @@ function New-TestAccountsFile([string]$Dir, $Accounts, $Options) {
     return $path
 }
 
-function New-TestInfo([string]$Ip, [string]$Country = 'ID', $Asn = 7713, [double]$Lat = -6.2087, [double]$Lon = 106.8455, [string]$Tz = 'Asia/Jakarta') {
+function New-TestInfo([string]$Ip, [string]$Country = 'ID', $Asn = 7713, [double]$Lat = -6.2087, [double]$Lon = 106.8455, [string]$Tz = 'Asia/Jakarta', [string]$Region = $null) {
     return [pscustomobject]@{
         Ip = $Ip; Country = $Country; TimeZone = $Tz; Lat = $Lat; Lon = $Lon; Asn = $Asn; AsnOrg = 'Telkom'
-        AsnSource = 'DB-IP'; City = 'Jakarta'; Hosting = $false; Mobile = $false; ProxyFlag = $false; OnlineIp = $Ip
+        AsnSource = 'DB-IP'; Region = $Region; City = 'Jakarta'; Hosting = $false; Mobile = $false; ProxyFlag = $false; OnlineIp = $Ip
         GeoError = $null; AsnError = $null; OnlineError = $null
     }
 }
@@ -74,7 +74,8 @@ Describe 'Учётки поставщиков' {
         $ProxyAccountsFile = New-TestAccountsFile (Join-Path $TestDrive 'acc1') ([ordered]@{ di = [ordered]@{ server = 'http://h:1'; username = 'u{session}' } }) ([ordered]@{ maxTries = 3 })
         $r = Read-ProxyAccounts
         $r.Options['maxTries'] | Should Be 3
-        $r.Options['radiusKm'] | Should Be 50
+        $r.Options['radiusKm'] | Should Be 75
+        $r.Options['autoPin'] | Should Be $true
         @($r.Errors).Count | Should Be 0
         $ProxyAccountsFile = New-TestAccountsFile (Join-Path $TestDrive 'acc2') ([ordered]@{}) ([ordered]@{ maxTry = 3 })
         (Read-ProxyAccounts).Errors -join ' ' | Should Match 'maxTry'
@@ -445,5 +446,215 @@ Describe 'Липкость портом (DataImpulse sticky: порт на ли�
         $s = Resolve-IdentityProxySession 'r1' -NewIp
         $s.Port | Should Not Be 10002
         (Read-ProfileDocument (Join-Path $ProfilesDir 'r1.json'))['proxy']['port'] | Should Be $s.Port
+    }
+}
+
+Describe 'Автопривязка: провайдер и регион с первого IP' {
+    $AutoTemplate = 'user__cr.{country}[;state.{state}][;city.{city}][;asn.{asn}];sessid.{session};sessttl.{ttl}'
+    $ProxyAccountsFile = New-TestAccountsFile (Join-Path $TestDrive 'acc-a') ([ordered]@{
+        di = [ordered]@{ server = 'socks5://gw.example.com:824'; username = $AutoTemplate; password = 'pw'; ttl = 120 }
+    }) ([ordered]@{ maxTries = 4; onlineCheck = $false })
+    $script:AutoExits = @{}
+    Mock Get-ProxyExitIp {
+        $x = $script:AutoExits[$Proxy.Label]
+        if ($x -is [string]) { $ex = New-Object Exception $x; $ex.Data['kind'] = 'noip'; throw $ex }
+        if (-not $x) { throw "в тесте нет выхода для метки $($Proxy.Label)" }
+        $script:AutoLogins += $Proxy.Username
+        [pscustomobject]@{ Ip = $x.Ip; Ms = 5; Service = 'mock'; IPv6 = $false }
+    }
+    Mock Get-ProxyIpInfo {
+        foreach ($v in $script:AutoExits.Values) { if ($v -isnot [string] -and $v.Ip -eq $Ip) { return $v } }
+        throw "в тесте нет адреса $Ip"
+    }
+    function New-AutoIdentity([string]$Dir, [string]$Name, $Values, $Learned, $Pin) {
+        [void][IO.Directory]::CreateDirectory($Dir)
+        $p = [ordered]@{ account = 'di'; values = $Values }
+        if ($Learned) { $p['learned'] = @($Learned) }
+        $p['sessionId'] = 'auto0001'; $p['n'] = 1
+        $doc = [ordered]@{ proxy = $p }
+        if ($Pin) { $doc['proxyPin'] = $Pin }
+        $doc['config'] = [ordered]@{ timezone = 'Asia/Jakarta' }
+        [IO.File]::WriteAllText((Join-Path $Dir "$Name.json"), (ConvertTo-IdentityText $doc))
+    }
+    function Use-AutoDir([string]$Dir) {
+        $script:AutoLogins = @()
+        return $Dir
+    }
+
+    It 'токен региона: нижний регистр, без пробелов и диакритики' {
+        ConvertTo-ProxyRegionToken 'West Java' | Should BeExactly 'westjava'
+        ConvertTo-ProxyRegionToken 'West Java' '_' | Should BeExactly 'west_java'
+        ConvertTo-ProxyRegionToken 'Jakarta' | Should BeExactly 'jakarta'
+        ConvertTo-ProxyRegionToken ('{0}{1} N{2}ng' -f [char]0x0110, [char]0x00E0, [char]0x1EB5) | Should BeExactly 'danang'
+        ConvertTo-ProxyRegionToken 'Metro Manila' | Should BeExactly 'metromanila'
+        ConvertTo-ProxyRegionToken '' | Should BeNullOrEmpty
+    }
+    It 'что дописать: asn и state из шаблона; свой city — без state; state только из [ ]' {
+        $acc = Get-ProxyAccount 'di'
+        $info = New-TestInfo '202.159.20.1' -Asn 9340 -Region 'West Java'
+        $add = Get-ProxyAutoValues (ConvertFrom-ProxyRefText '@di country=id') $acc $info
+        @($add.Keys) | Should Be @('asn', 'state')
+        $add['state'] | Should Be 'westjava'
+        $add = Get-ProxyAutoValues (ConvertFrom-ProxyRefText '@di country=id city=jakarta asn=7713') $acc $info
+        $add.Count | Should Be 0
+        $hard = ConvertTo-ProxyAccount 'h' ([ordered]@{ server = 'socks5://h:824'; username = 'u__cr.{country};state.{state};asn.{asn};sessid.{session}' })
+        @((Get-ProxyAutoValues (ConvertFrom-ProxyRefText '@di country=id') $hard $info).Keys) | Should Be @('asn')
+        (ConvertTo-ProxyAccount 'x' ([ordered]@{ server = 'socks5://h:824'; username = 'u{session}'; stateJoin = '.' })).Errors -join ' ' | Should Match 'stateJoin'
+    }
+    It 'привязка с регионом; разнесение: тот же ASN и регион — совпадение, другой регион — нет' {
+        $a = ConvertTo-ProxyPin ([ordered]@{ country = 'ID'; asn = @(9340); region = 'Jakarta'; lat = -6.2; lon = 106.8; radiusKm = 75 })
+        $b = ConvertTo-ProxyPin ([ordered]@{ country = 'ID'; asn = @(9340); region = 'Jakarta'; lat = -6.6; lon = 106.8 })
+        $c = ConvertTo-ProxyPin ([ordered]@{ country = 'ID'; asn = @(9340); region = 'West Java'; lat = -6.9; lon = 107.6 })
+        $d = ConvertTo-ProxyPin ([ordered]@{ country = 'ID'; asn = @(7713); region = 'Jakarta' })
+        Test-ProxyPinOverlap $a $b | Should Be $true
+        Test-ProxyPinOverlap $a $c | Should Be $false
+        Test-ProxyPinOverlap $a $d | Should Be $false
+        # Без региона у одной — по радиусу.
+        $e = ConvertTo-ProxyPin ([ordered]@{ country = 'ID'; asn = @(9340); lat = -6.3; lon = 106.9 })
+        Test-ProxyPinOverlap $a $e | Should Be $true
+        @(Get-ProxyPinOwners @([pscustomobject]@{ Name = 'b'; Pin = $b }, [pscustomobject]@{ Name = 'c'; Pin = $c }) $a) | Should Be @('b')
+        $t = ConvertFrom-ProxyPinText (Format-ProxyPinText $c)
+        $t.Region | Should Be 'West Java'
+        Format-ProxyPin $c | Should Match 'West Java'
+    }
+    It 'первый заход только по стране; провайдер и регион дописываются в фильтр, следующий заход — с ними' {
+        $ProfilesDir = Use-AutoDir (Join-Path $TestDrive 'ids-a1')
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-AutoIdentity $ProfilesDir 'a1' ([ordered]@{ country = 'id' })
+        $script:AutoExits = @{ 'auto00011' = (New-TestInfo '202.159.20.11' -Asn 9340 -Region 'Jakarta') }
+        $s = Resolve-IdentityProxySession 'a1'
+        $s.Spec.Username | Should BeExactly 'user__cr.id;sessid.auto00011;sessttl.120'
+        @($s.Values.Keys) | Should Be @('country')
+        $s.Learned['asn'] | Should Be '9340'
+        $s.Learned['state'] | Should Be 'jakarta'
+        $s.Filter | Should Be '@di country=id asn=9340 state=jakarta'
+        $doc = Read-ProfileDocument (Join-Path $ProfilesDir 'a1.json')
+        $doc['proxy']['values']['asn'] | Should Be '9340'
+        @($doc['proxy']['learned']) | Should Be @('asn', 'state')
+        $doc['proxyPin']['region'] | Should Be 'Jakarta'
+        @($doc['proxyPin']['asn']) | Should Be @(9340)
+        # Окно запускает с тем фильтром, с которым проверка получила IP.
+        (Get-IdentityProxySession 'a1' 1 '202.159.20.11' $false $null $s.Values).Spec.Username | Should BeExactly $s.Spec.Username
+        # Следующий заход: логин уже с регионом и провайдером.
+        $s2 = Resolve-IdentityProxySession 'a1'
+        $s2.Spec.Username | Should BeExactly 'user__cr.id;state.jakarta;asn.9340;sessid.auto00011;sessttl.120'
+        $s2.PinCreated | Should Be $false
+        $s2.Learned.Count | Should Be 0
+    }
+    It 'провайдер и регион как у другой личности — предупреждение с предложением перепривязать' {
+        $ProfilesDir = Use-AutoDir (Join-Path $TestDrive 'ids-a2')
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-AutoIdentity $ProfilesDir 'other' ([ordered]@{ country = 'id' }) $null ([ordered]@{ country = 'ID'; asn = @(9340); region = 'Jakarta' })
+        New-AutoIdentity $ProfilesDir 'a2' ([ordered]@{ country = 'id' })
+        $script:AutoExits = @{ 'auto00011' = (New-TestInfo '202.159.20.12' -Asn 9340 -Region 'Jakarta') }
+        $s = Resolve-IdentityProxySession 'a2'
+        @($s.Owners) | Should Be @('other')
+        ($s.Warnings -join ' ') | Should Match 'как у «other».*Перепривязать'
+    }
+    It 'регион, которого поставщик не знает (503), выпадает; дальше провайдер и радиус' {
+        $ProfilesDir = Use-AutoDir (Join-Path $TestDrive 'ids-a3')
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-AutoIdentity $ProfilesDir 'a3' ([ordered]@{ country = 'id'; asn = '9340'; state = 'westjava' }) @('asn', 'state') `
+            ([ordered]@{ country = 'ID'; asn = @(9340); region = 'West Java'; lat = -6.9; lon = 107.6; radiusKm = 75 })
+        $script:AutoExits = @{ 'auto00011' = 'response 503 NO_RAY'; 'auto00012' = (New-TestInfo '202.159.43.1' -Asn 9340 -Lat -6.92 -Lon 107.62 -Region 'West Java') }
+        $s = Resolve-IdentityProxySession 'a3'
+        $s.Ip | Should Be '202.159.43.1'
+        $s.Spec.Username | Should BeExactly 'user__cr.id;asn.9340;sessid.auto00012;sessttl.120'
+        $s.DroppedState | Should Be 'westjava'
+        ($s.Warnings -join ' ') | Should Match 'state.westjava'
+        $doc = Read-ProfileDocument (Join-Path $ProfilesDir 'a3.json')
+        $doc['proxy']['values'].Contains('state') | Should Be $false
+        @($doc['proxy']['learned']) | Should Be @('asn')
+    }
+    It 'провайдер привязки не попадается — понятная ошибка с «Перепривязать», а не тихая смена' {
+        $ProfilesDir = Use-AutoDir (Join-Path $TestDrive 'ids-a4')
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-AutoIdentity $ProfilesDir 'a4' ([ordered]@{ country = 'id'; asn = '9340' }) @('asn') ([ordered]@{ country = 'ID'; asn = @(9340) })
+        $script:AutoExits = @{}
+        foreach ($i in 1..4) { $script:AutoExits["auto0001$i"] = New-TestInfo "36.80.0.$i" -Asn 17974 }
+        { Resolve-IdentityProxySession 'a4' } | Should Throw 'Перепривязать'
+        $doc = Read-ProfileDocument (Join-Path $ProfilesDir 'a4.json')
+        @($doc['proxyPin']['asn']) | Should Be @(9340)
+        $doc['proxy']['values']['asn'] | Should Be '9340'
+    }
+    It 'перепривязать: занятые провайдер и регион откладываются, берётся свободный' {
+        $ProfilesDir = Use-AutoDir (Join-Path $TestDrive 'ids-a5')
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-AutoIdentity $ProfilesDir 'other' ([ordered]@{ country = 'id' }) $null ([ordered]@{ country = 'ID'; asn = @(9340); region = 'Jakarta' })
+        New-AutoIdentity $ProfilesDir 'a5' ([ordered]@{ country = 'id'; asn = '9340'; state = 'jakarta' }) @('asn', 'state') `
+            ([ordered]@{ country = 'ID'; asn = @(9340); region = 'Jakarta' })
+        $script:AutoExits = @{
+            'auto00012' = (New-TestInfo '202.159.20.21' -Asn 9340 -Region 'Jakarta')
+            'auto00013' = (New-TestInfo '36.68.7.7' -Asn 7713 -Lat -6.9 -Lon 107.6 -Region 'West Java')
+        }
+        $s = Resolve-IdentityProxySession 'a5' -Repin
+        $s.Ip | Should Be '36.68.7.7'
+        $s.Repinned | Should Be $true
+        # Первый заход после перепривязки — только страна.
+        $script:AutoLogins[0] | Should BeExactly 'user__cr.id;sessid.auto00012;sessttl.120'
+        $doc = Read-ProfileDocument (Join-Path $ProfilesDir 'a5.json')
+        $doc['proxy']['values']['asn'] | Should Be '7713'
+        $doc['proxy']['values']['state'] | Should Be 'westjava'
+        $doc['proxyPin']['region'] | Should Be 'West Java'
+        $doc['proxy']['n'] | Should Be 3
+        $j = @(Read-ProxyJournal 0 $ProxyJournalPath | Where-Object { $_.name -eq 'a5' })
+        $j[0].ok | Should Be $false
+        $j[0].why | Should Match 'уже у «other»'
+    }
+    It 'перепривязать: свободных нет — берётся отложенный адрес с предупреждением' {
+        $ProfilesDir = Use-AutoDir (Join-Path $TestDrive 'ids-a6')
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-AutoIdentity $ProfilesDir 'other' ([ordered]@{ country = 'id' }) $null ([ordered]@{ country = 'ID'; asn = @(9340); region = 'Jakarta' })
+        New-AutoIdentity $ProfilesDir 'a6' ([ordered]@{ country = 'id' }) $null ([ordered]@{ country = 'ID'; asn = @(7713) })
+        $script:AutoExits = @{
+            'auto00012' = (New-TestInfo '202.159.20.31' -Asn 9340 -Region 'Jakarta')
+            'auto00013' = (New-TestInfo '202.159.20.32' -Asn 9340 -Region 'Jakarta')
+            'auto00014' = (New-TestInfo '202.159.20.33' -Asn 9340 -Region 'Jakarta')
+            'auto00015' = 'response 503'
+        }
+        $s = Resolve-IdentityProxySession 'a6' -Repin
+        $s.Ip | Should Be '202.159.20.31'
+        $s.N | Should Be 2
+        @($s.Owners) | Should Be @('other')
+        ($s.Warnings -join ' ') | Should Match 'не нашлось.*«other»'
+        $j = @(Read-ProxyJournal 0 $ProxyJournalPath | Where-Object { $_.name -eq 'a6' })
+        $j[-1].ok | Should Be $true
+        $j[-1].ip | Should Be '202.159.20.31'
+        @((Read-ProfileDocument (Join-Path $ProfilesDir 'a6.json'))['proxyPin']['asn']) | Should Be @(9340)
+    }
+    It 'перепривязать не вышло — старые привязка и фильтр остаются' {
+        $ProfilesDir = Use-AutoDir (Join-Path $TestDrive 'ids-a7')
+        $ProxyJournalPath = Join-Path $ProfilesDir '.proxy-journal.log'
+        $ProxyJournalLockPath = Join-Path $ProfilesDir '.proxy-journal.lock'
+        New-AutoIdentity $ProfilesDir 'a7' ([ordered]@{ country = 'id'; asn = '9340'; state = 'jakarta' }) @('asn', 'state') `
+            ([ordered]@{ country = 'ID'; asn = @(9340); region = 'Jakarta' })
+        $script:AutoExits = @{}
+        foreach ($i in 2..5) { $script:AutoExits["auto0001$i"] = New-TestInfo "202.159.20.4$i" -Country 'PH' -Asn 4775 }
+        { Resolve-IdentityProxySession 'a7' -Repin } | Should Throw 'за 4 попытки'
+        $doc = Read-ProfileDocument (Join-Path $ProfilesDir 'a7.json')
+        $doc['proxy']['values']['state'] | Should Be 'jakarta'
+        @($doc['proxy']['learned']) | Should Be @('asn', 'state')
+        $doc['proxyPin']['region'] | Should Be 'Jakarta'
+        $doc['proxy']['n'] | Should Be 6
+    }
+    It 'сброс привязки в окне снимает и дописанное автопривязкой; тот же фильтр в «Изменить» его сохраняет' {
+        $ProfilesDir = Use-AutoDir (Join-Path $TestDrive 'ids-a8')
+        New-AutoIdentity $ProfilesDir 'a8' ([ordered]@{ country = 'id'; asn = '9340'; state = 'jakarta' }) @('asn', 'state') `
+            ([ordered]@{ country = 'ID'; asn = @(9340); region = 'Jakarta' })
+        [void](Set-IdentityProxy 'a8' '@di country=id asn=9340 state=jakarta')
+        $doc = Read-ProfileDocument (Join-Path $ProfilesDir 'a8.json')
+        @($doc['proxy']['learned']) | Should Be @('asn', 'state')
+        $doc.Contains('proxyPin') | Should Be $true
+        [void](Set-IdentityProxyPin 'a8' '')
+        $doc = Read-ProfileDocument (Join-Path $ProfilesDir 'a8.json')
+        $doc.Contains('proxyPin') | Should Be $false
+        @($doc['proxy']['values'].Keys) | Should Be @('country')
+        $doc['proxy'].Contains('learned') | Should Be $false
     }
 }

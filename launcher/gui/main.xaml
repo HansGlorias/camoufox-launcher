@@ -406,8 +406,29 @@
                 </ToggleButton.Template>
               </ToggleButton>
               <Border x:Name="focus" CornerRadius="6" BorderThickness="1" BorderBrush="Transparent" IsHitTestVisible="False"/>
-              <ContentPresenter IsHitTestVisible="False" Margin="10,6,28,7" VerticalAlignment="Center"
+              <ContentPresenter x:Name="content" IsHitTestVisible="False" Margin="10,6,28,7" VerticalAlignment="Center"
                                 Content="{TemplateBinding SelectionBoxItem}" ContentTemplate="{TemplateBinding SelectionBoxItemTemplate}"/>
+              <!-- Поле ввода для IsEditable: без PART_EditableTextBox в редактируемый список нельзя печатать. -->
+              <TextBox x:Name="PART_EditableTextBox" Visibility="Collapsed" Margin="8,0,26,0" VerticalAlignment="Center">
+                <TextBox.Style>
+                  <Style TargetType="TextBox">
+                    <Setter Property="Background" Value="Transparent"/>
+                    <Setter Property="BorderThickness" Value="0"/>
+                    <Setter Property="Foreground" Value="{StaticResource TextBrush}"/>
+                    <Setter Property="CaretBrush" Value="{StaticResource TextBrush}"/>
+                    <Setter Property="SelectionBrush" Value="{StaticResource AccentBrush}"/>
+                    <Setter Property="Cursor" Value="IBeam"/>
+                    <Setter Property="Template">
+                      <Setter.Value>
+                        <ControlTemplate TargetType="TextBox">
+                          <ScrollViewer x:Name="PART_ContentHost" Background="Transparent" Focusable="False"
+                                        HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/>
+                        </ControlTemplate>
+                      </Setter.Value>
+                    </Setter>
+                  </Style>
+                </TextBox.Style>
+              </TextBox>
               <Popup x:Name="PART_Popup" Placement="Bottom" IsOpen="{TemplateBinding IsDropDownOpen}" AllowsTransparency="True"
                      Focusable="False" PopupAnimation="None">
                 <Border Background="#262A31" BorderBrush="#3A404A" BorderThickness="1" CornerRadius="6" Padding="3" Margin="0,3,0,0"
@@ -422,6 +443,11 @@
             <ControlTemplate.Triggers>
               <Trigger Property="IsKeyboardFocusWithin" Value="True"><Setter TargetName="focus" Property="BorderBrush" Value="#5B8CFF"/></Trigger>
               <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.45"/></Trigger>
+              <Trigger Property="IsEditable" Value="True">
+                <Setter TargetName="PART_EditableTextBox" Property="Visibility" Value="Visible"/>
+                <Setter TargetName="content" Property="Visibility" Value="Hidden"/>
+                <Setter Property="Cursor" Value="Arrow"/>
+              </Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
         </Setter.Value>

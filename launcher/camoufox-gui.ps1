@@ -3080,15 +3080,60 @@ function New-PxLabel([string]$Text) {
 function New-PxRow($Pairs) {
     $wrap = New-Object System.Windows.Controls.WrapPanel
     foreach ($p in $Pairs) {
-        $col = New-Object System.Windows.Controls.StackPanel
+        # DockPanel, а не StackPanel: поле тянется на высоту ряда, и списки
+        # (ниже текстовых полей) встают вровень с ними.
+        $col = New-Object System.Windows.Controls.DockPanel
         $col.Margin = '0,0,12,0'
-        [void]$col.Children.Add((New-PxLabel $p[0]))
+        $lab = New-PxLabel $p[0]
+        [System.Windows.Controls.DockPanel]::SetDock($lab, 'Top')
+        [void]$col.Children.Add($lab)
         # Подпись — и имя поля для UI Automation и экранных чтецов.
         [System.Windows.Automation.AutomationProperties]::SetName($p[1], $p[0])
         [void]$col.Children.Add($p[1])
         [void]$wrap.Children.Add($col)
     }
     return $wrap
+}
+
+# Страны выхода: сначала Юго-Восточная Азия, дальше частые. Список с вводом:
+# можно выбрать, начать печатать название или вписать любой код ISO.
+$PxCountries = [ordered]@{
+    ID = 'Индонезия'; PH = 'Филиппины'; VN = 'Вьетнам'; TH = 'Таиланд'; MY = 'Малайзия'; SG = 'Сингапур'
+    KH = 'Камбоджа'; MM = 'Мьянма'; LA = 'Лаос'; IN = 'Индия'; BD = 'Бангладеш'; PK = 'Пакистан'
+    JP = 'Япония'; KR = 'Южная Корея'; TW = 'Тайвань'; HK = 'Гонконг'; CN = 'Китай'; AU = 'Австралия'
+    KZ = 'Казахстан'; UZ = 'Узбекистан'; TR = 'Турция'; AE = 'ОАЭ'; SA = 'Саудовская Аравия'; EG = 'Египет'
+    NG = 'Нигерия'; ZA = 'ЮАР'; BR = 'Бразилия'; MX = 'Мексика'; AR = 'Аргентина'; CO = 'Колумбия'
+    US = 'США'; CA = 'Канада'; GB = 'Великобритания'; DE = 'Германия'; FR = 'Франция'; ES = 'Испания'
+    IT = 'Италия'; NL = 'Нидерланды'; PL = 'Польша'; UA = 'Украина'; RU = 'Россия'
+}
+
+function Format-PxCountry([string]$Code) {
+    $c = $Code.Trim().ToUpperInvariant()
+    if ($c -and $PxCountries.Contains($c)) { return "$($PxCountries[$c]) ($c)" }
+    return $c
+}
+
+function New-PxCountry([string]$Code, [bool]$AllowEmpty = $false) {
+    $combo = New-Object System.Windows.Controls.ComboBox
+    $combo.IsEditable = $true
+    $combo.IsTextSearchEnabled = $true
+    $combo.Width = 190
+    $combo.HorizontalAlignment = 'Left'
+    $combo.ToolTip = 'Выберите из списка, начните печатать название или впишите код ISO из двух букв'
+    if ($AllowEmpty) { [void]$combo.Items.Add('') }
+    foreach ($k in $PxCountries.Keys) { [void]$combo.Items.Add("$($PxCountries[$k]) ($k)") }
+    $combo.Text = Format-PxCountry $Code
+    return $combo
+}
+
+# Код страны из списка: «Индонезия (ID)», «ID», «id» → ID; название без кода —
+# поиск по списку; иначе текст как есть (проверка формата — у вызывающего).
+function Get-PxCountry($Combo) {
+    $t = ([string]$Combo.Text).Trim()
+    if ($t -match '\(([A-Za-z]{2})\)\s*$') { return $Matches[1].ToUpperInvariant() }
+    if ($t -match '^[A-Za-z]{2}$') { return $t.ToUpperInvariant() }
+    foreach ($k in $PxCountries.Keys) { if ($PxCountries[$k] -ieq $t) { return $k } }
+    return $t
 }
 
 function New-PxCombo($Items, [string]$Select, [double]$Width = 0) {
@@ -3168,7 +3213,7 @@ function New-ProxyAccountCard($a) {
 
     # Проверка: один заход, страна по желанию.
     $running = Test-TaskRunning "acc:$($a.Name)"
-    $country = New-PxField $(if ($script:PxF['CheckCountry']) { $script:PxF['CheckCountry'] } else { '' }) 'CountryField' 56
+    $country = New-PxCountry $(if ($script:PxF['CheckCountry']) { $script:PxF['CheckCountry'] } else { '' }) $true
     $country.ToolTip = 'Страна для проверки (пусто — любая)'
     $script:PxL['CheckCountryBox'] = $country
     $check = New-Button $(if ($running) { 'Проверяю…' } else { 'Проверить учётку' }) ([string][char]0xE9D9) { param($n) Start-ProxyAccountCheck $n } $a.Name 'BtnPrimary'
@@ -3195,7 +3240,8 @@ function New-ProxyAccountCard($a) {
 }
 
 function Start-ProxyAccountCheck([string]$Name) {
-    $country = if ($script:PxL['CheckCountryBox']) { $script:PxL['CheckCountryBox'].Text.Trim() } else { '' }
+    $country = if ($script:PxL['CheckCountryBox']) { Get-PxCountry $script:PxL['CheckCountryBox'] } else { '' }
+    if ($country -and $country -notmatch '^[A-Za-z]{2}$') { Set-Status "Страна «$country»: выберите из списка или впишите код из двух букв" 'warn'; return }
     $script:PxF['CheckCountry'] = $country
     $script:ProxyCheckResults.Remove($Name)
     if (Start-BackgroundTask "acc:$Name" 'account-check' @{ name = $Name; country = $country } 'Complete-ProxyAccountCheck' $Name) {
@@ -3350,7 +3396,7 @@ function New-ProxyLinesCard($a) {
     $l = $script:PxL
     $keep = $l['Values']
     if (-not $keep) { $keep = @{ country = ''; state = ''; city = ''; asn = ''; count = '10'; format = 'url' } }
-    $l.Country = New-PxField $keep['country'] 'CountryField' 56
+    $l.Country = New-PxCountry $keep['country'] $true
     $l.State = New-PxField $keep['state'] 'Field' 130
     $l.City = New-PxField $keep['city'] 'Field' 130
     $l.Asn = New-PxField $keep['asn'] 'Field' 90
@@ -3386,8 +3432,10 @@ function New-ProxyLinesCard($a) {
 function New-ProxyLinesUi([string]$Name) {
     $l = $script:PxL
     $l.Error.Text = ''
-    $values = [ordered]@{ country = $l.Country.Text.Trim().ToLowerInvariant(); state = $l.State.Text.Trim(); city = $l.City.Text.Trim(); asn = $l.Asn.Text.Trim() }
-    $l['Values'] = @{ country = $l.Country.Text.Trim(); state = $values.state; city = $values.city; asn = $values.asn; count = $l.Count.Text.Trim(); format = (Get-ComboTag $l.Format) }
+    $cc = Get-PxCountry $l.Country
+    if ($cc -and $cc -notmatch '^[A-Za-z]{2}$') { $l.Error.Text = "страна «$cc»: выберите из списка или впишите код из двух букв"; return }
+    $values = [ordered]@{ country = $cc.ToLowerInvariant(); state = $l.State.Text.Trim(); city = $l.City.Text.Trim(); asn = $l.Asn.Text.Trim() }
+    $l['Values'] = @{ country = $cc; state = $values.state; city = $values.city; asn = $values.asn; count = $l.Count.Text.Trim(); format = (Get-ComboTag $l.Format) }
     try {
         $count = 0
         if (-not [int]::TryParse($l.Count.Text.Trim(), [ref]$count)) { throw 'сколько строк: число' }
@@ -3427,7 +3475,7 @@ function New-ProxyBatchCard($a) {
     $running = Test-TaskRunning 'batch'
     $ready = Test-RuntimeReady
     $b.Account = $a.Name
-    $b.Country = New-PxField $last.Country 'CountryField' 56
+    $b.Country = New-PxCountry $last.Country
     $b.Count = New-PxField $last.Count 'Field' 60
     $b.Prefix = New-PxField $(if ($last.Prefix) { $last.Prefix } else { $last.Country.ToLowerInvariant() }) 'Field' 150
     $b.Prefix.ToolTip = 'id-test → id-test-1, id-test-2, … (номера — после уже занятых)'
@@ -3505,12 +3553,12 @@ function New-ProxyBatchReport($Res) {
 function Start-ProxyBatch {
     $b = $script:PxB
     $b.Error.Text = ''
-    $country = $b.Country.Text.Trim()
+    $country = Get-PxCountry $b.Country
     $count = 0
     $prefix = $b.Prefix.Text.Trim()
     $folder = $b.Folder.Text
     try {
-        if ($country -notmatch '^[A-Za-z]{2}$') { throw 'страна: код из двух букв (ID, PH, VN)' }
+        if ($country -notmatch '^[A-Za-z]{2}$') { throw 'страна: выберите из списка или впишите код из двух букв (ID, PH, VN)' }
         if (-not [int]::TryParse($b.Count.Text.Trim(), [ref]$count) -or $count -lt 1 -or $count -gt 100) { throw 'сколько: от 1 до 100' }
         if (-not (Test-ProfileName "$prefix-1")) { throw "префикс имени '$prefix': буквы, цифры, точка, «-», «_»" }
         $folder = ConvertTo-FolderName $folder

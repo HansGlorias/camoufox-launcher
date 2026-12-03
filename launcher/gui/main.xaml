@@ -157,6 +157,18 @@
       </Setter>
     </Style>
 
+    <!-- Строка списка личностей: заглушку пустой папки нельзя выбрать -->
+    <Style x:Key="IdListItem" TargetType="ListBoxItem" BasedOn="{StaticResource IdItem}">
+      <!-- Имя строки для экранных чтецов и UI Automation — имя личности -->
+      <Setter Property="AutomationProperties.Name" Value="{Binding Label}"/>
+      <Style.Triggers>
+        <DataTrigger Binding="{Binding IsPlaceholder}" Value="True">
+          <Setter Property="IsEnabled" Value="False"/>
+          <Setter Property="Focusable" Value="False"/>
+        </DataTrigger>
+      </Style.Triggers>
+    </Style>
+
     <Style TargetType="TabControl">
       <Setter Property="Template">
         <Setter.Value>
@@ -251,8 +263,10 @@
       </Setter>
     </Style>
     <!-- Папка в списке личностей: сворачиваемая группа. Без папки (имя группы
-         пустое) — просто строки, без заголовка. IsExpanded берётся у первой строки
-         группы (FolderOpen), чтобы свёрнутая папка оставалась свёрнутой после обновления списка. -->
+         пустое) — просто строки, без заголовка. IsExpanded и счётчик берутся у первой
+         строки группы (FolderOpen, FolderCountText), чтобы свёрнутая папка оставалась
+         свёрнутой после обновления списка. У пустой папки одна строка-заглушка
+         (IsPlaceholder). Заголовок (Tag folderHeader) — цель перетаскивания и правого клика. -->
     <Style x:Key="FolderGroup" TargetType="GroupItem">
       <Setter Property="Template">
         <Setter.Value>
@@ -262,10 +276,11 @@
                 <ControlTemplate TargetType="Expander">
                   <DockPanel>
                     <ToggleButton DockPanel.Dock="Top" IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}"
-                                  Cursor="Hand" FocusVisualStyle="{x:Null}" ToolTip="Свернуть или развернуть папку; правый клик по личности — «Переместить в папку…»">
+                                  Tag="folderHeader" Background="Transparent" AllowDrop="True" ToolTipService.InitialShowDelay="1500"
+                                  Cursor="Hand" FocusVisualStyle="{x:Null}" ToolTip="Щелчок — свернуть или развернуть; правый клик — меню папки; сюда можно перетащить личности">
                       <ToggleButton.Template>
                         <ControlTemplate TargetType="ToggleButton">
-                          <Border x:Name="hb" Background="Transparent" CornerRadius="6" Padding="6,5,8,5">
+                          <Border x:Name="hb" Background="{TemplateBinding Background}" CornerRadius="6" Padding="6,5,8,5">
                             <ContentPresenter/>
                           </Border>
                           <ControlTemplate.Triggers>
@@ -277,7 +292,7 @@
                         <TextBlock x:Name="chev" FontFamily="{StaticResource IconFont}" FontSize="10" Text="&#xE70D;" Foreground="{StaticResource DimBrush}" Margin="0,2,8,0"/>
                         <TextBlock FontFamily="{StaticResource IconFont}" FontSize="13" Text="&#xE8B7;" Foreground="{StaticResource WarnBrush}" Margin="0,1,8,0"/>
                         <TextBlock Text="{Binding Name}" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}"/>
-                        <TextBlock Text="{Binding ItemCount}" Foreground="{StaticResource MutedBrush}" FontSize="12" Margin="8,1,0,0"/>
+                        <TextBlock Text="{Binding Items[0].FolderCountText}" Foreground="{StaticResource MutedBrush}" FontSize="12" Margin="8,1,0,0"/>
                       </StackPanel>
                     </ToggleButton>
                     <ContentPresenter x:Name="body" Margin="10,0,0,0"/>
@@ -333,20 +348,36 @@
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="MenuItem">
-            <Border x:Name="b" Background="Transparent" CornerRadius="5" Padding="10,7,14,7">
-              <Grid>
-                <Grid.ColumnDefinitions>
-                  <ColumnDefinition Width="26"/>
-                  <ColumnDefinition Width="*"/>
-                  <ColumnDefinition Width="Auto"/>
-                </Grid.ColumnDefinitions>
-                <ContentPresenter ContentSource="Icon" VerticalAlignment="Center"/>
-                <ContentPresenter Grid.Column="1" ContentSource="Header" VerticalAlignment="Center"/>
-                <TextBlock Grid.Column="2" Text="{TemplateBinding InputGestureText}" Foreground="{StaticResource MutedBrush}" Margin="24,0,0,0" VerticalAlignment="Center"/>
-              </Grid>
-            </Border>
+            <Grid>
+              <Border x:Name="b" Background="Transparent" CornerRadius="5" Padding="10,7,14,7">
+                <Grid>
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="26"/>
+                    <ColumnDefinition Width="*"/>
+                    <ColumnDefinition Width="Auto"/>
+                    <ColumnDefinition Width="Auto"/>
+                  </Grid.ColumnDefinitions>
+                  <ContentPresenter ContentSource="Icon" VerticalAlignment="Center"/>
+                  <ContentPresenter Grid.Column="1" ContentSource="Header" VerticalAlignment="Center"/>
+                  <TextBlock Grid.Column="2" Text="{TemplateBinding InputGestureText}" Foreground="{StaticResource MutedBrush}" Margin="24,0,0,0" VerticalAlignment="Center"/>
+                  <TextBlock x:Name="arrow" Grid.Column="3" Text="&#xE76C;" FontFamily="{StaticResource IconFont}" FontSize="10" Foreground="{StaticResource DimBrush}"
+                             Margin="16,1,0,0" VerticalAlignment="Center" Visibility="Collapsed"/>
+                </Grid>
+              </Border>
+              <!-- Подменю (например, «Переместить в папку») -->
+              <Popup x:Name="PART_Popup" Placement="Right" HorizontalOffset="4" VerticalOffset="-5" AllowsTransparency="True" Focusable="False" PopupAnimation="None"
+                     IsOpen="{Binding IsSubmenuOpen, RelativeSource={RelativeSource TemplatedParent}}">
+                <Border Background="#262A31" BorderBrush="#3A404A" BorderThickness="1" CornerRadius="8" Padding="4" MinWidth="200">
+                  <ScrollViewer MaxHeight="420" VerticalScrollBarVisibility="Auto">
+                    <StackPanel IsItemsHost="True" KeyboardNavigation.DirectionalNavigation="Cycle"/>
+                  </ScrollViewer>
+                </Border>
+              </Popup>
+            </Grid>
             <ControlTemplate.Triggers>
               <Trigger Property="IsHighlighted" Value="True"><Setter TargetName="b" Property="Background" Value="#323843"/></Trigger>
+              <Trigger Property="IsSubmenuOpen" Value="True"><Setter TargetName="b" Property="Background" Value="#323843"/></Trigger>
+              <Trigger Property="HasItems" Value="True"><Setter TargetName="arrow" Property="Visibility" Value="Visible"/></Trigger>
               <Trigger Property="IsEnabled" Value="False"><Setter Property="Opacity" Value="0.4"/></Trigger>
             </ControlTemplate.Triggers>
           </ControlTemplate>
@@ -664,33 +695,48 @@
                 <CheckBox x:Name="OnlyIssues" Content="с замечаниями"/>
               </WrapPanel>
               <Grid DockPanel.Dock="Bottom" Margin="0,8,0,0">
-                <TextBlock x:Name="CountText" Foreground="{StaticResource MutedBrush}" FontSize="12" VerticalAlignment="Center" Margin="4,0"/>
-                <StackPanel Orientation="Horizontal" HorizontalAlignment="Right">
-                  <Button x:Name="BtnNew" Style="{StaticResource BtnGhost}" ToolTip="Новая личность на основе выбранной (Ctrl+N)">
+                <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                <TextBlock x:Name="CountText" Foreground="{StaticResource MutedBrush}" FontSize="12" VerticalAlignment="Center" Margin="4,0" TextTrimming="CharacterEllipsis"/>
+                <StackPanel Grid.Column="1" Orientation="Horizontal" HorizontalAlignment="Right">
+                  <Button x:Name="BtnNew" Style="{StaticResource BtnGhost}" ToolTip="Новая личность (Ctrl+N); ляжет в папку, выбранную в списке">
                     <StackPanel Orientation="Horizontal">
                       <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE710;" FontSize="12" Margin="0,1,6,0"/>
                       <TextBlock Text="Новая"/>
                     </StackPanel>
                   </Button>
-                  <Button x:Name="BtnRefresh" Style="{StaticResource BtnGhost}" ToolTip="Перечитать личности с диска (F5)">
+                  <Button x:Name="BtnNewFolder" Style="{StaticResource BtnGhost}" ToolTip="Новая папка (Ctrl+Shift+N). Папка — группа в списке: личности перетаскиваются в неё мышью">
                     <StackPanel Orientation="Horizontal">
-                      <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE72C;" FontSize="12" Margin="0,1,6,0"/>
-                      <TextBlock Text="Обновить"/>
+                      <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE8F4;" FontSize="12" Margin="0,1,6,0"/>
+                      <TextBlock Text="Папка"/>
                     </StackPanel>
+                  </Button>
+                  <Button x:Name="BtnRefresh" Style="{StaticResource BtnGhost}" ToolTip="Перечитать личности с диска (F5)">
+                    <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE72C;" FontSize="12" Margin="0,1,0,0"/>
                   </Button>
                   <Button x:Name="BtnBackup" Style="{StaticResource BtnGhost}" ToolTip="Бэкап личностей: zip с identities\ и своими пресетами (личности в git не хранятся)">
                     <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE74E;" FontSize="12" Margin="0,1,0,0"/>
                   </Button>
                 </StackPanel>
               </Grid>
-              <ListBox x:Name="IdList" Background="Transparent" BorderThickness="0" ItemContainerStyle="{StaticResource IdItem}"
+              <!-- Видна, пока тащат личности: бросить сюда — убрать из папки -->
+              <Border x:Name="DropRootZone" DockPanel.Dock="Bottom" Visibility="Collapsed" AllowDrop="True" Margin="0,8,0,0" Padding="10,9"
+                      CornerRadius="6" BorderThickness="1" BorderBrush="{StaticResource AccentBrush}" Background="{StaticResource AccentBgBrush}">
+                <StackPanel Orientation="Horizontal" HorizontalAlignment="Center">
+                  <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE8B7;" FontSize="12" Margin="0,2,8,0" Foreground="{StaticResource TextBrush}"/>
+                  <TextBlock Text="Сюда — убрать из папки" Foreground="{StaticResource TextBrush}"/>
+                </StackPanel>
+              </Border>
+              <ListBox x:Name="IdList" Background="Transparent" BorderThickness="0" ItemContainerStyle="{StaticResource IdListItem}" AllowDrop="True"
                        ScrollViewer.HorizontalScrollBarVisibility="Disabled" SelectionMode="Extended">
                 <ListBox.GroupStyle>
                   <GroupStyle ContainerStyle="{StaticResource FolderGroup}"/>
                 </ListBox.GroupStyle>
                 <ListBox.ItemTemplate>
                   <DataTemplate>
-                    <Grid Margin="10,7,10,8">
+                    <Grid>
+                    <TextBlock Text="пусто — перетащите сюда личности или создайте новую из меню папки" Visibility="{Binding HintVis}" Foreground="{StaticResource MutedBrush}"
+                               FontSize="12" FontStyle="Italic" Margin="10,4,10,6" TextWrapping="Wrap"/>
+                    <Grid Margin="10,7,10,8" Visibility="{Binding RowVis}">
                       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                       <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
                       <StackPanel Orientation="Horizontal">
@@ -703,6 +749,7 @@
                         <TextBlock Text="{Binding StateText}" Foreground="{Binding PillFg}" FontSize="11"/>
                       </Border>
                       <TextBlock Grid.Row="1" Grid.ColumnSpan="2" Text="{Binding Sub}" Foreground="#9AA3AF" FontSize="12" Margin="0,3,0,0" TextTrimming="CharacterEllipsis"/>
+                    </Grid>
                     </Grid>
                   </DataTemplate>
                 </ListBox.ItemTemplate>
@@ -830,6 +877,10 @@
                     <TextBlock Style="{StaticResource Label}" Text="Имя"/>
                     <TextBox x:Name="GenName" Style="{StaticResource Field}"/>
                     <TextBlock x:Name="GenNameError" Foreground="{StaticResource ErrBrush}" FontSize="12" Margin="2,4,0,0" TextWrapping="Wrap"/>
+                    <TextBlock Style="{StaticResource Label}" Text="Папка в списке — пусто: без папки"/>
+                    <ComboBox x:Name="GenFolder" IsEditable="True" IsTextSearchEnabled="True" Height="34"
+                              ToolTip="Новая личность ляжет в эту папку. По умолчанию — папка, выбранная в списке личностей; новое имя — новая папка"/>
+                    <TextBlock x:Name="GenFolderError" Foreground="{StaticResource ErrBrush}" FontSize="12" Margin="2,4,0,0" TextWrapping="Wrap"/>
                     <CheckBox x:Name="GenRealScreen" Margin="2,12,0,0" VerticalContentAlignment="Top" IsChecked="True"
                               ToolTip="Окно браузера можно развернуть на весь настоящий монитор. Если экран личности меньше монитора, страница увидит окно шире экрана; если больше — окно не поместится. Снимите, только если личность будет жить на другой машине.">
                       <TextBlock x:Name="GenRealScreenText" Text="экран как у этой машины" TextWrapping="Wrap"/>

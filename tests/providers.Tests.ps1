@@ -149,13 +149,15 @@ Describe 'Папки личностей' {
     foreach ($n in 'a1', 'a2', 'b1') { [IO.File]::WriteAllText((Join-Path $ProfilesDir "$n.json"), (ConvertTo-IdentityText ([ordered]@{ config = [ordered]@{ timezone = 'Asia/Jakarta' } }))) }
     Mock Get-IdentityShortcuts { }
 
-    It 'перенос в папку и из папки; пустой папки нет' {
+    It 'перенос в папку и из папки; опустевшая папка остаётся, пока её не удалят' {
         Set-IdentityFolder @('a1', 'a2') '  ID   тест '
         Get-IdentityFolder 'a1' | Should Be 'ID тест'
         @(Get-FolderNames) | Should Be @('ID тест')
         Set-IdentityFolder @('a1', 'a2') ''
+        @(Get-FolderNames) | Should Be @('ID тест')
+        (Get-FolderCounts)['ID тест'] | Should Be 0
+        Remove-IdentityFolder 'ID тест' | Should Be 0
         Test-Path $FoldersPath | Should Be $false
-        @(Get-FolderNames).Count | Should Be 0
         { Set-IdentityFolder @('a1') ('x' * 61) } | Should Throw
     }
     It 'переименование папки и слияние' {

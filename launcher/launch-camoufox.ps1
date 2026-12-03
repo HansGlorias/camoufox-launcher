@@ -53,8 +53,11 @@
       -New -Profile pref -Proxy "@учётка country=id" -Count 5 [-Folder x]
                           пачка личностей pref-1..5 (номера — после уже занятых); у каждой своя
                           метка, первый IP, личность от camoucore и привязка; неудачные — в отчёте
-      -New ... -Folder x  положить новую личность (пачку) в папку
+      -New ... -Folder x  положить новую личность (пачку) в папку; то же для -Generate
       -List [-Folder x]   список; с -Folder — только личности этой папки
+      -NewFolder x        создать пустую папку (папка живёт и пустой, пока её не удалят)
+      -RemoveFolder x     удалить папку: её личности уходят в корень списка, сами не удаляются
+      -Profile x -Folder y   (без других режимов) переложить личность в папку; -Folder "" — в корень
       -ProxyLines -Proxy "@учётка country=id" -Count 10 [-LineFormat url|hpup|uphp]
                           N липких строк протокол://логин:пароль@хост:порт для программ вне
                           лаунчера (hpup — хост:порт:логин:пароль, uphp — логин:пароль@хост:порт)
@@ -138,6 +141,8 @@ param(
     [switch]$Repin,
     [switch]$ProxyAccounts,
     [string]$Folder,
+    [string]$NewFolder,
+    [string]$RemoveFolder,
     [int]$Count = 0,
     [switch]$ProxyLines,
     [ValidateSet('url', 'hpup', 'uphp')][string]$LineFormat = 'url',
@@ -762,7 +767,10 @@ if (-not $Exe) { $engineProblem = Get-EngineProblem; if ($engineProblem) { Warn 
 if ($Strict -and (!$Validate -or $List)) { Fail 'используйте -Strict только с -Validate' }
 if ($ApplyProxy -and !$CheckProxy) { Fail 'используйте -ApplyProxy только с -CheckProxy' }
 if (($Proxy -or $Country -or $Locale) -and !$New -and !$ProxyLines) { Fail '-Proxy, -Country и -Locale — только для -New' }
-if ($Folder -and !$New -and !$List) { Fail '-Folder — только с -New и -List' }
+# -Profile x -Folder y без других режимов — переложить личность в папку.
+$folderMove = $PSBoundParameters.ContainsKey('Folder') -and $Profile -and !$New -and !$List -and !$Generate
+if ($PSBoundParameters.ContainsKey('Folder') -and !$New -and !$List -and !$Generate -and !$folderMove) { Fail '-Folder — с -New, -Generate, -List или с -Profile (переложить личность в папку)' }
+if ($NewFolder -and $RemoveFolder) { Fail '-NewFolder и -RemoveFolder — по одному' }
 if ($Count -and !$New -and !$ProxyLines) { Fail '-Count — только с -New (пачка) и -ProxyLines' }
 
 if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое имя профиля: '$Profile'" }
@@ -776,6 +784,25 @@ $modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'Chec
 $given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
 if ($given.Count -gt 1) {
     Warn ("указано несколько режимов (" + ($given -join ', ') + "): выполняется " + $given[0])
+}
+
+if ($NewFolder -or $RemoveFolder -or $folderMove) {
+    try {
+        if ($NewFolder) {
+            $made = New-IdentityFolder $NewFolder
+            if (-not $Json) { Write-Host "папка «$made» создана (пустая)" -ForegroundColor Green }
+        } elseif ($RemoveFolder) {
+            $moved = Remove-IdentityFolder (ConvertTo-FolderName $RemoveFolder)
+            if (-not $Json) { Write-Host ("папка «{0}» удалена{1}" -f (ConvertTo-FolderName $RemoveFolder), $(if ($moved) { ", личностей в корень: $moved" } else { '' })) -ForegroundColor Green }
+        } else {
+            if (-not (Test-Path -LiteralPath (Get-IdentityPath $Profile))) { Fail "личности '$Profile' нет" }
+            Set-IdentityFolder @($Profile) $Folder
+            $to = ConvertTo-FolderName $Folder
+            if (-not $Json) { Write-Host $(if ($to) { "'$Profile' → папка «$to»" } else { "'$Profile' — в корне, без папки" }) -ForegroundColor Green }
+        }
+    } catch { Fail $_.Exception.Message }
+    if ($Json) { Get-FolderCounts | ConvertTo-Json -Depth 3 }
+    return
 }
 
 if ($List) {
@@ -794,9 +821,9 @@ if ($List) {
         return
     }
     Show-ProfileTable $summaries
-    $used = @(Get-FolderNames)
-    if ($used.Count -and -not $PSBoundParameters.ContainsKey('Folder')) {
-        Write-Host ('папки: ' + (@($used | ForEach-Object { $f = $_; '{0} ({1})' -f $f, @($folders.Keys | Where-Object { $folders[$_] -ceq $f }).Count }) -join ', ') + '  — список папки: -List -Folder "имя"') -ForegroundColor DarkGray
+    $counts = Get-FolderCounts
+    if ($counts.Count -and -not $PSBoundParameters.ContainsKey('Folder')) {
+        Write-Host ('папки: ' + (@($counts.Keys | ForEach-Object { '{0} ({1})' -f $_, $counts[$_] }) -join ', ') + '  — список папки: -List -Folder "имя"') -ForegroundColor DarkGray
     }
     return
 }
@@ -1015,14 +1042,14 @@ if ($New) {
         $r = New-GeneratedIdentity -Name $Profile -Os $os -Proxy $proxyValue -Country $Country -Locale $Locale `
             -DrawnScreen:$PresetScreen -Force:$Force -Progress { param($t) if (-not $Json) { Write-Host "  $t" -ForegroundColor DarkGray } }
     } catch { Fail $_.Exception.Message }
+    if ($r.Saved -and $Folder) { Set-IdentityFolder @($r.Name) $Folder }
     if ($Json) {
         [pscustomobject]@{ Name = $r.Name; Ok = [bool]$r.Saved; Ip = $r.Ip; Country = $r.Country; Warnings = @($r.Warnings)
             Errors = @($r.Summary.Errors) } | ConvertTo-Json -Depth 4
         if (-not $r.Saved) { exit 1 }
         return
     }
-    if (-not $r.Saved) { Fail ('не записано: ' + ($r.Summary.Errors -join '; ')) }
-    if ($Folder) { Set-IdentityFolder @($r.Name) $Folder }
+    if (-not $r.Saved){ Fail ('не записано: ' + ($r.Summary.Errors -join '; ')) }
     $r.Warnings | ForEach-Object { Warn $_ }
     Write-Host ("создана личность '{0}' ({1}{2})" -f $r.Name, $os, $(if ($r.Country) { ", $($r.Country)" })) -ForegroundColor Green
     Show-ProfileInfo (Get-IdentityPath $r.Name)
@@ -1041,6 +1068,7 @@ if ($Generate) {
     $filter = @{ Cores = @($coreList | ForEach-Object { [int]$_ }); Screen = $screenList; Gpu = $gpuList }
     $result = New-CloneProfile -FromName $From -NewName $Profile -OsOverride $OS -Seed $Seed -Force:$Force `
         -Filter $filter -PresetId $Preset -NoGpu:$NoGpu -PresetScreen:$PresetScreen
+    if (-not $result.Errors.Count -and $Folder) { Set-IdentityFolder @($result.Name) $Folder }
     if ($Json) {
         [pscustomobject]@{
             Name = $result.Name; OsKey = $result.OsKey; PresetId = $result.PresetId; Ok = ($result.Errors.Count -eq 0)

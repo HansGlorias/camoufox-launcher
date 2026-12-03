@@ -1,0 +1,143 @@
+﻿#Requires -Version 5.1
+<#
+    Папки личностей (identities\.folders): пустые папки, создание, удаление,
+    переименование, перенос, свёрнутые, совместимость со старым форматом
+    { "личность": "папка" }. Всё пишется в TestDrive:.
+#>
+
+$CoreScript = Join-Path (Split-Path $PSScriptRoot) 'launcher\camoufox-core.ps1'
+. $CoreScript
+Initialize-CamoufoxEngine
+
+function Use-FolderDir([string]$Name, [string[]]$Identities = @('a1', 'a2', 'b1')) {
+    $dir = Join-Path $TestDrive $Name
+    [void][IO.Directory]::CreateDirectory($dir)
+    foreach ($n in $Identities) {
+        [IO.File]::WriteAllText((Join-Path $dir "$n.json"), (ConvertTo-IdentityText ([ordered]@{ config = [ordered]@{ timezone = 'Asia/Jakarta' } })))
+    }
+    return $dir
+}
+
+function Read-FoldersFile { ConvertTo-DeepHashtable (ConvertFrom-Json ([IO.File]::ReadAllText($FoldersPath, [Text.Encoding]::UTF8))) }
+
+Describe 'Папки: пустые, создание, удаление' {
+    $ProfilesDir = Use-FolderDir 'f1'
+    $FoldersPath = Join-Path $ProfilesDir '.folders'
+
+    It 'новая папка пустая и живёт в индексе' {
+        New-IdentityFolder '  Новая   папка ' | Should Be 'Новая папка'
+        @(Get-FolderNames) | Should Be @('Новая папка')
+        (Get-FolderCounts)['Новая папка'] | Should Be 0
+        $doc = Read-FoldersFile
+        $doc['version'] | Should Be 2
+        @($doc['folders']) | Should Be @('Новая папка')
+        $doc['items'].Count | Should Be 0
+    }
+    It 'такая же папка (без учёта регистра) — ошибка, пустое имя — ошибка' {
+        { New-IdentityFolder 'новая ПАПКА' } | Should Throw 'уже есть'
+        { New-IdentityFolder '   ' } | Should Throw 'пустое'
+        { New-IdentityFolder ('x' * 61) } | Should Throw '60'
+    }
+    It 'перенос в пустую папку и обратно в корень; папка остаётся' {
+        Set-IdentityFolder @('a1', 'a2') 'Новая папка'
+        (Get-FolderCounts)['Новая папка'] | Should Be 2
+        Set-IdentityFolder @('a1') ''
+        Get-IdentityFolder 'a1' | Should Be ''
+        Get-IdentityFolder 'a2' | Should Be 'Новая папка'
+        Set-IdentityFolder @('a2') ''
+        @(Get-FolderNames) | Should Be @('Новая папка')
+    }
+    It 'удаление папки: личности уходят в корень, файлы личностей на месте' {
+        Set-IdentityFolder @('a1', 'b1') 'Новая папка'
+        Remove-IdentityFolder 'Новая папка' | Should Be 2
+        @(Get-FolderNames).Count | Should Be 0
+        Get-IdentityFolder 'a1' | Should Be ''
+        Test-Path (Join-Path $ProfilesDir 'a1.json') | Should Be $true
+        Test-Path $FoldersPath | Should Be $false
+        { Remove-IdentityFolder 'нет такой' } | Should Throw 'нет'
+    }
+}
+
+Describe 'Папки: переименование и свёрнутые' {
+    $ProfilesDir = Use-FolderDir 'f2'
+    $FoldersPath = Join-Path $ProfilesDir '.folders'
+
+    It 'свёрнутая папка помнится и переезжает при переименовании' {
+        Set-IdentityFolder @('a1') 'ID'
+        [void](New-IdentityFolder 'PH')
+        Set-IdentityFolderCollapsed @('ID') $true
+        @((Read-FolderIndex).Collapsed) | Should Be @('ID')
+        Rename-IdentityFolder 'ID' 'Индонезия' | Should Be 1
+        @((Read-FolderIndex).Collapsed) | Should Be @('Индонезия')
+        @(Get-FolderNames) | Should Be @('Индонезия', 'PH')
+        Set-IdentityFolderCollapsed @('Индонезия') $false
+        @((Read-FolderIndex).Collapsed).Count | Should Be 0
+    }
+    It 'переименование пустой папки и слияние с существующей' {
+        Rename-IdentityFolder 'PH' 'Филиппины' | Should Be 0
+        @(Get-FolderNames) | Should Be @('Индонезия', 'Филиппины')
+        Set-IdentityFolder @('b1') 'Филиппины'
+        Rename-IdentityFolder 'Филиппины' 'Индонезия' | Should Be 1
+        @(Get-FolderNames) | Should Be @('Индонезия')
+        (Get-FolderCounts)['Индонезия'] | Should Be 2
+    }
+    It 'свернуть можно только существующую папку' {
+        Set-IdentityFolderCollapsed @('нет такой') $true
+        @((Read-FolderIndex).Collapsed).Count | Should Be 0
+    }
+}
+
+Describe 'Папки: старый формат .folders' {
+    $ProfilesDir = Use-FolderDir 'f3' @('a1', 'a2', 'folders', 'items')
+    $FoldersPath = Join-Path $ProfilesDir '.folders'
+
+    It 'читается как есть, в том числе личности с именами folders и items' {
+        $old = [ordered]@{ a1 = 'ID'; a2 = 'ID'; folders = 'PH'; items = 'PH'; gone = 'Старое' }
+        [IO.File]::WriteAllText($FoldersPath, (ConvertTo-IdentityText $old), (New-Object Text.UTF8Encoding($false)))
+        Get-IdentityFolder 'a1' | Should Be 'ID'
+        Get-IdentityFolder 'folders' | Should Be 'PH'
+        Get-IdentityFolder 'items' | Should Be 'PH'
+        @(Get-FolderNames) | Should Be @('ID', 'PH', 'Старое')
+        $counts = Get-FolderCounts
+        $counts['ID'] | Should Be 2
+        $counts['PH'] | Should Be 2
+        # Личности «gone» нет: папка есть, но в ней 0.
+        $counts['Старое'] | Should Be 0
+    }
+    It 'при первой записи переводится в новый формат без потерь' {
+        [void](New-IdentityFolder 'Пустая')
+        $doc = Read-FoldersFile
+        $doc['version'] | Should Be 2
+        @($doc['folders']) | Should Be @('ID', 'PH', 'Пустая', 'Старое')
+        $doc['items']['a2'] | Should Be 'ID'
+        $doc['items']['items'] | Should Be 'PH'
+        $doc['items']['folders'] | Should Be 'PH'
+        Get-IdentityFolder 'a1' | Should Be 'ID'
+    }
+    It 'битый файл не роняет: папок просто нет' {
+        [IO.File]::WriteAllText($FoldersPath, '{ не json')
+        @(Get-FolderNames).Count | Should Be 0
+        Get-IdentityFolder 'a1' | Should Be ''
+    }
+}
+
+Describe 'Папки: переименование и удаление личности' {
+    $ProfilesDir = Use-FolderDir 'f4'
+    $FoldersPath = Join-Path $ProfilesDir '.folders'
+    $FavoritesPath = Join-Path $ProfilesDir '.favorites'
+    $LastPath = Join-Path $ProfilesDir '.last'
+    $BrowserProfilesRoot = Join-Path $TestDrive 'browser4'
+    $TrashRoot = Join-Path $TestDrive 'trash4'
+    Mock Get-IdentityShortcuts { }
+
+    It 'папка едет с личностью; удалённая личность из папки уходит, папка остаётся' {
+        Set-IdentityFolder @('a1') 'ID'
+        Set-IdentityFolderCollapsed @('ID') $true
+        [void](Rename-Identity 'a1' 'a1-new')
+        Get-IdentityFolder 'a1-new' | Should Be 'ID'
+        @((Read-FolderIndex).Collapsed) | Should Be @('ID')
+        [void](Remove-Identity 'a1-new')
+        (Get-IdentityFolders).Contains('a1-new') | Should Be $false
+        @(Get-FolderNames) | Should Be @('ID')
+    }
+}

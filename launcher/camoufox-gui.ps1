@@ -68,7 +68,14 @@ $script:Signature  = ''
 $script:Validated  = $false
 $script:Favorites  = @()
 $script:Folders    = [ordered]@{}   # имя личности -> папка (identities\.folders)
-$script:FolderCollapsed = @{}       # свёрнутые папки списка (в этом окне)
+$script:FolderList = @()            # все папки, и пустые тоже
+$script:FolderCollapsed = @{}       # свёрнутые папки списка (помнятся в identities\.folders)
+$script:ActiveFolder = ''           # папка, выбранная в списке: туда ложатся новая личность и пачка
+$script:PageName = 'identities'     # открытый раздел окна
+$script:DragStart = $null           # перетаскивание личностей в папку: откуда начали
+$script:DragItem = $null
+$script:DragNames = @()             # выделенные на момент нажатия (их тащим все)
+$script:DropHeader = $null          # подсвеченный заголовок папки под курсором
 $script:EditorName     = $null   # чья личность в редакторе JSON
 $script:EditorOriginal = ''      # текст файла на момент загрузки или сохранения
 $script:EditorLoading  = $false
@@ -276,7 +283,10 @@ function Update-Running {
 
 function Update-List([string]$SelectName) {
     $ui = $script:Ui
-    if (-not $SelectName -and $ui.IdList.SelectedItem) { $SelectName = $ui.IdList.SelectedItem.Name }
+    # Явно названную личность (новая, «Показать в списке») показываем, даже если
+    # её папка свёрнута; текущий выбор папку не разворачивает.
+    $explicit = [bool]$SelectName
+    if (-not $SelectName -and $ui.IdList.SelectedItem -and -not $ui.IdList.SelectedItem.IsPlaceholder) { $SelectName = $ui.IdList.SelectedItem.Name }
     # Несохранённую правку не теряем: уйти с личности можно только через вопрос,
     # а сама она всегда остаётся в списке, даже если не проходит фильтры.
     $dirty = Test-EditorDirty
@@ -286,44 +296,77 @@ function Update-List([string]$SelectName) {
         $dirty = Test-EditorDirty
     }
     $query = $ui.SearchBox.Text.Trim()
+    $filtered = [bool]($query -or $ui.OnlyFavorites.IsChecked -or $ui.OnlyIssues.IsChecked)
     $favorites = $script:Favorites
     $folders = $script:Folders
-    # Папки сверху по алфавиту, личности без папки — после; внутри — избранные первыми.
-    $ordered = @($script:Summaries | Sort-Object @{ Expression = { -not $folders.Contains($_.Name) } }, @{ Expression = { if ($folders.Contains($_.Name)) { $folders[$_.Name] } else { '' } } },
-        @{ Expression = { -not ($favorites -ccontains $_.Name) } }, Name)
-    # Выбранная личность в свёрнутой папке — папку раскрыть.
-    if ($SelectName -and $folders.Contains($SelectName)) { $script:FolderCollapsed.Remove($folders[$SelectName]) }
-    $items = New-Object System.Collections.ArrayList
-    foreach ($s in $ordered) {
-        $favorite = $favorites -ccontains $s.Name
+    $known = @($script:FolderList)
+    if ($explicit -and $folders.Contains($SelectName) -and $script:FolderCollapsed[$folders[$SelectName]]) {
+        Set-FolderCollapsedUi @($folders[$SelectName]) $false
+    }
+    # Личности по папкам: папки по алфавиту, личности без папки — после; внутри — избранные первыми.
+    $byFolder = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+    foreach ($s in @($script:Summaries | Sort-Object @{ Expression = { -not ($favorites -ccontains $_.Name) } }, Name)) {
         $folder = if ($folders.Contains($s.Name)) { $folders[$s.Name] } else { '' }
-        $keep = $dirty -and $s.Name -ceq $script:EditorName
-        if (-not $keep) {
-            if ($ui.OnlyFavorites.IsChecked -and -not $favorite) { continue }
-            if ($ui.OnlyIssues.IsChecked -and $s.State -eq 'ok') { continue }
-            if ($query) {
-                $haystack = @($s.Name, $s.LangList, $s.TimeZone, $s.OS, $s.GPU, $folder) -join ' '
-                if ($haystack.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+        if ($folder -and $known -cnotcontains $folder) { $known += $folder }
+        if (-not $byFolder.ContainsKey($folder)) { $byFolder[$folder] = New-Object System.Collections.ArrayList }
+        [void]$byFolder[$folder].Add($s)
+    }
+    $order = @($known | Select-Object -Unique | Sort-Object) + @('')
+
+    $items = New-Object System.Collections.ArrayList
+    $shown = 0
+    foreach ($folder in $order) {
+        $members = if ($byFolder.ContainsKey($folder)) { @($byFolder[$folder]) } else { @() }
+        $rows = New-Object System.Collections.ArrayList
+        foreach ($s in $members) {
+            $favorite = $favorites -ccontains $s.Name
+            $keep = $dirty -and $s.Name -ceq $script:EditorName
+            if (-not $keep) {
+                if ($ui.OnlyFavorites.IsChecked -and -not $favorite) { continue }
+                if ($ui.OnlyIssues.IsChecked -and $s.State -eq 'ok') { continue }
+                if ($query) {
+                    $haystack = @($s.Name, $s.LangList, $s.TimeZone, $s.OS, $s.GPU, $folder) -join ' '
+                    if ($haystack.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+                }
+            }
+            $style = $StateStyles[$s.State]
+            if (-not $style) { $style = $StateStyles['empty'] }
+            $sub = @()
+            if (-not $s.Readable) { $sub = @($s.Problem) }
+            else {
+                if ($s.LangTag -ne '—') { $sub += $s.LangTag }
+                if ($s.TimeZone -ne '—') { $sub += $s.TimeZone }
+                if ($s.OS -ne 'хост') { $sub += $s.OS }
+            }
+            $visibility = if ($script:Running[$s.Name]) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
+            [void]$rows.Add([pscustomobject]@{
+                Name = $s.Name; Label = $s.Name; Sub = ($sub -join ' · '); StateText = $s.StateText
+                PillBg = (Get-Brush $style[0]); PillFg = (Get-Brush $style[1]); RunningVis = $visibility
+                StarGlyph = $(if ($favorite) { [string][char]0xE735 } else { [string][char]0xE734 })
+                StarBrush = (Get-Brush $(if ($favorite) { 'WarnBrush' } else { 'MutedBrush' }))
+                Folder = $folder; FolderOpen = -not $script:FolderCollapsed[$folder]; FolderCountText = ''
+                IsPlaceholder = $false; RowVis = 'Visible'; HintVis = 'Collapsed'
+                Summary = $s
+            })
+        }
+        $shown += $rows.Count
+        if ($folder) {
+            # Пустая папка (или все её личности отфильтрованы) — заглушка; при поиске
+            # пустые папки видны, только если их имя подходит под запрос.
+            if (-not $rows.Count) {
+                if ($members.Count) { continue }
+                if ($filtered -and -not ($query -and $folder.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0)) { continue }
+                [void]$rows.Add([pscustomobject]@{
+                    Name = ''; Label = "пустая папка $folder"; Sub = ''; StateText = ''; PillBg = $null; PillFg = $null; RunningVis = 'Collapsed'
+                    StarGlyph = ''; StarBrush = $null; Folder = $folder; FolderOpen = -not $script:FolderCollapsed[$folder]
+                    FolderCountText = '0'; IsPlaceholder = $true; RowVis = 'Collapsed'; HintVis = 'Visible'; Summary = $null
+                })
+            } else {
+                $count = if ($rows.Count -lt $members.Count) { "$($rows.Count) из $($members.Count)" } else { [string]$members.Count }
+                foreach ($r in $rows) { $r.FolderCountText = $count }
             }
         }
-        $style = $StateStyles[$s.State]
-        if (-not $style) { $style = $StateStyles['empty'] }
-        $sub = @()
-        if (-not $s.Readable) { $sub = @($s.Problem) }
-        else {
-            if ($s.LangTag -ne '—') { $sub += $s.LangTag }
-            if ($s.TimeZone -ne '—') { $sub += $s.TimeZone }
-            if ($s.OS -ne 'хост') { $sub += $s.OS }
-        }
-        $visibility = if ($script:Running[$s.Name]) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
-        [void]$items.Add([pscustomobject]@{
-            Name = $s.Name; Sub = ($sub -join ' · '); StateText = $s.StateText
-            PillBg = (Get-Brush $style[0]); PillFg = (Get-Brush $style[1]); RunningVis = $visibility
-            StarGlyph = $(if ($favorite) { [string][char]0xE735 } else { [string][char]0xE734 })
-            StarBrush = (Get-Brush $(if ($favorite) { 'WarnBrush' } else { 'MutedBrush' }))
-            Folder = $folder; FolderOpen = -not $script:FolderCollapsed[$folder]
-            Summary = $s
-        })
+        foreach ($r in $rows) { [void]$items.Add($r) }
     }
 
     $script:Updating = $true
@@ -334,24 +377,42 @@ function Update-List([string]$SelectName) {
             $view.GroupDescriptions.Clear()
             [void]$view.GroupDescriptions.Add((New-Object System.Windows.Data.PropertyGroupDescription 'Folder'))
         }
-        $index = 0
-        for ($i = 0; $i -lt $items.Count; $i++) { if ($items[$i].Name -eq $SelectName) { $index = $i; break } }
-        $ui.IdList.SelectedIndex = if ($items.Count) { $index } else { -1 }
-        if ($items.Count) { $ui.IdList.ScrollIntoView($items[$index]) }
+        # Без названной личности — первая видимая (не в свёрнутой папке).
+        $index = -1
+        $hidden = -1
+        for ($i = 0; $i -lt $items.Count; $i++) {
+            if ($items[$i].IsPlaceholder) { continue }
+            if ($SelectName -and $items[$i].Name -eq $SelectName) { $index = $i; break }
+            if ($items[$i].FolderOpen) { if ($index -lt 0) { $index = $i } }
+            elseif ($hidden -lt 0) { $hidden = $i }
+        }
+        if ($index -lt 0) { $index = $hidden }
+        $ui.IdList.SelectedIndex = $index
+        if ($index -ge 0) { $ui.IdList.ScrollIntoView($items[$index]) }
     } finally { $script:Updating = $false }
 
     $total = @($script:Summaries).Count
-    $ui.CountText.Text = if ($items.Count -eq $total) { "личностей: $total" } else { "показано $($items.Count) из $total" }
+    $ui.CountText.Text = if ($shown -eq $total) { "всего $total" } else { "$shown из $total" }
+    $ui.CountText.ToolTip = if ($shown -eq $total) { "Личностей: $total" } else { "Показано $shown из $total (поиск или фильтр)" }
     Show-Selected
 }
 
 function Import-Summaries([string]$SelectName) {
     $script:Summaries = @(Get-ProfileSummaries)
     $script:Favorites = @(Get-Favorites)
-    $script:Folders = Get-IdentityFolders
+    Import-FolderIndexUi
     $script:Signature = Get-IdentitiesSignature
     [void](Update-Running)
     Update-List $SelectName
+}
+
+# Папки из identities\.folders: соответствие, все папки (и пустые), свёрнутые.
+function Import-FolderIndexUi {
+    $index = Read-FolderIndex
+    $script:Folders = $index.Items
+    $script:FolderList = @($index.Folders)
+    $script:FolderCollapsed = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+    foreach ($f in $index.Collapsed) { $script:FolderCollapsed[$f] = $true }
 }
 
 # ---- карточка личности ------------------------------------------------
@@ -359,6 +420,9 @@ function Import-Summaries([string]$SelectName) {
 function Show-Selected {
     $ui = $script:Ui
     $item = $ui.IdList.SelectedItem
+    if ($item -and $item.IsPlaceholder) { $item = @($ui.IdList.SelectedItems | Where-Object { -not $_.IsPlaceholder } | Select-Object -First 1)[0] }
+    # Выбрали другую личность — её папка становится папкой для новой личности и пачки.
+    if ($item -and $item.Name -cne $script:LastShownName) { $script:ActiveFolder = [string]$item.Folder; $script:LastShownName = $item.Name }
     $script:Rendered = @{}
     if (-not $item) {
         $script:Current = $null
@@ -930,7 +994,8 @@ function Update-DialogValidation {
 
 # ---- меню действий ----------------------------------------------------
 
-function New-MenuItem([string]$Header, [int]$Glyph, [scriptblock]$Action, [string]$Gesture, [switch]$Danger, [bool]$Enabled = $true) {
+# $Argument уходит в $Action первым параметром (как у New-Button).
+function New-MenuItem([string]$Header, [int]$Glyph, [scriptblock]$Action, [string]$Gesture, [switch]$Danger, [bool]$Enabled = $true, $Argument) {
     $item = New-Object System.Windows.Controls.MenuItem
     $item.Style = $script:Window.FindResource('MenuItemDark')
     $item.Header = $Header
@@ -942,10 +1007,16 @@ function New-MenuItem([string]$Header, [int]$Glyph, [scriptblock]$Action, [strin
     if ($Gesture) { $item.InputGestureText = $Gesture }
     if ($Danger) { $item.Foreground = Get-Brush 'ErrBrush' }
     $item.IsEnabled = $Enabled
-    $item.Tag = $Action
+    $item.Tag = @{ Action = $Action; Argument = $Argument }
     # Не $action: имена переменных без учёта регистра, и внутри Invoke-Safe
     # оно совпало бы с его параметром $Action — блок вызывал бы сам себя.
-    $item.Add_Click({ $menuAction = $this.Tag; Invoke-Safe { & $menuAction } })
+    # Пункт с подменю (Items) щелчком только открывает подменю.
+    $item.Add_Click({
+        param($sender, $e)
+        if ($e.OriginalSource -ne $this -or $this.HasItems) { return }
+        $menuTag = $this.Tag
+        Invoke-Safe { & $menuTag.Action $menuTag.Argument }
+    })
     return $item
 }
 
@@ -956,7 +1027,7 @@ function New-MenuSeparator {
 }
 
 # Имена выбранных в списке личностей (выделение Ctrl/Shift).
-function Get-SelectedNames { return @($script:Ui.IdList.SelectedItems | ForEach-Object { $_.Name }) }
+function Get-SelectedNames { return @($script:Ui.IdList.SelectedItems | Where-Object { -not $_.IsPlaceholder } | ForEach-Object { $_.Name }) }
 
 function Show-ActionsMenu($Target, [switch]$AtMouse) {
     $s = $script:Current
@@ -970,8 +1041,10 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
         $items = @(
             (New-MenuItem "Выбрано личностей: $($selected.Count)" 0xE762 { } -Enabled:$false)
             (New-MenuSeparator)
-            (New-MenuItem 'Переместить в папку…' 0xE8DE { Move-ToFolderUi @(Get-SelectedNames) })
-            (New-MenuItem 'Убрать из папки' 0xE8B7 { Set-FolderUi @(Get-SelectedNames) '' } -Enabled:([bool]$inFolders))
+            (New-MoveToFolderMenu $selected)
+            (New-MenuItem 'Убрать из папки' 0xE8B7 { param($n) Set-FolderUi $n '' } -Enabled:([bool]$inFolders) -Argument $selected)
+            (New-MenuItem 'Новая папка с ними…' 0xE8F4 { param($n) [void](New-FolderUi $n) } -Argument $selected)
+            (New-MenuItem 'Перетащите выделенные на заголовок папки' 0xE7C2 { } -Enabled:$false)
         )
         foreach ($item in $items) { [void]$menu.Items.Add($item) }
         $menu.PlacementTarget = $Target
@@ -997,14 +1070,15 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
     if ($hasShortcut) { $items += New-MenuItem 'Убрать ярлык с рабочего стола' 0xE894 { Remove-CurrentShortcut } }
     $items += @(
         (New-MenuSeparator)
-        (New-MenuItem $(if ($folder) { "Переместить в другую папку…" } else { 'Переместить в папку…' }) 0xE8DE { Move-ToFolderUi @($script:Current.Name) })
+        (New-MoveToFolderMenu @($s.Name))
     )
     if ($folder) {
         $items += @(
-            (New-MenuItem "Убрать из папки «$folder»" 0xE8B7 { Set-FolderUi @($script:Current.Name) '' })
-            (New-MenuItem "Переименовать папку «$folder»…" 0xE8AC { Rename-FolderUi $script:Folders[$script:Current.Name] })
+            (New-MenuItem "Убрать из папки «$folder»" 0xE8B7 { param($n) Set-FolderUi @($n) '' } -Argument $s.Name)
+            (New-MenuItem "Переименовать папку «$folder»…" 0xE8AC { param($f) Rename-FolderUi $f } -Argument $folder)
         )
     }
+    $items += New-MenuItem 'Новая папка…' 0xE8F4 { [void](New-FolderUi @()) } 'Ctrl+Shift+N'
     $items += @(
         (New-MenuSeparator)
         (New-MenuItem 'Папка профиля браузера' 0xE8B7 { Start-Process explorer.exe -ArgumentList ('"' + $script:Current.BrowserDataDir + '"') } -Enabled:([bool]($dir -and (Test-Path -LiteralPath $dir))))
@@ -1021,27 +1095,69 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
 
 # ---- папки ------------------------------------------------------------
 
-function Set-FolderUi([string[]]$Names, [string]$Folder) {
-    Set-IdentityFolder $Names $Folder
-    $folder = ConvertTo-FolderName $Folder
-    if ($folder) { $script:FolderCollapsed.Remove($folder) }
-    $script:Folders = Get-IdentityFolders
+# Папка — группа в списке, не подкаталог (identities\.folders). Пустые папки живут,
+# пока их не удалят; свёрнутые помнятся между запусками окна. Личности кладутся в
+# папку перетаскиванием (и нескольких выделенных), меню «Переместить в папку».
+
+# После записи .folders: перечитать индекс и подпись, чтобы таймер не перечитывал всё.
+function Update-FolderStateUi {
+    Import-FolderIndexUi
     $script:Signature = Get-IdentitiesSignature
+}
+
+function Set-FolderCollapsedUi([string[]]$Names, [bool]$Collapsed) {
+    foreach ($n in $Names) { if ($Collapsed) { $script:FolderCollapsed[$n] = $true } else { $script:FolderCollapsed.Remove($n) } }
+    try { Set-IdentityFolderCollapsed $Names $Collapsed; $script:Signature = Get-IdentitiesSignature }
+    catch { Write-GuiLog ('WARN свёрнутые папки не записаны: ' + $_.Exception.Message) }
+}
+
+function Get-FolderCountUi([string]$Folder) {
+    return @($script:Summaries | Where-Object { $script:Folders.Contains($_.Name) -and $script:Folders[$_.Name] -ceq $Folder }).Count
+}
+
+function Set-FolderUi([string[]]$Names, [string]$Folder) {
+    $Names = @($Names | Where-Object { $_ })
+    if (-not $Names.Count) { return }
+    Set-IdentityFolder $Names $Folder
+    $folder = Get-IdentityFolder $Names[0]
+    Update-FolderStateUi
+    if ($folder -and $script:FolderCollapsed[$folder]) { Set-FolderCollapsedUi @($folder) $false }
+    $script:ActiveFolder = $folder
     Update-List $Names[0]
+    # Выделение нескольких сохраняем: их удобно тащить дальше.
+    if ($Names.Count -gt 1) {
+        $script:Updating = $true
+        try { foreach ($item in $script:Ui.IdList.Items) { if ($Names -ccontains $item.Name) { [void]$script:Ui.IdList.SelectedItems.Add($item) } } }
+        finally { $script:Updating = $false }
+    }
     $who = if ($Names.Count -eq 1) { "«$($Names[0])»" } else { "Личностей: $($Names.Count)" }
     Set-Status $(if ($folder) { "$who → папка «$folder»" } else { "$who — без папки" }) 'ok'
 }
 
-function Move-ToFolderUi([string[]]$Names) {
-    if (-not $Names.Count) { return }
-    $existing = @(Get-FolderNames)
-    $current = if ($Names.Count -eq 1 -and $script:Folders.Contains($Names[0])) { $script:Folders[$Names[0]] } else { '' }
-    $title = if ($Names.Count -eq 1) { "Папка для «$($Names[0])»" } else { "Папка для $($Names.Count) личностей" }
-    $answer = Show-Dialog -Title $title -WithInput -InputText $current -Buttons @('Переместить', 'Отмена') `
-        -Message ('Имя папки — новое или существующее' + $(if ($existing.Count) { " (есть: $($existing -join ', '))" } else { '' }) + '. Пусто — убрать из папки. Папка — только группа в списке: файлы, профили браузера и ярлыки остаются на месте.') `
-        -Validate { param($text) try { [void](ConvertTo-FolderName $text); return $null } catch { return $_.Exception.Message } }
-    if ($answer.Index -ne 0) { return }
-    Set-FolderUi $Names $answer.Text
+# Проверка имени новой папки для диалога: $null — годится, '' — молча нельзя, текст — ошибка.
+function Test-NewFolderName([string]$Text) {
+    try { $n = ConvertTo-FolderName $Text } catch { return $_.Exception.Message }
+    if (-not $n) { return '' }
+    $same = @(Get-FolderNames | Where-Object { $_ -ieq $n })
+    if ($same.Count) { return "Папка «$($same[0])» уже есть." }
+    return $null
+}
+
+# Новая папка; с -Names — сразу переложить в неё эти личности. Итог — имя или $null.
+function New-FolderUi([string[]]$Names) {
+    $Names = @($Names | Where-Object { $_ })
+    $what = if ($Names.Count -eq 1) { " В неё переедет «$($Names[0])»." } elseif ($Names.Count) { " В неё переедут выбранные личности: $($Names.Count)." } else { ' Личности кладутся в неё перетаскиванием, через меню «Переместить в папку» или сразу при создании («Новая личность», «Пачка»).' }
+    $answer = Show-Dialog -Title 'Новая папка' -WithInput -InputText '' -Buttons @('Создать', 'Отмена') `
+        -Message ("Папка — группа в списке личностей, а не каталог на диске: файлы личностей, профили браузера и ярлыки остаются на месте.$what") `
+        -Validate { param($text) Test-NewFolderName $text }
+    if ($answer.Index -ne 0) { return $null }
+    $folder = New-IdentityFolder $answer.Text
+    $script:ActiveFolder = $folder
+    if ($Names.Count) { Set-FolderUi $Names $folder; return $folder }
+    Update-FolderStateUi
+    Update-List
+    Set-Status "Папка «$folder» создана — перетащите в неё личности или создайте новую из меню папки (правый клик по заголовку)" 'ok'
+    return $folder
 }
 
 function Rename-FolderUi([string]$Folder) {
@@ -1051,10 +1167,147 @@ function Rename-FolderUi([string]$Folder) {
         -Validate { param($text, $old) try { $n = ConvertTo-FolderName $text; if (-not $n -or $n -ceq $old) { return '' }; return $null } catch { return $_.Exception.Message } }
     if ($answer.Index -ne 0) { return }
     $count = Rename-IdentityFolder $Folder $answer.Text
-    $script:Folders = Get-IdentityFolders
-    $script:Signature = Get-IdentitiesSignature
+    Update-FolderStateUi
+    $new = @($script:FolderList | Where-Object { $_ -ieq (ConvertTo-FolderName $answer.Text) } | Select-Object -First 1)
+    if ($script:ActiveFolder -ceq $Folder -and $new.Count) { $script:ActiveFolder = $new[0] }
     Update-List
-    Set-Status "Папка «$Folder» → «$(ConvertTo-FolderName $answer.Text)» ($count)" 'ok'
+    Set-Status ("Папка «$Folder» → «$(if ($new.Count) { $new[0] } else { ConvertTo-FolderName $answer.Text })»" + $(if ($count) { ", личностей: $count" } else { '' })) 'ok'
+}
+
+function Remove-FolderUi([string]$Folder) {
+    if (-not $Folder) { return }
+    $count = Get-FolderCountUi $Folder
+    if ($count) {
+        $answer = Show-Dialog -Title "Удалить папку «$Folder»?" -Buttons @('Удалить папку', 'Отмена') -Danger `
+            -Message "Личности из неё ($count) не удаляются: они останутся в списке без папки. Файлы, профили браузера и ярлыки не трогаются."
+        if ($answer.Index -ne 0) { return }
+    }
+    $moved = Remove-IdentityFolder $Folder
+    if ($script:ActiveFolder -ceq $Folder) { $script:ActiveFolder = '' }
+    Update-FolderStateUi
+    Update-List
+    Set-Status ("Папка «$Folder» удалена" + $(if ($moved) { "; личности ($moved) — без папки" } else { '' })) 'ok'
+}
+
+function Set-AllFoldersCollapsedUi([bool]$Collapsed) {
+    $all = @($script:FolderList)
+    if (-not $all.Count) { return }
+    Set-FolderCollapsedUi $all $Collapsed
+    Update-List
+}
+
+# Подменю «Переместить в папку»: существующие папки, «Без папки», «Новая папка…».
+function New-MoveToFolderMenu([string[]]$Names) {
+    $menu = New-MenuItem 'Переместить в папку' 0xE8DE { }
+    $current = @($Names | ForEach-Object { if ($script:Folders.Contains($_)) { $script:Folders[$_] } else { '' } } | Select-Object -Unique)
+    $one = if ($current.Count -eq 1) { [string]$current[0] } else { $null }
+    $move = { param($a) Set-FolderUi $a.Names $a.Folder }
+    foreach ($f in @($script:FolderList | Sort-Object)) {
+        [void]$menu.Items.Add((New-MenuItem $f 0xE8B7 $move -Enabled:($f -cne $one) -Argument @{ Names = $Names; Folder = $f }))
+    }
+    if ($script:FolderList.Count) { [void]$menu.Items.Add((New-MenuSeparator)) }
+    [void]$menu.Items.Add((New-MenuItem 'Без папки' 0xE8B7 $move -Enabled:($one -ne '') -Argument @{ Names = $Names; Folder = '' }))
+    [void]$menu.Items.Add((New-MenuItem 'Новая папка…' 0xE8F4 { param($n) [void](New-FolderUi $n) } -Argument $Names))
+    return $menu
+}
+
+# Меню заголовка папки (правый клик) и пустого места списка ($Folder = '').
+function Show-FolderMenu([string]$Folder, $Target) {
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('MenuDark')
+    $items = @()
+    if ($Folder) {
+        $script:ActiveFolder = $Folder
+        $count = Get-FolderCountUi $Folder
+        $items += New-MenuItem "Папка «$Folder» · $count" 0xE8B7 { } -Enabled:$false
+        $items += New-MenuSeparator
+        $items += New-MenuItem 'Новая личность в папке…' 0xE710 { param($f) Open-Generator '' '' '' $f } -Argument $Folder
+        $items += New-MenuItem 'Пачка личностей в папку…' 0xE8F4 { param($f) Open-ProxyBatch $f } -Argument $Folder
+        $items += New-MenuItem 'Переименовать папку…' 0xE8AC { param($f) Rename-FolderUi $f } -Argument $Folder
+        $items += New-MenuItem 'Удалить папку…' 0xE74D { param($f) Remove-FolderUi $f } -Danger -Argument $Folder
+        $items += New-MenuSeparator
+    }
+    $items += New-MenuItem 'Новая папка…' 0xE8F4 { [void](New-FolderUi @()) } 'Ctrl+Shift+N'
+    if ($script:FolderList.Count) {
+        $items += New-MenuItem 'Свернуть все папки' 0xE70E { Set-AllFoldersCollapsedUi $true }
+        $items += New-MenuItem 'Развернуть все папки' 0xE70D { Set-AllFoldersCollapsedUi $false }
+    }
+    if (-not $Folder) { $items += New-MenuItem 'Новая личность…' 0xE710 { Open-Generator '' '' '' '' } 'Ctrl+N' }
+    foreach ($item in $items) { [void]$menu.Items.Add($item) }
+    $menu.PlacementTarget = $Target
+    $menu.Placement = 'MousePoint'
+    $menu.IsOpen = $true
+}
+
+# ---- перетаскивание личностей в папки ----------------------------------
+
+# Предок элемента нужного типа (визуальное дерево, для текста — логическое).
+function Find-UiAncestor($Node, [type]$Type, [string]$Tag) {
+    while ($Node) {
+        if ($Node -is $Type -and (-not $Tag -or [string]$Node.Tag -eq $Tag)) { return $Node }
+        try {
+            $parent = if ($Node -is [System.Windows.Media.Visual] -or $Node -is [System.Windows.Media.Media3D.Visual3D]) { [System.Windows.Media.VisualTreeHelper]::GetParent($Node) } else { $null }
+            if (-not $parent) { $parent = [System.Windows.LogicalTreeHelper]::GetParent($Node) }
+        } catch { $parent = $null }
+        $Node = $parent
+    }
+    return $null
+}
+
+# Куда упадут личности: @{ Folder; Header } или $null (не над списком).
+function Get-DropTarget($Source) {
+    $header = Find-UiAncestor $Source ([System.Windows.Controls.Primitives.ToggleButton]) 'folderHeader'
+    if ($header) { return @{ Folder = [string]$header.DataContext.Name; Header = $header } }
+    $item = Find-UiAncestor $Source ([System.Windows.Controls.ListBoxItem])
+    if ($item -and $item.DataContext) { return @{ Folder = [string]$item.DataContext.Folder; Header = $null } }
+    $group = Find-UiAncestor $Source ([System.Windows.Controls.GroupItem])
+    if ($group -and $group.DataContext) { return @{ Folder = [string]$group.DataContext.Name; Header = $null } }
+    return @{ Folder = ''; Header = $null }
+}
+
+function Set-DropHighlight($Header) {
+    if ($script:DropHeader -and $script:DropHeader -ne $Header) { $script:DropHeader.ClearValue([System.Windows.Controls.Control]::BackgroundProperty) }
+    $script:DropHeader = $Header
+    if ($Header) { $Header.Background = Get-Brush 'AccentBgBrush' }
+}
+
+function Start-IdentityDrag {
+    $item = $script:DragItem
+    $script:DragStart = $null
+    if (-not $item -or $item.IsPlaceholder) { return }
+    $selected = @($script:DragNames)
+    if ($selected.Count -lt 2) { $selected = @(Get-SelectedNames) }
+    # @() снаружи: if с одним элементом развернул бы массив в строку.
+    $names = @(if ($selected -ccontains $item.Name) { $selected } else { $item.Name })
+    # Выделение, сброшенное щелчком, возвращаем: видно, что тащатся все.
+    if ($names.Count -gt 1) {
+        $script:Updating = $true
+        try { foreach ($row in $script:Ui.IdList.Items) { if ($names -ccontains $row.Name -and -not $script:Ui.IdList.SelectedItems.Contains($row)) { [void]$script:Ui.IdList.SelectedItems.Add($row) } } }
+        finally { $script:Updating = $false }
+    }
+    $data = New-Object System.Windows.DataObject
+    $data.SetData('CamoufoxIdentities', [string[]]$names)
+    $data.SetData([System.Windows.DataFormats]::UnicodeText, ($names -join "`n"))
+    $script:Ui.DropRootZone.Visibility = if (@($names | Where-Object { $script:Folders.Contains($_) }).Count) { 'Visible' } else { 'Collapsed' }
+    Set-Status $(if ($names.Count -eq 1) { "Тащу «$($names[0])»: отпустите на заголовке папки" } else { "Тащу личностей: $($names.Count) — отпустите на заголовке папки" })
+    try { [void][System.Windows.DragDrop]::DoDragDrop($script:Ui.IdList, $data, [System.Windows.DragDropEffects]::Move) }
+    finally {
+        $script:Ui.DropRootZone.Visibility = 'Collapsed'
+        Set-DropHighlight $null
+    }
+}
+
+function Get-DraggedNames($Data) {
+    if (-not $Data -or -not $Data.GetDataPresent('CamoufoxIdentities')) { return @() }
+    return @($Data.GetData('CamoufoxIdentities'))
+}
+
+function Complete-IdentityDrop([string[]]$Names, [string]$Folder) {
+    $Names = @($Names | Where-Object { $_ })
+    if (-not $Names.Count) { return }
+    $moving = @($Names | Where-Object { $(if ($script:Folders.Contains($_)) { $script:Folders[$_] } else { '' }) -cne $Folder })
+    if (-not $moving.Count) { Set-Status $(if ($Folder) { "Уже в папке «$Folder»" } else { 'Уже без папки' }); return }
+    Set-FolderUi $Names $Folder
 }
 
 # ---- действия с личностью ---------------------------------------------
@@ -1540,10 +1793,33 @@ function Update-GenPreview {
     Update-GenCreateState
 }
 
+# Папка новой личности: список папок и выбранная (по умолчанию — папка, выбранная в списке личностей).
+function Set-GenFolder([string]$Folder) {
+    $combo = $script:Ui.GenFolder
+    $combo.Items.Clear()
+    [void]$combo.Items.Add('')
+    foreach ($f in @($script:FolderList | Sort-Object)) { [void]$combo.Items.Add($f) }
+    $combo.Text = $Folder
+}
+
+# Папка из формы: @{ Folder; Error }.
+function Get-GenFolder {
+    try { return @{ Folder = (ConvertTo-FolderName $script:Ui.GenFolder.Text); Error = $null } }
+    catch { return @{ Folder = ''; Error = $_.Exception.Message } }
+}
+
+function Get-GenTargetText([string]$Name) {
+    $f = (Get-GenFolder).Folder
+    return "Запишется identities\$Name.json" + $(if ($f) { " в папку «$f»" } else { ' (без папки)' })
+}
+
 function Update-GenCreateState {
     $ui = $script:Ui
     $nameError = Test-GenName $ui.GenName.Text.Trim()
     $ui.GenNameError.Text = if ($nameError -and $ui.GenName.Text) { $nameError } else { '' }
+    $folderError = (Get-GenFolder).Error
+    $ui.GenFolderError.Text = [string]$folderError
+    if ($folderError -and -not $nameError) { $nameError = 'Проверьте имя папки.' }
     if ($script:GenMode -eq 'camou') {
         $form = Test-CamouForm
         $ui.GenProxyError.Text = [string]$form.Proxy
@@ -1557,7 +1833,7 @@ function Update-GenCreateState {
             elseif ($nameError) { $nameError }
             elseif ($form.Proxy) { 'Проверьте адрес прокси.' }
             elseif ($form.Country) { $form.Country }
-            else { "Запишется identities\$($ui.GenName.Text.Trim()).json" }
+            else { Get-GenTargetText $ui.GenName.Text.Trim() }
         $ui.GenCreateHint.Foreground = Get-Brush $(if ($ok -or $busy) { 'DimBrush' } else { 'WarnBrush' })
         return
     }
@@ -1567,7 +1843,7 @@ function Update-GenCreateState {
     $ui.GenCreateHint.Text = if (-not $built) { '' }
         elseif ($built.Errors.Count) { 'Исправьте ошибки в предпросмотре.' }
         elseif ($nameError) { $nameError }
-        else { "Запишется identities\$($ui.GenName.Text.Trim()).json" }
+        else { Get-GenTargetText $ui.GenName.Text.Trim() }
     $ui.GenCreateHint.Foreground = Get-Brush $(if ($ok) { 'DimBrush' } else { 'WarnBrush' })
 }
 
@@ -1588,6 +1864,8 @@ function Invoke-GenCreate {
     $result = New-CloneProfile -FromName $base -NewName $name -OsOverride (Get-ComboTag $ui.GenOs) -Seed $seed `
         -Filter (Get-GenFilter) -PresetId $presetId -NoGpu:([bool]$ui.GenNoGpu.IsChecked) -PresetScreen:(-not $ui.GenRealScreen.IsChecked)
     if ($result.Errors.Count) { Set-Status ("«$name» не создана: " + $result.Errors[0]) 'err'; return }
+    $folder = (Get-GenFolder).Folder
+    if ($folder) { Set-IdentityFolder @($name) $folder; $script:ActiveFolder = $folder }
 
     $script:GenForced = ''
     $script:GenNameAuto = $ui.GenName.Text
@@ -1597,15 +1875,18 @@ function Invoke-GenCreate {
     Import-Summaries $name
     $note = if ($result.Warnings.Count) { " · замечаний: $($result.Warnings.Count)" } else { '' }
     $how = if ($presetId) { "пресет $($result.PresetId)" } else { "пресет $($result.PresetId), seed $seed" }
-    Set-Status "Создана «$name»: $(if ($base) { "база «$base»" } else { 'без базы' }), ОС $($result.OsKey), $how$note" $(if ($result.Warnings.Count) { 'warn' } else { 'ok' })
+    Set-Status "Создана «$name»$(if ($folder) { " в папке «$folder»" }): $(if ($base) { "база «$base»" } else { 'без базы' }), ОС $($result.OsKey), $how$note" $(if ($result.Warnings.Count) { 'warn' } else { 'ok' })
 }
 
-function Open-Generator([string]$Base, [string]$Os, [string]$PresetId) {
+# $Folder: $null — папка, выбранная в списке личностей; '' — без папки.
+function Open-Generator([string]$Base, [string]$Os, [string]$PresetId, $Folder = $null) {
     $ui = $script:Ui
     if (-not $Base -and $script:Current) { $Base = $script:Current.Name }
     $script:GenOpening = $true
     try { $ui.NavGenerate.IsChecked = $true } finally { $script:GenOpening = $false }
     Initialize-Generator $Base $Os $PresetId
+    Set-GenFolder $(if ($null -ne $Folder) { [string]$Folder } else { $script:ActiveFolder })
+    Update-GenCreateState
     [void]$ui.GenName.Focus()
     $ui.GenName.SelectAll()
 }
@@ -2024,6 +2305,10 @@ function Open-Identity([string]$Name) {
 
 function Show-Page([string]$Name) {
     $ui = $script:Ui
+    $from = $script:PageName
+    $script:PageName = $Name
+    # В «Новую личность» из списка — папка, выбранная в списке.
+    if ($Name -eq 'generate' -and -not $script:GenOpening) { Set-GenFolder $(if ($from -eq 'identities') { $script:ActiveFolder } else { $ui.GenFolder.Text }) }
     $ui.PageIdentities.Visibility = if ($Name -eq 'identities') { 'Visible' } else { 'Collapsed' }
     $ui.PageGenerate.Visibility = if ($Name -eq 'generate') { 'Visible' } else { 'Collapsed' }
     $ui.PagePresets.Visibility = if ($Name -eq 'presets') { 'Visible' } else { 'Collapsed' }
@@ -2730,6 +3015,7 @@ function Start-CamouGenerate {
         proxy = $(if ($proxy) { $proxy } else { $null })
         country = $ui.GenCountry.Text.Trim().ToUpper(); preset = $false
         drawnScreen = -not $ui.GenRealScreen.IsChecked
+        folder = (Get-GenFolder).Folder
     }
     $script:CamouLast = $null
     if (Start-BackgroundTask 'generate' 'generate' $req 'Complete-CamouGenerate' $name) {
@@ -2748,7 +3034,8 @@ function Complete-CamouGenerate($Result, $Name) {
         $prev = $script:GenLoading; $script:GenLoading = $true
         try { $script:Ui.GenName.Text = $next } finally { $script:GenLoading = $prev }
         $script:GenNameAuto = $next
-        Set-Status "Создана «$Name»: $($Result['data']['os']), $($Result['data']['screen']), $($Result['data']['langs']), $($Result['data']['tz'])" 'ok'
+        $f = Get-IdentityFolder $Name
+        Set-Status "Создана «$Name»$(if ($f) { " в папке «$f»" }): $($Result['data']['os']), $($Result['data']['screen']), $($Result['data']['langs']), $($Result['data']['tz'])" 'ok'
     } elseif ($Result['ok']) {
         Set-Status "«$Name» не записана: есть ошибки" 'err'
     } else { Set-Status "«$Name» не создана: $($Result['error'])" 'err' }
@@ -3591,10 +3878,12 @@ function Complete-ProxyBatch($Result, $Account) {
     } else { Set-Status "Пачка не прошла: $($Result['error'])" 'err' }
 }
 
-# Из «Новой личности»: в раздел «Прокси», к пачке.
-function Open-ProxyBatch {
+# Из «Новой личности» и меню папки: в раздел «Прокси», к пачке. $Folder — папка
+# пачки ($null — папка, выбранная в списке личностей).
+function Open-ProxyBatch($Folder = $null) {
     $script:ProxyMode = 'view'
-    $script:Ui.NavProxy.IsChecked = $true
+    $script:ProxyBatchLast.Folder = if ($null -ne $Folder) { [string]$Folder } else { $script:ActiveFolder }
+    if ($script:Ui.NavProxy.IsChecked) { Show-ProxyPanel } else { $script:Ui.NavProxy.IsChecked = $true }
     if (-not $script:Ui.ProxyAccList.SelectedItem) { Set-Status 'Сначала добавьте учётку прокси: «Добавить учётку»' 'warn'; return }
     if ($script:PxBatchCard) { [void]$script:Window.Dispatcher.BeginInvoke([Action]{ try { $script:PxBatchCard.BringIntoView() } catch { } }, [System.Windows.Threading.DispatcherPriority]::Loaded) }
 }
@@ -3739,7 +4028,7 @@ try {
         if ($script:ProxyListLoading) { return }
         Invoke-Safe { $script:ProxyMode = 'view'; Show-ProxyPanel }
     })
-    $ui.GenBatchBtn.Add_Click({ Invoke-Safe { Open-ProxyBatch } })
+    $ui.GenBatchBtn.Add_Click({ Invoke-Safe { Open-ProxyBatch (Get-GenFolder).Folder } })
     $ui.BtnEngineReleases.Add_Click({ Invoke-Safe { Start-ReleasesFetch } })
     $ui.BtnEngineArchive.Add_Click({ Invoke-Safe {
         $dir = Get-EngineArchiveDir
@@ -3791,6 +4080,7 @@ try {
     $ui.BtnPresetAdd.Add_Click({ Invoke-Safe { Add-OwnPreset } })
     $ui.BtnPresetFromIdentity.Add_Click({ Invoke-Safe { Show-IdentityPicker $script:Ui.BtnPresetFromIdentity } })
     $ui.IdList.Add_SelectionChanged({
+        param($sender, $e)
         if ($script:Updating -or $script:Prompting) { return }
         Invoke-Safe {
             $selected = $script:Ui.IdList.SelectedItem
@@ -3811,39 +4101,95 @@ try {
             Show-Selected
         }
     })
-    # Звезда в строке списка: переключает избранное, не меняя выбор.
-    $ui.IdList.Add_PreviewMouseLeftButtonDown({
+    # Звезда в строке списка: переключает избранное, не меняя выбор. Строка — начало
+    # перетаскивания в папку; заголовок папки — папка для новой личности и пачки.
+    # PreviewMouseDown, а не PreviewMouseLeftButtonDown: отметка Handled у второго
+    # не доходит до строки списка, и она всё равно сбрасывает выделение.
+    $ui.IdList.Add_PreviewMouseDown({
         param($sender, $e)
+        if ($e.ChangedButton -ne 'Left') { return }
         $source = $e.OriginalSource
+        $script:DragStart = $null
         if ($source -is [System.Windows.Controls.TextBlock] -and $source.Tag -eq 'star' -and $source.DataContext) {
             $e.Handled = $true
             $name = $source.DataContext.Name
             Invoke-Safe { Switch-Favorite $name }
+            return
         }
+        $header = Find-UiAncestor $source ([System.Windows.Controls.Primitives.ToggleButton]) 'folderHeader'
+        if ($header) { $script:ActiveFolder = [string]$header.DataContext.Name; return }
+        $row = Find-UiAncestor $source ([System.Windows.Controls.ListBoxItem])
+        if (-not $row -or -not $row.DataContext -or $row.DataContext.IsPlaceholder -or $e.ClickCount -gt 1) { return }
+        $script:DragStart = $e.GetPosition($script:Ui.IdList)
+        $script:DragItem = $row.DataContext
+        # Щелчок по одной из нескольких выделенных: ListBox сразу оставит выделенной
+        # одну (Handled у строки не перехватить), поэтому выделение запоминаем —
+        # если начнётся перетаскивание, потащатся все.
+        $script:DragNames = @()
+        # Не -eq 'None': у ModifierKeys свой конвертер, строка 'None' с ним не сравнивается.
+        if ($row.IsSelected -and [System.Windows.Input.Keyboard]::Modifiers -eq [System.Windows.Input.ModifierKeys]::None) { $script:DragNames = @(Get-SelectedNames) }
     })
+    $ui.IdList.Add_PreviewMouseMove({
+        param($sender, $e)
+        if (-not $script:DragStart -or $e.LeftButton -ne 'Pressed') { return }
+        $pos = $e.GetPosition($script:Ui.IdList)
+        if ([Math]::Abs($pos.X - $script:DragStart.X) -lt [System.Windows.SystemParameters]::MinimumHorizontalDragDistance -and
+            [Math]::Abs($pos.Y - $script:DragStart.Y) -lt [System.Windows.SystemParameters]::MinimumVerticalDragDistance) { return }
+        Invoke-Safe { Start-IdentityDrag }
+    })
+    $ui.IdList.Add_PreviewMouseLeftButtonUp({ $script:DragStart = $null })
+    $dragOver = [System.Windows.DragEventHandler]{
+        param($sender, $e)
+        $names = @(Get-DraggedNames $e.Data)
+        if (-not $names.Count) { $e.Effects = 'None'; $e.Handled = $true; return }
+        $target = if ($sender -eq $script:Ui.DropRootZone) { @{ Folder = ''; Header = $null } } else { Get-DropTarget $e.OriginalSource }
+        Set-DropHighlight $target.Header
+        $e.Effects = 'Move'
+        $e.Handled = $true
+        $text = if ($target.Folder) { "Отпустите: в папку «$($target.Folder)»" } else { 'Отпустите: без папки' }
+        if ($script:Ui.StatusText.Text -cne $text) { Set-Status $text }
+    }
+    $drop = [System.Windows.DragEventHandler]{
+        param($sender, $e)
+        $names = @(Get-DraggedNames $e.Data)
+        $target = if ($sender -eq $script:Ui.DropRootZone) { @{ Folder = ''; Header = $null } } else { Get-DropTarget $e.OriginalSource }
+        $e.Handled = $true
+        Set-DropHighlight $null
+        if ($names.Count) { Invoke-Safe { Complete-IdentityDrop $names $target.Folder } }
+    }
+    foreach ($el in $ui.IdList, $ui.DropRootZone) {
+        $el.AddHandler([System.Windows.DragDrop]::DragOverEvent, $dragOver)
+        $el.AddHandler([System.Windows.DragDrop]::DropEvent, $drop)
+    }
+    $ui.IdList.Add_DragLeave({ Set-DropHighlight $null })
     $ui.IdList.Add_PreviewMouseRightButtonUp({
         param($sender, $e)
-        $node = $e.OriginalSource
-        try {
-            while ($node -and $node -isnot [System.Windows.Controls.ListBoxItem]) {
-                $node = [System.Windows.Media.VisualTreeHelper]::GetParent($node)
-            }
-        } catch { $node = $null }
-        if ($node) {
+        $source = $e.OriginalSource
+        $node = Find-UiAncestor $source ([System.Windows.Controls.ListBoxItem])
+        if ($node -and $node.DataContext -and -not $node.DataContext.IsPlaceholder) {
             $e.Handled = $true
             # Правый клик внутри выделения нескольких — меню для всех; иначе — только эта.
             if (-not $node.IsSelected) { $script:Ui.IdList.SelectedItems.Clear(); $node.IsSelected = $true }
             if ($node.IsSelected) { Invoke-Safe { Show-ActionsMenu $script:Ui.IdList -AtMouse } }
+            return
         }
+        # Заголовок папки или её заглушка — меню папки; пустое место — общее меню списка.
+        $e.Handled = $true
+        $target = Get-DropTarget $source
+        Invoke-Safe { Show-FolderMenu $target.Folder $script:Ui.IdList }
     })
-    # Папки списка: свёрнутая остаётся свёрнутой после обновления.
+    # Папки списка: свёрнутая остаётся свёрнутой после обновления и между запусками окна.
     $folderToggle = [System.Windows.RoutedEventHandler]{
         param($sender, $e)
         $exp = $e.OriginalSource
-        if ($exp -is [System.Windows.Controls.Expander] -and $null -ne $exp.Tag) { $script:FolderCollapsed[[string]$exp.Tag] = -not $exp.IsExpanded }
+        if ($exp -isnot [System.Windows.Controls.Expander] -or $null -eq $exp.Tag) { return }
+        $name = [string]$exp.Tag
+        $collapsed = -not $exp.IsExpanded
+        if ([bool]$script:FolderCollapsed[$name] -ne $collapsed) { Invoke-Safe { Set-FolderCollapsedUi @($name) $collapsed } }
     }
     $ui.IdList.AddHandler([System.Windows.Controls.Expander]::ExpandedEvent, $folderToggle)
     $ui.IdList.AddHandler([System.Windows.Controls.Expander]::CollapsedEvent, $folderToggle)
+    $ui.BtnNewFolder.Add_Click({ Invoke-Safe { [void](New-FolderUi @()) } })
     $ui.BtnFavorite.Add_Click({ Invoke-Safe { if ($script:Current) { Switch-Favorite $script:Current.Name } } })
     $ui.BtnMore.Add_Click({ Invoke-Safe { Show-ActionsMenu $script:Ui.BtnMore } })
     $ui.OnlyFavorites.Add_Click({ Invoke-Safe { Update-List } })
@@ -3923,6 +4269,10 @@ try {
         elseif ($e.Key -eq 'N' -and [System.Windows.Input.Keyboard]::Modifiers -eq 'Control') {
             $e.Handled = $true
             Invoke-Safe { Open-Generator '' '' '' }
+        }
+        elseif ($e.Key -eq 'N' -and [System.Windows.Input.Keyboard]::Modifiers -eq ([System.Windows.Input.ModifierKeys]::Control -bor [System.Windows.Input.ModifierKeys]::Shift)) {
+            $e.Handled = $true
+            Invoke-Safe { $script:Ui.NavIdentities.IsChecked = $true; [void](New-FolderUi @()) }
         }
         elseif ($e.Key -eq 'F9' -and $script:Ui.PageGenerate.Visibility -eq 'Visible') {
             $e.Handled = $true

@@ -2785,9 +2785,14 @@ function Set-Favorite([string]$Name, [bool]$On) {
 
 # ---- папки личностей -----------------------------------------------------
 #
-# identities\.folders — JSON { "имя личности": "папка" }. Это метаданные, а не
-# подкаталоги: файлы личностей, профили браузера, ярлыки, .last, избранное и
-# журнал IP от папок не зависят. Пустых папок нет: папка есть, пока в ней кто-то есть.
+# identities\.folders — индекс папок. Это метаданные, а не подкаталоги: файлы
+# личностей, профили браузера, ярлыки, .last, избранное и журнал IP от папок не
+# зависят. Формат:
+#   { "version": 2, "folders": ["ID", "Пустая"], "collapsed": ["ID"],
+#     "items": { "имя личности": "папка" } }
+# folders — все папки, и пустые тоже: папка живёт, пока её не удалят. collapsed —
+# свёрнутые в списке окна. Старый формат { "имя личности": "папка" } читается как
+# items (папки — из значений) и при первой записи переводится в новый.
 
 function ConvertTo-FolderName([string]$Name) {
     $n = ([string]$Name -replace '\s+', ' ').Trim()
@@ -2796,22 +2801,56 @@ function ConvertTo-FolderName([string]$Name) {
     return $n
 }
 
-# имя личности -> папка (только личности в папках).
-function Get-IdentityFolders {
-    $map = [ordered]@{}
-    if (-not (Test-Path -LiteralPath $FoldersPath)) { return $map }
-    try { $doc = ConvertTo-DeepHashtable (ConvertFrom-Json ([IO.File]::ReadAllText($FoldersPath, [Text.Encoding]::UTF8))) } catch { return $map }
-    if ($doc -isnot [System.Collections.IDictionary]) { return $map }
-    foreach ($k in $doc.Keys) { if ($doc[$k] -is [string] -and $doc[$k].Trim()) { $map[$k] = $doc[$k].Trim() } }
-    return $map
+# Индекс папок: Items (имя -> папка), Folders (все папки, без повторов), Collapsed.
+function Read-FolderIndex {
+    $index = [pscustomobject]@{ Items = [ordered]@{}; Folders = New-Object System.Collections.Generic.List[string]; Collapsed = New-Object System.Collections.Generic.List[string] }
+    if (-not (Test-Path -LiteralPath $FoldersPath)) { return $index }
+    try { $doc = ConvertTo-DeepHashtable (ConvertFrom-Json ([IO.File]::ReadAllText($FoldersPath, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF))) } catch { return $index }
+    if ($doc -isnot [System.Collections.IDictionary]) { return $index }
+    $v2 = $doc['items'] -is [System.Collections.IDictionary] -or $doc['folders'] -is [array] -or (Test-Number $doc['version'])
+    $items = if ($v2) { $doc['items'] } else { $doc }
+    if ($items -is [System.Collections.IDictionary]) {
+        foreach ($k in $items.Keys) {
+            if ($items[$k] -isnot [string]) { continue }
+            try { $f = ConvertTo-FolderName $items[$k] } catch { continue }
+            if ($f) { $index.Items[$k] = $f }
+        }
+    }
+    $add = { param($list, $name) try { $n = ConvertTo-FolderName $name } catch { return }; if ($n -and -not $list.Contains($n)) { $list.Add($n) } }
+    if ($v2) {
+        foreach ($f in @($doc['folders'])) { if ($f -is [string]) { & $add $index.Folders $f } }
+        foreach ($f in @($doc['collapsed'])) { if ($f -is [string]) { & $add $index.Collapsed $f } }
+    }
+    foreach ($k in $index.Items.Keys) { & $add $index.Folders $index.Items[$k] }
+    return $index
 }
 
-function Set-IdentityFoldersMap($Map) {
-    $sorted = [ordered]@{}
-    foreach ($k in @($Map.Keys | Sort-Object)) { if ($Map[$k]) { $sorted[$k] = $Map[$k] } }
-    if (-not $sorted.Count) { Remove-Item -LiteralPath $FoldersPath -Force -ErrorAction SilentlyContinue; return }
+# Записывает индекс (всегда в новом формате); пустой — удаляет файл.
+function Save-FolderIndex($Index) {
+    $folders = @($Index.Folders | Where-Object { $_ } | Select-Object -Unique)
+    foreach ($k in $Index.Items.Keys) { if ($Index.Items[$k] -and $folders -cnotcontains $Index.Items[$k]) { $folders += $Index.Items[$k] } }
+    $items = [ordered]@{}
+    foreach ($k in @($Index.Items.Keys | Sort-Object)) { if ($Index.Items[$k]) { $items[$k] = $Index.Items[$k] } }
+    $collapsed = @($Index.Collapsed | Where-Object { $folders -ccontains $_ } | Select-Object -Unique)
+    if (-not $folders.Count -and -not $items.Count) { Remove-Item -LiteralPath $FoldersPath -Force -ErrorAction SilentlyContinue; return }
+    $doc = [ordered]@{ version = 2; folders = @($folders | Sort-Object); collapsed = @($collapsed | Sort-Object); items = $items }
     [void][IO.Directory]::CreateDirectory($ProfilesDir)
-    [IO.File]::WriteAllText($FoldersPath, (ConvertTo-IdentityText $sorted), (New-Object Text.UTF8Encoding($false)))
+    $tmp = "$FoldersPath.$([guid]::NewGuid().ToString('N')).tmp"
+    try {
+        [IO.File]::WriteAllText($tmp, (ConvertTo-IdentityText $doc), (New-Object Text.UTF8Encoding($false)))
+        [IO.File]::Copy($tmp, $FoldersPath, $true)
+    } finally { if ([IO.File]::Exists($tmp)) { [IO.File]::Delete($tmp) } }
+}
+
+# имя личности -> папка (только личности в папках).
+function Get-IdentityFolders { return (Read-FolderIndex).Items }
+
+# Переписывает соответствие «личность -> папка»; список папок и свёрнутые не теряются.
+function Set-IdentityFoldersMap($Map) {
+    $index = Read-FolderIndex
+    $index.Items = [ordered]@{}
+    foreach ($k in $Map.Keys) { if ($Map[$k]) { $index.Items[$k] = $Map[$k] } }
+    Save-FolderIndex $index
 }
 
 function Get-IdentityFolder([string]$Name) {
@@ -2820,33 +2859,90 @@ function Get-IdentityFolder([string]$Name) {
     return ''
 }
 
-# Кладёт личности в папку; пустая папка — убрать из папок.
+# Имя папки как в индексе: «id» при существующей «ID» — это «ID» (папки не различаются регистром).
+function Resolve-FolderName($Index, [string]$Name) {
+    if (-not $Name) { return $Name }
+    $same = @($Index.Folders | Where-Object { $_ -ieq $Name })
+    if ($same.Count) { return $same[0] }
+    return $Name
+}
+
+# Кладёт личности в папку (папки нет — появится); пустое имя — в корень, без папки.
 function Set-IdentityFolder([string[]]$Names, [string]$Folder) {
-    $folder = ConvertTo-FolderName $Folder
-    $map = Get-IdentityFolders
+    $index = Read-FolderIndex
+    $folder = Resolve-FolderName $index (ConvertTo-FolderName $Folder)
     foreach ($n in @($Names | Where-Object { $_ })) {
-        if ($folder) { $map[$n] = $folder } elseif ($map.Contains($n)) { $map.Remove($n) }
+        if ($folder) { $index.Items[$n] = $folder } elseif ($index.Items.Contains($n)) { $index.Items.Remove($n) }
     }
-    Set-IdentityFoldersMap $map
+    if ($folder -and -not $index.Folders.Contains($folder)) { $index.Folders.Add($folder) }
+    Save-FolderIndex $index
+}
+
+# Новая пустая папка. Итог — имя (после чистки пробелов).
+function New-IdentityFolder([string]$Name) {
+    $folder = ConvertTo-FolderName $Name
+    if (-not $folder) { throw 'имя папки пустое' }
+    $index = Read-FolderIndex
+    $same = @($index.Folders | Where-Object { $_ -ieq $folder })
+    if ($same.Count) { throw "папка «$($same[0])» уже есть" }
+    $index.Folders.Add($folder)
+    Save-FolderIndex $index
+    return $folder
+}
+
+# Удаляет папку; её личности уходят в корень (сами не удаляются). Итог — сколько их было.
+function Remove-IdentityFolder([string]$Name) {
+    $index = Read-FolderIndex
+    if (-not $index.Folders.Contains($Name)) { throw "папки «$Name» нет" }
+    $moved = 0
+    foreach ($k in @($index.Items.Keys)) { if ($index.Items[$k] -ceq $Name) { $index.Items.Remove($k); $moved++ } }
+    [void]$index.Folders.Remove($Name)
+    [void]$index.Collapsed.Remove($Name)
+    Save-FolderIndex $index
+    return $moved
 }
 
 # Переименовывает папку (в существующую — сливает). Итог — сколько личностей перенесено.
 function Rename-IdentityFolder([string]$Old, [string]$New) {
     $new = ConvertTo-FolderName $New
     if (-not $new) { throw 'новое имя папки пустое' }
-    $map = Get-IdentityFolders
+    $index = Read-FolderIndex
+    if (-not $index.Folders.Contains($Old)) { throw "папки «$Old» нет" }
+    # Сменить только регистр можно; иначе папка с тем же именем (без учёта регистра) — слияние в неё.
+    if ($new -ine $Old) { $new = Resolve-FolderName $index $new }
     $moved = 0
-    foreach ($k in @($map.Keys)) { if ($map[$k] -ceq $Old) { $map[$k] = $new; $moved++ } }
-    if (-not $moved) { throw "папки «$Old» нет" }
-    Set-IdentityFoldersMap $map
+    foreach ($k in @($index.Items.Keys)) { if ($index.Items[$k] -ceq $Old) { $index.Items[$k] = $new; $moved++ } }
+    $wasCollapsed = $index.Collapsed.Remove($Old)
+    [void]$index.Folders.Remove($Old)
+    if (-not $index.Folders.Contains($new)) { $index.Folders.Add($new) }
+    if ($wasCollapsed -and -not $index.Collapsed.Contains($new)) { $index.Collapsed.Add($new) }
+    Save-FolderIndex $index
     return $moved
 }
 
-# Папки и сколько в них личностей (только существующие личности).
-function Get-FolderNames {
-    $map = Get-IdentityFolders
+# Свёрнута ли папка в списке окна (помнится в индексе между запусками).
+function Set-IdentityFolderCollapsed([string[]]$Names, [bool]$Collapsed) {
+    $index = Read-FolderIndex
+    $changed = $false
+    foreach ($n in @($Names | Where-Object { $_ })) {
+        if (-not $index.Folders.Contains($n)) { continue }
+        if ($Collapsed -and -not $index.Collapsed.Contains($n)) { $index.Collapsed.Add($n); $changed = $true }
+        elseif (-not $Collapsed -and $index.Collapsed.Remove($n)) { $changed = $true }
+    }
+    if ($changed) { Save-FolderIndex $index }
+}
+
+# Все папки по алфавиту, и пустые тоже.
+function Get-FolderNames { return @((Read-FolderIndex).Folders | Sort-Object) }
+
+# Папка -> сколько в ней существующих личностей (пустые — 0).
+function Get-FolderCounts {
+    $index = Read-FolderIndex
     $names = @(Get-ProfileNames)
-    return @($map.Keys | Where-Object { $names -contains $_ } | ForEach-Object { $map[$_] } | Sort-Object -Unique)
+    $counts = [ordered]@{}
+    foreach ($f in @($index.Folders | Sort-Object)) { $counts[$f] = 0 }
+    foreach ($k in $index.Items.Keys) { if ($names -ccontains $k) { $counts[$index.Items[$k]]++ } }
+    return $counts
 }
 
 # ---- ярлыки на рабочем столе -------------------------------------------

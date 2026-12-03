@@ -7,8 +7,10 @@
     личностей, итоговый конфиг, запуск, правка, переименование, удаление,
     избранное, ярлыки). Разметка окна — gui\main.xaml.
 
-    Окно: список личностей (избранные сверху), карточка с вкладками Обзор,
-    Проверка, JSON (редактор: проверка на лету, с ошибками не сохраняет),
+    Окно: список личностей по папкам (избранные сверху, пустые папки живут,
+    перетаскивание строк на заголовок папки), карточка с вкладками Обзор,
+    Настройки (правка полями без JSON, каталог — identity-fields.ps1),
+    Проверка, JSON (номера строк, проверка на лету, с ошибками не сохраняет),
     Итоговый конфиг; меню действий (⋯ или правый клик): переименовать,
     ярлык на рабочем столе, удалить (в %LOCALAPPDATA%\Camoufox\Trash).
     «Новая личность» — «По прокси (camoucore)»: гибридный генератор через
@@ -4736,6 +4738,10 @@ try {
     } })
     $ui.GenSeed.Add_TextChanged({ if (-not $script:GenLoading) { Request-GenPreview } })
     $ui.GenName.Add_TextChanged({ if (-not $script:GenLoading -and $script:GenReady) { Invoke-Safe { Update-GenCreateState } } })
+    # Папка: подсказка «Запишется … в папку» и ошибка имени папки — сразу (ввод и выбор из списка).
+    $ui.GenFolder.AddHandler([System.Windows.Controls.Primitives.TextBoxBase]::TextChangedEvent,
+        [System.Windows.Controls.TextChangedEventHandler]{ if (-not $script:GenLoading -and $script:GenReady) { Invoke-Safe { Update-GenCreateState } } })
+    $ui.GenFolder.Add_SelectionChanged({ if (-not $script:GenLoading -and $script:GenReady) { $script:Window.Dispatcher.BeginInvoke([Action]{ Invoke-Safe { Update-GenCreateState } }) | Out-Null } })
     $ui.GenSeedNew.Add_Click({ Invoke-Safe { $script:Ui.GenSeed.Text = [string](New-GenSeed) } })
     $ui.GenCreate.Add_Click({ Invoke-Safe { Invoke-GenCreate } })
 

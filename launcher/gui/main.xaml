@@ -1212,8 +1212,11 @@
       <!-- Строка состояния -->
       <Border Grid.Row="2" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,0,0">
         <Grid Margin="14,0">
-          <TextBlock x:Name="StatusText" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource DimBrush}" TextTrimming="CharacterEllipsis" Margin="0,0,220,0"/>
-          <TextBlock x:Name="StatusRight" VerticalAlignment="Center" HorizontalAlignment="Right" FontSize="12" Foreground="{StaticResource MutedBrush}"/>
+          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <!-- Длинная строка обрезается перед правой частью; целиком — во всплывающей подсказке -->
+          <TextBlock x:Name="StatusText" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource DimBrush}" TextTrimming="CharacterEllipsis" Margin="0,0,16,0"
+                     ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+          <TextBlock x:Name="StatusRight" Grid.Column="1" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource MutedBrush}"/>
         </Grid>
       </Border>
     </Grid>

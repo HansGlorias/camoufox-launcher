@@ -142,9 +142,16 @@ function Merge-Deep([System.Collections.IDictionary]$Base, [System.Collections.I
 }
 
 function Read-ProfileDocument([string]$Path) {
-    $raw = (Get-Content $Path -Raw -Encoding UTF8).TrimStart([char]0xFEFF)
+    $raw = (Get-Content $Path -Raw -Encoding UTF8)
+    if ($null -eq $raw) { $raw = '' }
+    $raw = $raw.TrimStart([char]0xFEFF)
     try { return ConvertTo-DeepHashtable (ConvertFrom-Json $raw) }
-    catch { throw "не JSON: $($_.Exception.Message)" }
+    catch {
+        # Сообщение ConvertFrom-Json места ошибки не называет — ищем строку сами.
+        $at = Get-JsonSyntaxError $raw
+        if ($at) { throw "не JSON: строка $($at.Line), столбец $($at.Column) — $($at.Message)" }
+        throw "не JSON: $($_.Exception.Message)"
+    }
 }
 
 function Merge-Profile([System.Collections.IDictionary]$Document) {
@@ -3198,3 +3205,5 @@ function Remove-Identity([string]$Name) {
 . (Join-Path $PSScriptRoot 'proxy-session.ps1')
 # Встроенные поставщики, учётки без ручного JSON, строки для копирования, пачка личностей.
 . (Join-Path $PSScriptRoot 'proxy-providers.ps1')
+# Поля личности для правки без JSON: подписи, подсказки, запись значения, проверки связанных полей.
+. (Join-Path $PSScriptRoot 'identity-fields.ps1')

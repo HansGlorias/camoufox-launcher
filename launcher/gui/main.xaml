@@ -314,7 +314,14 @@
         <DataTrigger Binding="{Binding Name}" Value="">
           <Setter Property="Template">
             <Setter.Value>
-              <ControlTemplate TargetType="GroupItem"><ItemsPresenter/></ControlTemplate>
+              <!-- Личности без папки: подпись видна, только когда папки есть, иначе строки сливались бы с последней папкой -->
+              <ControlTemplate TargetType="GroupItem">
+                <StackPanel>
+                  <TextBlock Text="без папки" Visibility="{Binding Items[0].RootHeaderVis}" Foreground="{StaticResource MutedBrush}" FontSize="11.5"
+                             Margin="8,8,0,3" Background="Transparent" ToolTip="Сюда можно перетащить личность из папки"/>
+                  <ItemsPresenter/>
+                </StackPanel>
+              </ControlTemplate>
             </Setter.Value>
           </Setter>
         </DataTrigger>
@@ -686,7 +693,7 @@
           <Border BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,1,0">
             <DockPanel Margin="10,12,10,10">
               <Grid DockPanel.Dock="Top">
-                <TextBox x:Name="SearchBox" Style="{StaticResource Field}" Padding="30,6,8,6"/>
+                <TextBox x:Name="SearchBox" Style="{StaticResource Field}" Padding="15,6,4,6"/>
                 <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE721;" Foreground="{StaticResource MutedBrush}" FontSize="12" VerticalAlignment="Center" Margin="11,0,0,0" IsHitTestVisible="False"/>
                 <TextBlock x:Name="SearchHint" Text="поиск: имя, язык, пояс" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="31,0,0,0" IsHitTestVisible="False"/>
               </Grid>
@@ -794,6 +801,40 @@
                       <StackPanel x:Name="OverviewPanel" Margin="0,0,6,0"/>
                     </ScrollViewer>
                   </TabItem>
+                  <!-- Правка личности без JSON: поля с подписями и подсказками. Правки идут в тот же
+                       несохранённый текст, что у вкладки JSON; «Сохранить» — общее. -->
+                  <TabItem x:Name="TabSettings" Header="Настройки">
+                    <DockPanel>
+                      <Grid DockPanel.Dock="Top" Margin="0,0,0,8">
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <Grid MaxWidth="340" HorizontalAlignment="Left" Width="340" Margin="0,0,12,0">
+                          <TextBox x:Name="SetSearch" Style="{StaticResource Field}" Padding="15,6,4,6"/>
+                          <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE721;" Foreground="{StaticResource MutedBrush}" FontSize="12" VerticalAlignment="Center" Margin="11,0,0,0" IsHitTestVisible="False"/>
+                          <TextBlock x:Name="SetSearchHint" Text="найти поле: экран, пояс, webgl, шрифты…" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="31,0,0,0" IsHitTestVisible="False"/>
+                        </Grid>
+                        <StackPanel Grid.Column="1" Orientation="Horizontal">
+                          <Button x:Name="BtnSetRevert" Style="{StaticResource BtnGhost}" Margin="0,0,8,0" ToolTip="Вернуть всё к сохранённому в файле">
+                            <TextBlock Text="Отменить правку"/>
+                          </Button>
+                          <Button x:Name="BtnSetSave" Style="{StaticResource BtnPrimary}" Padding="14,6" ToolTip="Проверить и записать (Ctrl+S); с ошибками не сохраняется">
+                            <StackPanel Orientation="Horizontal">
+                              <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE74E;" FontSize="12" Margin="0,2,8,0"/>
+                              <TextBlock Text="Сохранить" FontWeight="SemiBold"/>
+                            </StackPanel>
+                          </Button>
+                        </StackPanel>
+                      </Grid>
+                      <TextBlock x:Name="SetInfo" DockPanel.Dock="Top" Foreground="{StaticResource DimBrush}" FontSize="12" Margin="2,0,0,8" TextWrapping="Wrap"/>
+                      <Border x:Name="SetCheck" DockPanel.Dock="Top" CornerRadius="8" Padding="12,8" Margin="0,0,0,10" Background="{StaticResource CardBrush}">
+                        <ScrollViewer MaxHeight="120" VerticalScrollBarVisibility="Auto">
+                          <StackPanel x:Name="SetCheckPanel"/>
+                        </ScrollViewer>
+                      </Border>
+                      <ScrollViewer x:Name="SetScroll" VerticalScrollBarVisibility="Auto">
+                        <StackPanel x:Name="SetPanel" Margin="0,0,6,0"/>
+                      </ScrollViewer>
+                    </DockPanel>
+                  </TabItem>
                   <TabItem x:Name="TabCheck" Header="Проверка">
                     <ScrollViewer VerticalScrollBarVisibility="Auto">
                       <StackPanel x:Name="CheckPanel" Margin="0,0,6,0"/>
@@ -803,7 +844,7 @@
                     <DockPanel>
                       <Grid DockPanel.Dock="Top" Margin="0,0,0,8">
                         <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
-                        <TextBlock x:Name="JsonInfo" Foreground="{StaticResource DimBrush}" FontSize="12" Margin="2,0,12,0" TextWrapping="Wrap" VerticalAlignment="Center"/>
+                        <TextBlock x:Name="JsonInfo" Foreground="{StaticResource DimBrush}" FontSize="12" Margin="2,0,12,0" TextWrapping="NoWrap" TextTrimming="CharacterEllipsis" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}" VerticalAlignment="Center"/>
                         <StackPanel Grid.Column="1" Orientation="Horizontal">
                           <Button x:Name="BtnFormat" Style="{StaticResource BtnGhost}" Margin="0,0,4,0" ToolTip="Расставить отступы (только для корректного JSON)">
                             <TextBlock Text="Форматировать"/>
@@ -824,7 +865,17 @@
                           <StackPanel x:Name="EditCheckPanel"/>
                         </ScrollViewer>
                       </Border>
-                      <TextBox x:Name="JsonText" Style="{StaticResource CodeEdit}"/>
+                      <!-- Номера строк слева; строка с ошибкой разбора подсвечена -->
+                      <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+                        <Border Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="1,1,0,1" CornerRadius="6,0,0,6">
+                          <ScrollViewer x:Name="JsonGutterScroll" VerticalScrollBarVisibility="Hidden" HorizontalScrollBarVisibility="Disabled" Focusable="False">
+                            <TextBlock x:Name="JsonGutter" FontFamily="Consolas" FontSize="12.5" Foreground="{StaticResource MutedBrush}" TextAlignment="Right"
+                                       Margin="10,7,8,30" MinWidth="22"/>
+                          </ScrollViewer>
+                        </Border>
+                        <TextBox x:Name="JsonText" Grid.Column="1" Style="{StaticResource CodeEdit}"/>
+                      </Grid>
                     </DockPanel>
                   </TabItem>
                   <TabItem x:Name="TabMerged" Header="Итоговый конфиг">
@@ -996,7 +1047,7 @@
               <Grid.ColumnDefinitions><ColumnDefinition Width="150"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
               <ComboBox x:Name="PresetOs"/>
               <Grid Grid.Column="1" Margin="10,0,0,0" MaxWidth="320" HorizontalAlignment="Left" Width="320">
-                <TextBox x:Name="PresetSearch" Style="{StaticResource Field}" Padding="30,6,8,6"/>
+                <TextBox x:Name="PresetSearch" Style="{StaticResource Field}" Padding="15,6,4,6"/>
                 <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE721;" Foreground="{StaticResource MutedBrush}" FontSize="12" VerticalAlignment="Center" Margin="11,0,0,0" IsHitTestVisible="False"/>
                 <TextBlock x:Name="PresetSearchHint" Text="поиск: экран, ядра, видеокарта, id" Foreground="{StaticResource MutedBrush}" VerticalAlignment="Center" Margin="31,0,0,0" IsHitTestVisible="False"/>
               </Grid>

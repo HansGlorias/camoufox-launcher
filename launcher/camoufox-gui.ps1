@@ -25,7 +25,7 @@
       -Select <имя>        какую личность выбрать при открытии (иначе последняя запущенная)
       -Page <раздел>       открыть раздел: identities, generate, presets, validate, proxy, engine
       -GenMode <режим>     режим «Новой личности»: camou, preset (по умолчанию camou, если генератор стоит)
-      -Tab <0..3>          вкладка карточки: Обзор, Проверка, JSON, Итоговый конфиг
+      -Tab <0..4>          вкладка карточки: Обзор, Настройки, Проверка, JSON, Итоговый конфиг
       -Screenshot <png>    самопроверка: снимок окна в PNG и выход
 #>
 [CmdletBinding()]
@@ -35,7 +35,7 @@ param(
     [ValidateSet('identities', 'generate', 'presets', 'validate', 'proxy', 'engine')][string]$Page = 'identities',
     # Для самопроверки: режим «Новой личности» при открытии (camou, preset).
     [Alias('GenMode')][ValidateSet('', 'camou', 'preset')][string]$StartGenMode = '',
-    [ValidateRange(0, 3)][int]$Tab = 0,
+    [ValidateRange(0, 4)][int]$Tab = 0,
     [string]$Screenshot
 )
 
@@ -345,7 +345,7 @@ function Update-List([string]$SelectName) {
                 StarGlyph = $(if ($favorite) { [string][char]0xE735 } else { [string][char]0xE734 })
                 StarBrush = (Get-Brush $(if ($favorite) { 'WarnBrush' } else { 'MutedBrush' }))
                 Folder = $folder; FolderOpen = -not $script:FolderCollapsed[$folder]; FolderCountText = ''
-                IsPlaceholder = $false; RowVis = 'Visible'; HintVis = 'Collapsed'
+                IsPlaceholder = $false; RowVis = 'Visible'; HintVis = 'Collapsed'; RootHeaderVis = 'Collapsed'
                 Summary = $s
             })
         }
@@ -359,7 +359,7 @@ function Update-List([string]$SelectName) {
                 [void]$rows.Add([pscustomobject]@{
                     Name = ''; Label = "пустая папка $folder"; Sub = ''; StateText = ''; PillBg = $null; PillFg = $null; RunningVis = 'Collapsed'
                     StarGlyph = ''; StarBrush = $null; Folder = $folder; FolderOpen = -not $script:FolderCollapsed[$folder]
-                    FolderCountText = '0'; IsPlaceholder = $true; RowVis = 'Collapsed'; HintVis = 'Visible'; Summary = $null
+                    FolderCountText = '0'; IsPlaceholder = $true; RowVis = 'Collapsed'; HintVis = 'Visible'; RootHeaderVis = 'Collapsed'; Summary = $null
                 })
             } else {
                 $count = if ($rows.Count -lt $members.Count) { "$($rows.Count) из $($members.Count)" } else { [string]$members.Count }
@@ -368,6 +368,8 @@ function Update-List([string]$SelectName) {
         }
         foreach ($r in $rows) { [void]$items.Add($r) }
     }
+    # Подпись «без папки» над личностями в корне — когда выше есть папки.
+    if (@($items | Where-Object { $_.Folder }).Count) { foreach ($r in $items) { if (-not $r.Folder) { $r.RootHeaderVis = 'Visible' } } }
 
     $script:Updating = $true
     try {
@@ -526,7 +528,8 @@ function Show-Overview($s) {
     [void]$panel.Children.Add($chips)
 
     $cards = @()
-    $cards += New-ProxyCard $s
+    $script:ProxyCardEl = New-ProxyCard $s
+    $cards += $script:ProxyCardEl
     $cards += New-SwitchesCard $s
 
     $system = @()
@@ -661,10 +664,15 @@ function Show-CurrentTab {
     $s = $script:Current
     if (-not $s) { return }
     $index = $script:Ui.Tabs.SelectedIndex
+    # Ушли с «Настроек» — недопечатанное внести в текст.
+    if ($index -ne 1) { Push-SettingsPending }
+    # Вкладки: 0 Обзор, 1 Настройки, 2 Проверка, 3 JSON, 4 Итоговый конфиг.
+    # «Настройки» — каждый раз: текст мог поменяться на вкладке JSON (без перемен перестройки нет).
+    if ($index -eq 1) { Show-Settings $s; return }
     if ($script:Rendered[$index]) { return }
     $script:Rendered[$index] = $true
-    if ($index -eq 2) { Show-Json $s }
-    elseif ($index -eq 3) { Show-Merged $s }
+    if ($index -eq 3) { Show-Json $s; Update-JsonGutter }
+    elseif ($index -eq 4) { Show-Merged $s }
 }
 
 # ---- редактор JSON ----------------------------------------------------
@@ -676,6 +684,8 @@ function Read-IdentityText([string]$Name) {
 }
 
 function Test-EditorDirty {
+    # Недопечатанное в «Настройках» — тоже правка: сначала внести в текст.
+    if ($script:SetPending.Count) { Push-SettingsPending }
     return [bool]($script:EditorName -and $script:Ui.JsonText.Text -cne $script:EditorOriginal)
 }
 
@@ -690,6 +700,41 @@ function Update-EditorState {
         $ui.JsonInfo.Text = if ($dirty) { "$info · изменено, не сохранено (Ctrl+S)" } else { "$info · сохранено" }
         $ui.JsonInfo.Foreground = Get-Brush $(if ($dirty) { 'WarnBrush' } else { 'DimBrush' })
     }
+    Update-SettingsInfo
+}
+
+# Номера строк JSON; строка с ошибкой разбора — красная, со стрелкой.
+function Update-JsonGutter {
+    $ui = $script:Ui
+    $text = $ui.JsonText.Text
+    $count = 1 + ([regex]::Matches($text, "`n")).Count
+    $err = if ($script:JsonError) { [int]$script:JsonError.Line } else { 0 }
+    if ($err -gt $count) { $err = $count }
+    $key = "$count|$err"
+    if ($script:GutterKey -eq $key) { return }
+    $script:GutterKey = $key
+    $g = $ui.JsonGutter
+    if (-not $err) { $g.Text = (1..$count) -join "`n"; return }
+    $g.Inlines.Clear()
+    if ($err -gt 1) { $g.Inlines.Add((New-Object System.Windows.Documents.Run (((1..($err - 1)) -join "`n") + "`n"))) }
+    $run = New-Object System.Windows.Documents.Run ([string][char]0x25B6 + $err)
+    $run.Foreground = Get-Brush 'ErrBrush'
+    $run.Background = Get-Brush 'ErrBgBrush'
+    $run.FontWeight = 'Bold'
+    $g.Inlines.Add($run)
+    if ($err -lt $count) { $g.Inlines.Add((New-Object System.Windows.Documents.Run ("`n" + ((($err + 1)..$count) -join "`n")))) }
+}
+
+# Курсор на строку и столбец текста JSON.
+function Select-JsonPosition([int]$Line, [int]$Column) {
+    $box = $script:Ui.JsonText
+    $script:Ui.Tabs.SelectedIndex = 3
+    try {
+        $index = $box.GetCharacterIndexFromLineIndex([math]::Max(0, $Line - 1)) + [math]::Max(0, $Column - 1)
+        [void]$box.Focus()
+        $box.Select([math]::Min($index, $box.Text.Length), 0)
+        $box.ScrollToLine([math]::Max(0, $Line - 1))
+    } catch { }
 }
 
 function Set-EditorText([string]$Name, [string]$Text) {
@@ -725,6 +770,12 @@ function Show-EditorCheck($Summary) {
             elseif ($Summary.StrictOk) { 'Проверка пройдена: ошибок и замечаний нет, полнота 8/8' }
             else { "Сохранить можно · замечаний: $($Summary.WarnCount) · полнота $($Summary.Groups)/8" }
     [void]$panel.Children.Add((New-Text $head $ToneStyles[$tone][1] 12.5 -Bold))
+    $at = $script:JsonError
+    if ($at) {
+        $go = New-Button "К строке $($at.Line), столбец $($at.Column)" ([string][char]0xE8AD) { param($a) Select-JsonPosition $a.Line $a.Column } $at 'BtnGhost'
+        $go.HorizontalAlignment = 'Left'; $go.Margin = '-6,4,0,0'; $go.Padding = '8,3'
+        [void]$panel.Children.Add($go)
+    }
     $lines = @()
     foreach ($e in $Summary.Errors) { $lines += @{ T = $e; B = 'ErrBrush' } }
     if ($Summary.Missing.Count) { $lines += @{ T = "не заполнено: $($Summary.Missing -join ', ')"; B = 'WarnBrush' } }
@@ -739,7 +790,18 @@ function Show-EditorCheck($Summary) {
 function Invoke-EditorCheck {
     $script:CheckTimer.Stop()
     if (-not $script:EditorName) { return }
-    Show-EditorCheck (Test-IdentityText $script:EditorName $script:Ui.JsonText.Text)
+    $text = $script:Ui.JsonText.Text
+    $summary = Test-IdentityText $script:EditorName $text
+    Show-EditorResult $summary $text
+}
+
+# Итог проверки текста — во все места: плашка JSON, номера строк, поля «Настроек».
+function Show-EditorResult($Summary, [string]$Text) {
+    $script:JsonError = if (@($Summary.Errors).Count -and [string]$Summary.Errors[0] -like 'не JSON*') { Get-JsonSyntaxError $Text } else { $null }
+    $script:LastEditorSummary = @{ Name = $script:EditorName; Summary = $Summary }
+    Show-EditorCheck $Summary
+    Update-JsonGutter
+    if ($script:Set -and $script:Set.Name -ceq $script:EditorName) { Update-SettingsFromSummary $Summary }
 }
 
 # Итог — в $script:LastSaveOk (возвращаемое значение функции в PowerShell
@@ -757,11 +819,12 @@ function Save-Editor([switch]$NoReload) {
         if ($answer.Index -ne 0) { return }
     }
     $result = Save-IdentityText $name $ui.JsonText.Text
-    Show-EditorCheck $result.Summary
+    Show-EditorResult $result.Summary $ui.JsonText.Text
     if (-not $result.Saved) {
         Set-Status ("«$name» не сохранена: " + $result.Summary.Errors[0]) 'err'
         $ui.NavIdentities.IsChecked = $true
-        $ui.Tabs.SelectedIndex = 2
+        # Ошибки видны у полей «Настроек» и под текстом JSON — остаёмся там, где правили.
+        if ($ui.Tabs.SelectedIndex -ne 1) { $ui.Tabs.SelectedIndex = 3 }
         return
     }
     $script:EditorOriginal = $ui.JsonText.Text
@@ -773,11 +836,14 @@ function Save-Editor([switch]$NoReload) {
 }
 
 function Undo-Editor {
-    if (-not (Test-EditorDirty)) { return }
-    $answer = Show-Dialog -Title "Отменить правку «$($script:EditorName)»?" -Message 'Текст вернётся к версии из файла, несохранённые изменения пропадут.' -Buttons @('Отменить правку', 'Оставить')
+    $inputErrors = $script:Set -and $script:Set.InputErrors.Count
+    if (-not (Test-EditorDirty) -and -not $inputErrors) { return }
+    $answer = Show-Dialog -Title "Отменить правку «$($script:EditorName)»?" -Message 'Личность вернётся к версии из файла (и поля, и JSON), несохранённые изменения пропадут.' -Buttons @('Отменить правку', 'Оставить')
     if ($answer.Index -ne 0) { return }
     $disk = Read-IdentityText $script:EditorName
+    $script:Set = $null
     Set-EditorText $script:EditorName $(if ($null -eq $disk) { '' } else { $disk })
+    if ($script:Ui.Tabs.SelectedIndex -eq 1 -and $script:Current) { Show-Settings $script:Current }
     Set-Status 'Правка отменена'
 }
 
@@ -814,16 +880,22 @@ function Confirm-LeaveEditor {
     $script:LeaveOk = $true
     if (-not (Test-EditorDirty)) { return }
     $name = $script:EditorName
-    if ($env:CAMOUFOX_GUI_LOG -eq '1') { Write-GuiLog ('ask-save ' + ((Get-PSCallStack | Select-Object -Skip 1 -First 4 | ForEach-Object { $_.Command }) -join ' < ')) }
-    $answer = Show-Dialog -Title "Сохранить изменения в «$name»?" -Message 'В редакторе JSON есть несохранённая правка.' -Buttons @('Сохранить', 'Не сохранять', 'Отмена')
+    $changed = if ($script:Set -and $script:Set.Name -ceq $name -and $script:Set.Changed) { " Изменено полей: $($script:Set.Changed)." } else { '' }
+    $answer = Show-Dialog -Title "Сохранить изменения в «$name»?" -Message "Есть несохранённая правка (вкладка «Настройки» или «JSON»).$changed" -Buttons @('Сохранить', 'Не сохранять', 'Отмена')
     switch ($answer.Index) {
         0 {
+            if ($script:Set -and $script:Set.Name -ceq $name -and $script:Set.InputErrors.Count) {
+                Set-Status 'Не сохранено: в «Настройках» есть поле с неверным вводом' 'err'
+                $script:LeaveOk = $false
+                return
+            }
             Save-Editor -NoReload
             $script:LeaveOk = $script:LastSaveOk
         }
         1 {
             $script:EditorName = $null
             $script:EditorOriginal = ''
+            $script:Set = $null
             Update-EditorState
         }
         default { $script:LeaveOk = $false }
@@ -846,6 +918,661 @@ function Show-Merged($s) {
     $ui.MergedText.Text = Format-JsonText ('{"config":' + $plan.ConfigJson + ',"prefs":' + $prefsJson + '}')
 }
 
+# ---- настройки личности: правка без JSON -------------------------------
+#
+# Вкладка «Настройки» — те же данные, что у вкладки JSON, только полями с
+# подписями и подсказками (каталог — launcher\identity-fields.ps1). Правка поля
+# меняет общий несохранённый текст редактора (JsonText): «Сохранить», «Отменить» и
+# вопрос при уходе с несохранённой правки — общие. Файл пишется только по
+# «Сохранить» (Save-IdentityText с проверкой Get-ProfileSummary). Пока печатают,
+# значение ждёт 0,4 с в $script:SetPending, потом уходит в текст.
+
+$script:Set = $null
+$script:SetPending = [ordered]@{}
+
+function Get-SetBrush([string]$Tone) { switch ($Tone) { 'err' { 'ErrBrush' } 'warn' { 'WarnBrush' } 'ok' { 'OkBrush' } default { 'DimBrush' } } }
+
+function Show-Settings($s) {
+    $ui = $script:Ui
+    Show-Json $s
+    $text = $ui.JsonText.Text
+    $st = $script:Set
+    if ($st -and $st.Name -ceq $s.Name -and $st.BuiltText -ceq $text -and $st.Ok) {
+        if ($st.OrigText -cne $script:EditorOriginal) { Set-SettingsOriginal }
+        Update-SettingsMarks
+        return
+    }
+    Build-Settings $s.Name $text
+}
+
+# Разобранный текст личности или $null.
+function ConvertFrom-SettingsText([string]$Text) {
+    try { $d = ConvertTo-DeepHashtable (ConvertFrom-Json $Text.TrimStart([char]0xFEFF)); if ($d -is [System.Collections.IDictionary]) { return $d } } catch { }
+    return $null
+}
+
+function Set-SettingsOriginal {
+    $st = $script:Set
+    $st.OrigText = $script:EditorOriginal
+    $st.OrigDoc = ConvertFrom-SettingsText $script:EditorOriginal
+    if (-not $st.OrigDoc) { $st.OrigDoc = ConvertFrom-SettingsText $st.BuiltText }
+    $st.OrigCanon = if ($st.OrigDoc) { ConvertTo-IdentityText $st.OrigDoc } else { '' }
+}
+
+function Build-Settings([string]$Name, [string]$Text) {
+    $ui = $script:Ui
+    $panel = $ui.SetPanel
+    $panel.Children.Clear()
+    $script:SetPending.Clear()
+    # Другая личность — с начала списка полей.
+    if (-not $script:Set -or $script:Set.Name -cne $Name) { $ui.SetScroll.ScrollToTop() }
+    $doc = ConvertFrom-SettingsText $Text
+    $script:Set = @{ Name = $Name; BuiltText = $Text; Doc = $doc; Ok = [bool]$doc; Rows = [ordered]@{}; Groups = New-Object System.Collections.ArrayList
+                     InputErrors = @{}; SummaryIssues = @{}; General = @(); OrigText = ''; OrigDoc = $null; OrigCanon = '' }
+    $st = $script:Set
+    if (-not $doc) {
+        $at = Get-JsonSyntaxError $Text
+        $where = if ($at) { "строка $($at.Line), столбец $($at.Column): $($at.Message)" } else { 'текст не разбирается как объект JSON' }
+        $go = New-Button 'Открыть JSON' ([string][char]0xE943) { $script:Ui.Tabs.SelectedIndex = 3 } $null 'BtnPrimary'
+        $go.HorizontalAlignment = 'Left'; $go.Margin = '0,8,0,0'
+        [void]$panel.Children.Add((New-Card 'Текст личности не разбирается' @("Поля показать нельзя: $where. Исправьте на вкладке JSON — там видна строка с ошибкой.", $go) 'err'))
+        $ui.SetCheck.Visibility = 'Collapsed'
+        $ui.SetInfo.Text = ''
+        return
+    }
+    $ui.SetCheck.Visibility = 'Visible'
+    Set-SettingsOriginal
+    $catalog = Get-IdentityFieldIndex
+    $groups = @($IdentityFieldGroups)
+    foreach ($g in $groups) {
+        if ($g.Id -eq 'screen') { Add-SettingsProxyGroup }
+        $rows = @(foreach ($f in $g.Fields) { New-SettingsRow $f })
+        Add-SettingsGroup $g.Id $g.Title $rows
+    }
+    Add-SettingsSwitchesGroup
+    # Ключи вне каталога: prefs, config, верхний уровень (служебное — только просмотр).
+    $prefRows = @(); $configRows = @(); $serviceRows = @()
+    if ($doc['prefs'] -is [System.Collections.IDictionary]) {
+        foreach ($k in $doc['prefs'].Keys) { if (-not $catalog.Contains("prefs|$k")) { $prefRows += New-SettingsRow (New-IdentityGenericField 'prefs' $k $doc['prefs'][$k]) } }
+    }
+    if ($doc['config'] -is [System.Collections.IDictionary]) {
+        foreach ($k in $doc['config'].Keys) { if (-not $catalog.Contains("config|$k")) { $configRows += New-SettingsRow (New-IdentityGenericField 'config' $k $doc['config'][$k]) } }
+    }
+    foreach ($k in $doc.Keys) {
+        if ($k -in 'prefs', 'config', 'switches') { continue }
+        $title = if ($IdentityServiceKeys.Contains($k)) { $IdentityServiceKeys[$k] } else { "$k (неизвестный блок)" }
+        $hint = if ($IdentityServiceKeys.Contains($k)) { 'Ведёт лаунчер сам (прокси, проверки, генерация). Только просмотр: менять — в карточке прокси или на вкладке JSON.' } else { 'Этот блок лаунчер не знает и не трогает: при сохранении он останется как есть.' }
+        $serviceRows += New-SettingsRow @{ S = '_top'; K = $k; T = 'view'; L = $title; H = $hint; Top = $true }
+    }
+    if ($prefRows.Count) { Add-SettingsGroup 'prefs' "Настройки Firefox (prefs) · $($prefRows.Count)" $prefRows -Note 'Уходят в user.js профиля при каждом запуске. Значение — строка, целое число или да/нет; пусто — убрать pref из личности.' }
+    if ($configRows.Count) { Add-SettingsGroup 'other' "Прочие ключи Camoufox · $($configRows.Count)" $configRows -Note 'Ключи config без своей подписи. Тип — по схеме движка (во всплывающей подсказке у имени); таблицы и списки — только просмотр.' }
+    if ($serviceRows.Count) { Add-SettingsGroup 'service' 'Служебное' $serviceRows -Note 'Ведёт лаунчер сам (прокси, проверки, генерация): только просмотр. Менять — в карточке «Прокси» или на вкладке JSON. Блоки, которых лаунчер не знает, при сохранении остаются как есть.' }
+    Update-SettingsMarks
+    Update-SettingsFilter
+    if ($script:LastEditorSummary -and $script:LastEditorSummary.Name -ceq $Name) { Update-SettingsFromSummary $script:LastEditorSummary.Summary }
+}
+
+# Карточка группы: заголовок, кнопки, строки.
+function Add-SettingsGroup([string]$Id, [string]$Title, $Rows, $Actions, [string]$Note) {
+    $Rows = @($Rows | Where-Object { $_ })
+    if (-not $Rows.Count -and -not $Actions) { return }
+    $border = New-Object System.Windows.Controls.Border
+    $border.Background = Get-Brush 'CardBrush'
+    $border.CornerRadius = 8
+    $border.Padding = '14,10,14,10'
+    $border.Margin = '0,0,0,10'
+    $stack = New-Object System.Windows.Controls.StackPanel
+    $head = New-Object System.Windows.Controls.DockPanel
+    $head.Margin = '0,0,0,6'
+    $titleText = New-Text $Title 'TextBrush' 13.5 -Bold
+    $actionsPanel = New-Object System.Windows.Controls.StackPanel
+    $actionsPanel.Orientation = 'Horizontal'
+    [System.Windows.Controls.DockPanel]::SetDock($actionsPanel, 'Right')
+    foreach ($a in @($Actions | Where-Object { $_ })) { $a.Margin = '6,0,0,0'; [void]$actionsPanel.Children.Add($a) }
+    [void]$head.Children.Add($actionsPanel)
+    [void]$head.Children.Add($titleText)
+    [void]$stack.Children.Add($head)
+    if ($Note) { $n = New-Text $Note 'DimBrush' 11.5; $n.Margin = '0,-2,0,6'; [void]$stack.Children.Add($n) }
+    foreach ($r in $Rows) { [void]$stack.Children.Add($r.Border) }
+    $border.Child = $stack
+    [void]$script:Ui.SetPanel.Children.Add($border)
+    [void]$script:Set.Groups.Add(@{ Id = $Id; Title = $Title; Card = $border; Rows = $Rows })
+    foreach ($r in $Rows) { $r.Group = $Id }
+    # Кнопки групп: языки по списку, экран по монитору.
+    if ($Id -eq 'lang') {
+        $b = New-Button 'Согласовать по списку языков' ([string][char]0xE8C1) { Invoke-SettingsLanguageFix } $null 'BtnGhost'
+        $b.ToolTip = 'Основной язык, коды языка и региона, языки для сайтов и Accept-Language — по первому полю «Языки страницы»'
+        $b.Margin = '6,0,0,0'
+        [void]$actionsPanel.Children.Add($b)
+    }
+    if ($Id -eq 'screen' -and (Get-DisplayScreen)) {
+        $b = New-Button 'Экран по монитору' ([string][char]0xE7F4) { Invoke-SettingsScreenFix } $null 'BtnGhost'
+        $b.ToolTip = "Экран, рабочая область и окно — как у монитора этой машины ($((Get-DisplayScreen).Text))"
+        $b.Margin = '6,0,0,0'
+        [void]$actionsPanel.Children.Add($b)
+    }
+}
+
+function Add-SettingsProxyGroup {
+    $s = $script:Current
+    if (-not $s) { return }
+    $text = if ($s.ProxyRef) { "через учётку: $($s.ProxyText)" } elseif ($s.Proxy) { $s.ProxyText } else { 'нет: браузер ходит напрямую (или через VPN машины)' }
+    $row = @{ Border = (New-Object System.Windows.Controls.Border); Field = @{ L = 'Прокси'; K = 'proxy'; H = '' }; Hay = "прокси proxy $text"; Group = 'proxy' }
+    $row.Border.Padding = '8,4,8,4'
+    $sp = New-Object System.Windows.Controls.StackPanel
+    [void]$sp.Children.Add((New-Text $text 'TextBrush' 13))
+    [void]$sp.Children.Add((New-Text 'Прокси, учётка, привязка и проверки — в карточке «Прокси» на вкладке «Обзор»: там же «Проверить прокси» и «Вписать в личность» (пояс, гео, WebRTC).' 'DimBrush' 11.5))
+    $row.Border.Child = $sp
+    $go = New-Button 'Карточка прокси' ([string][char]0xE774) { Open-ProxyCardUi } $null 'BtnGhost'
+    Add-SettingsGroup 'proxy' 'Прокси' @($row) @($go)
+}
+
+# На вкладку «Обзор», к карточке прокси.
+function Open-ProxyCardUi {
+    $script:Ui.Tabs.SelectedIndex = 0
+    if ($script:ProxyCardEl) { [void]$script:Window.Dispatcher.BeginInvoke([Action]{ try { $script:ProxyCardEl.BringIntoView() } catch { } }, [System.Windows.Threading.DispatcherPriority]::Loaded) }
+}
+
+function Add-SettingsSwitchesGroup {
+    $rows = @()
+    foreach ($key in $IdentitySwitches.Keys) {
+        $meta = $IdentitySwitches[$key]
+        $rows += New-SettingsRow @{ S = 'switches'; K = $key; T = 'bool'; L = $meta.Title; H = $meta.Hint; D = $(if ($meta.Default) { 'вкл' } else { 'выкл' }); Switch = $true; Default = [bool]$meta.Default }
+    }
+    Add-SettingsGroup 'switches' 'Переключатели' $rows
+}
+
+# Строка поля: подпись и ключ, редактор, подсказка, замечание, «вернуть».
+function New-SettingsRow($Field) {
+    $st = $script:Set
+    $id = "$($Field.S)|$($Field.K)"
+    $cur = if ($Field.Top) { @{ Present = $true; Value = $st.Doc[$Field.K] } } else { Get-IdentityDocValue $st.Doc $Field.S $Field.K }
+    $row = @{ Id = $id; Field = $Field; Present = $cur.Present; Group = '' }
+    $border = New-Object System.Windows.Controls.Border
+    $border.CornerRadius = 6
+    $border.Padding = '8,5,8,6'
+    $border.Margin = '0,1,0,1'
+    $border.BorderThickness = '3,0,0,0'
+    $border.BorderBrush = [System.Windows.Media.Brushes]::Transparent
+    $grid = New-Object System.Windows.Controls.Grid
+    foreach ($w in '200', '*', 'Auto') { $c = New-Object System.Windows.Controls.ColumnDefinition; $c.Width = $w; [void]$grid.ColumnDefinitions.Add($c) }
+    $left = New-Object System.Windows.Controls.StackPanel
+    $left.Margin = '0,3,12,0'
+    $label = New-Text $Field.L 'TextBrush' $(if ($Field.Generic) { 12 } else { 13 }) -Mono:([bool]$Field.Generic)
+    if ($Field.Generic) { $label.ToolTip = $Field.H }
+    [void]$left.Children.Add($label)
+    if (-not $Field.Generic -and -not $Field.Top -and -not $Field.Switch) {
+        $key = New-Text $Field.K 'MutedBrush' 11 -Mono
+        $key.TextTrimming = 'CharacterEllipsis'; $key.TextWrapping = 'NoWrap'; $key.ToolTip = "$($Field.S): $($Field.K)"
+        [void]$left.Children.Add($key)
+    }
+    [void]$grid.Children.Add($left)
+
+    $right = New-Object System.Windows.Controls.StackPanel
+    [System.Windows.Controls.Grid]::SetColumn($right, 1)
+    $editor = New-SettingsEditor $Field $cur $row
+    [void]$right.Children.Add($editor)
+    # У ключей вне каталога подсказка одна на группу (и во всплывающей у подписи).
+    if (-not $Field.Generic -and -not $Field.Top) {
+        $hint = New-Text $Field.H 'DimBrush' 11.5
+        $hint.Margin = '1,3,0,0'
+        [void]$right.Children.Add($hint)
+    }
+    $issue = New-Text '' 'WarnBrush' 12
+    $issue.Margin = '1,3,0,0'
+    $issue.Visibility = 'Collapsed'
+    [void]$right.Children.Add($issue)
+    [void]$grid.Children.Add($right)
+
+    $revert = New-Button '' ([string][char]0xE7A7) { param($i) Undo-SettingsField $i } $id 'BtnGhost'
+    $revert.Padding = '7,4'
+    $revert.Margin = '8,0,0,0'
+    $revert.VerticalAlignment = 'Top'
+    $revert.Visibility = 'Hidden'
+    [System.Windows.Controls.Grid]::SetColumn($revert, 2)
+    [void]$grid.Children.Add($revert)
+
+    $border.Child = $grid
+    # Имена для экранного диктора и UI Automation: подпись поля, id «раздел|ключ».
+    if ($row.Editor) {
+        [System.Windows.Automation.AutomationProperties]::SetName($row.Editor, [string]$Field.L)
+        [System.Windows.Automation.AutomationProperties]::SetAutomationId($row.Editor, "set:$id")
+    }
+    [System.Windows.Automation.AutomationProperties]::SetName($revert, "Вернуть: $($Field.L)")
+    [System.Windows.Automation.AutomationProperties]::SetAutomationId($revert, "setundo:$id")
+    [System.Windows.Automation.AutomationProperties]::SetAutomationId($issue, "setissue:$id")
+    $row.Border = $border; $row.Issue = $issue; $row.Revert = $revert; $row.Label = $label
+    $row.Hay = (@($Field.L, $Field.K, $Field.H, (Format-IdentityFieldText $cur.Value)) -join ' ')
+    $st.Rows[$id] = $row
+    return $row
+}
+
+# Редактор под вид поля. Значение — текущее в тексте личности.
+function New-SettingsEditor($Field, $Cur, $Row) {
+    $id = "$($Field.S)|$($Field.K)"
+    $value = $Cur.Value
+    switch ($Field.T) {
+        'bool' {
+            $box = New-Object System.Windows.Controls.CheckBox
+            $on = if ($Cur.Present) { [bool]$value } elseif ($Field.Switch) { $Field.Default } elseif ($Field.S -eq 'prefs' -and $PrefDefaults.Contains($Field.K)) { [bool]$PrefDefaults[$Field.K] } else { $Field.D -eq 'вкл' }
+            $box.IsChecked = $on
+            $box.Margin = '0,4,0,0'
+            $box.Content = New-Text $(if ($Cur.Present -or $Field.Switch) { 'включено' } else { "включено (не задано, по умолчанию: $($Field.D))" }) 'TextBrush' 13
+            $box.Tag = $id
+            $box.Add_Click({ $i = $this.Tag; $on = [bool]$this.IsChecked; Invoke-Safe { Set-SettingsValue $i $on } })
+            $Row.Editor = $box
+            return $box
+        }
+        'view' {
+            $sp = New-Object System.Windows.Controls.StackPanel
+            $view = Get-IdentityViewText $Field.K $value
+            # Сводка слева (длинная обрезается, целиком — во всплывающей), «Показать» справа.
+            $line = New-Object System.Windows.Controls.Grid
+            foreach ($w in '*', 'Auto') { $c = New-Object System.Windows.Controls.ColumnDefinition; $c.Width = $w; [void]$line.ColumnDefinitions.Add($c) }
+            $sum = New-Text $(if ($Cur.Present) { $view.Summary } else { 'нет' }) 'TextBrush' 13
+            $sum.VerticalAlignment = 'Center'
+            $sum.TextWrapping = 'NoWrap'
+            $sum.TextTrimming = 'CharacterEllipsis'
+            $sum.ToolTip = $sum.Text
+            [void]$line.Children.Add($sum)
+            if ($Cur.Present -and $view.Text) {
+                $btn = New-Button 'Показать' ([string][char]0xE890) { param($r) Switch-SettingsView $r } $Row 'BtnGhost'
+                $btn.Margin = '10,0,0,0'
+                $btn.Padding = '8,3'
+                [System.Windows.Controls.Grid]::SetColumn($btn, 1)
+                [void]$line.Children.Add($btn)
+                $Row.ViewButton = $btn
+                $Row.ViewText = $view.Text
+            }
+            [void]$sp.Children.Add($line)
+            $Row.ViewHost = $sp
+            $Row.Editor = $sp
+            return $sp
+        }
+        { $_ -in 'choice', 'uchoice' } {
+            $combo = New-Object System.Windows.Controls.ComboBox
+            $combo.IsEditable = $true
+            $combo.IsTextSearchEnabled = $false
+            $combo.Height = 32
+            $combo.Width = $(if ($Field.T -eq 'uchoice') { 160 } else { 300 })
+            $combo.HorizontalAlignment = 'Left'
+            foreach ($c in @($Field.C)) { [void]$combo.Items.Add($c) }
+            $combo.Text = Format-IdentityFieldText $value
+            $combo.Tag = $id
+            $combo.ToolTip = if ($Field.D) { "Пусто — не задано: $($Field.D)" } else { $null }
+            $combo.AddHandler([System.Windows.Controls.Primitives.TextBoxBase]::TextChangedEvent,
+                [System.Windows.Controls.TextChangedEventHandler]{ param($sender, $e) if (-not $script:SetLoading) { $i = $sender.Tag; $t = $sender.Text; Invoke-Safe { Add-SettingsPending $i $t } } })
+            $combo.Add_LostKeyboardFocus({ if (-not $this.IsKeyboardFocusWithin) { Invoke-Safe { Push-SettingsPending } } })
+            $Row.Editor = $combo
+            return (Add-SettingsUnit $combo $Field)
+        }
+        default {
+            $box = New-Object System.Windows.Controls.TextBox
+            $box.Style = $script:Window.FindResource('Field')
+            # Отступ поля учитывается дважды (шаблон Field и само поле): 4 — текст на 10 px от края, как подсказка «не задано».
+            $box.Padding = '4,3'
+            $box.Text = Format-IdentityFieldText $value
+            if ($Field.T -eq 'longtext') { $box.TextWrapping = 'Wrap' }
+            if ($Field.T -in 'int', 'uint', 'number') { $box.Width = 190; $box.HorizontalAlignment = 'Left'; $box.FontFamily = 'Consolas' }
+            $box.Tag = $id
+            $box.ToolTip = if ($Field.D) { "Пусто — не задано: $($Field.D)" } else { 'Пусто — убрать ключ из личности' }
+            $box.Add_TextChanged({ if (-not $script:SetLoading) { $i = $this.Tag; $t = $this.Text; Invoke-Safe { Add-SettingsPending $i $t } } })
+            $box.Add_LostKeyboardFocus({ Invoke-Safe { Push-SettingsPending } })
+            $Row.Editor = $box
+            # Подсказка «не задано» поверх пустого поля.
+            $wrap = New-Object System.Windows.Controls.Grid
+            $wrap.HorizontalAlignment = if ($Field.T -in 'int', 'uint', 'number') { 'Left' } else { 'Stretch' }
+            [void]$wrap.Children.Add($box)
+            if ($Field.D) {
+                $ghost = New-Text "не задано — $($Field.D)" 'MutedBrush' 12.5
+                $ghost.IsHitTestVisible = $false
+                $ghost.Margin = '10,0,0,0'
+                $ghost.VerticalAlignment = 'Center'
+                $ghost.TextWrapping = 'NoWrap'
+                $ghost.TextTrimming = 'CharacterEllipsis'
+                if ($box.Width -gt 0) { $ghost.MaxWidth = $box.Width - 16 }
+                $ghost.Visibility = if ($box.Text) { 'Collapsed' } else { 'Visible' }
+                $box.Add_TextChanged({ $g = $this.Parent.Children[1]; if ($g) { $g.Visibility = if ($this.Text) { 'Collapsed' } else { 'Visible' } } })
+                [void]$wrap.Children.Add($ghost)
+            }
+            return (Add-SettingsUnit $wrap $Field)
+        }
+    }
+}
+
+function Add-SettingsUnit($Element, $Field) {
+    if (-not $Field.Unit) { return $Element }
+    $sp = New-Object System.Windows.Controls.StackPanel
+    $sp.Orientation = 'Horizontal'
+    [void]$sp.Children.Add($Element)
+    $u = New-Text $Field.Unit 'DimBrush' 12
+    $u.Margin = '8,0,0,0'; $u.VerticalAlignment = 'Center'
+    [void]$sp.Children.Add($u)
+    return $sp
+}
+
+# Длинное значение: показать или скрыть список (только чтение).
+function Switch-SettingsView($Row) {
+    if ($Row.ViewBox) {
+        $Row.ViewHost.Children.Remove($Row.ViewBox)
+        $Row.ViewBox = $null
+        ($Row.ViewButton.Content.Children[1]).Text = 'Показать'
+        return
+    }
+    $box = New-Object System.Windows.Controls.TextBox
+    $box.Style = $script:Window.FindResource('Code')
+    $box.Text = $Row.ViewText
+    $box.MaxHeight = 260
+    $box.Margin = '0,6,0,0'
+    [void]$Row.ViewHost.Children.Add($box)
+    $Row.ViewBox = $box
+    ($Row.ViewButton.Content.Children[1]).Text = 'Скрыть'
+}
+
+# Ввод в текстовом поле: проверить сразу, внести в текст личности через 0,4 с.
+function Add-SettingsPending([string]$Id, [string]$Text) {
+    $st = $script:Set
+    if (-not $st -or -not $st.Rows.Contains($Id)) { return }
+    $row = $st.Rows[$Id]
+    $parsed = ConvertFrom-IdentityFieldText $row.Field $Text
+    if ($parsed['Error']) {
+        $st.InputErrors[$Id] = $parsed['Error']
+        $script:SetPending.Remove($Id)
+        Update-SettingsRowIssue $row
+        Update-SettingsInfo
+        return
+    }
+    if ($st.InputErrors.ContainsKey($Id)) { $st.InputErrors.Remove($Id); Update-SettingsRowIssue $row }
+    $script:SetPending[$Id] = $parsed
+    $script:SetTimer.Stop()
+    $script:SetTimer.Start()
+}
+
+# Внести отложенный ввод в текст личности.
+function Push-SettingsPending {
+    $script:SetTimer.Stop()
+    if (-not $script:SetPending.Count) { return }
+    $changes = @(foreach ($id in @($script:SetPending.Keys)) {
+        $p = $script:SetPending[$id]
+        $s, $k = $id -split '\|', 2
+        @{ S = $s; K = $k; Value = $p['Value']; Remove = [bool]$p['Remove'] }
+    })
+    $script:SetPending.Clear()
+    Invoke-SettingsApply $changes
+}
+
+# Флажок и выбор из списка — сразу.
+function Set-SettingsValue([string]$Id, $Value) {
+    Push-SettingsPending
+    $s, $k = $Id -split '\|', 2
+    $field = $script:Set.Rows[$Id].Field
+    # Переключатель со значением по умолчанию в файл не пишется (как в карточке «Переключатели»).
+    $remove = $field.Switch -and ([bool]$Value -eq [bool]$field.Default)
+    Invoke-SettingsApply @(@{ S = $s; K = $k; Value = $Value; Remove = $remove })
+}
+
+# Правки -> текст личности (тот же, что у вкладки JSON).
+function Invoke-SettingsApply($Changes) {
+    $st = $script:Set
+    if (-not $st -or -not $st.Ok -or $st.Name -cne $script:EditorName) { return }
+    $ui = $script:Ui
+    # Текст поменяли на вкладке JSON — берём его.
+    if ($st.BuiltText -cne $ui.JsonText.Text) {
+        $fresh = ConvertFrom-SettingsText $ui.JsonText.Text
+        if (-not $fresh) { Set-Status 'Текст на вкладке JSON не разбирается: сначала исправьте его там' 'err'; return }
+        $st.Doc = $fresh
+    }
+    foreach ($c in @($Changes)) { Set-IdentityDocValue $st.Doc $c['S'] $c['K'] $c['Value'] -Remove:([bool]$c['Remove']) }
+    $text = ConvertTo-IdentityText $st.Doc
+    # Вернули всё как было — текст как в файле, до буквы (и правки нет).
+    if ($text -ceq $st.OrigCanon) { $text = $script:EditorOriginal }
+    $st.BuiltText = $text
+    if ($ui.JsonText.Text -cne $text) { $ui.JsonText.Text = $text }
+    Update-SettingsMarks
+}
+
+# Вернуть поле как в файле.
+function Undo-SettingsField([string]$Id) {
+    $st = $script:Set
+    $row = $st.Rows[$Id]
+    $script:SetPending.Remove($Id)
+    $st.InputErrors.Remove($Id)
+    $s, $k = $Id -split '\|', 2
+    $orig = Get-IdentityDocValue $st.OrigDoc $s $k
+    Invoke-SettingsApply @(@{ S = $s; K = $k; Value = $orig.Value; Remove = (-not $orig.Present) })
+    Set-SettingsEditorValue $row
+    Update-SettingsRowIssue $row
+}
+
+# Показать в редакторе строки текущее значение (после «вернуть» и кнопок групп).
+function Set-SettingsEditorValue($Row) {
+    $s, $k = $Row.Id -split '\|', 2
+    $cur = Get-IdentityDocValue $script:Set.Doc $s $k
+    $script:SetLoading = $true
+    try {
+        $ed = $Row.Editor
+        if ($ed -is [System.Windows.Controls.CheckBox]) {
+            $f = $Row.Field
+            $ed.IsChecked = if ($cur.Present) { [bool]$cur.Value } elseif ($f.Switch) { $f.Default } elseif ($f.S -eq 'prefs' -and $PrefDefaults.Contains($f.K)) { [bool]$PrefDefaults[$f.K] } else { $f.D -eq 'вкл' }
+        } elseif ($ed -is [System.Windows.Controls.ComboBox] -or $ed -is [System.Windows.Controls.TextBox]) {
+            $ed.Text = Format-IdentityFieldText $cur.Value
+        }
+    } finally { $script:SetLoading = $false }
+}
+
+# Изменённые поля, замечания связанных полей, строка состояния вкладки.
+function Update-SettingsMarks {
+    $st = $script:Set
+    if (-not $st -or -not $st.Ok) { return }
+    $changed = 0
+    foreach ($row in $st.Rows.Values) {
+        if (-not $row.Id -or $row.Field.Top -or $row.Field.T -eq 'view') { continue }
+        $s, $k = $row.Id -split '\|', 2
+        $a = Get-IdentityDocValue $st.Doc $s $k
+        $b = if ($st.OrigDoc) { Get-IdentityDocValue $st.OrigDoc $s $k } else { $a }
+        $diff = ($a.Present -ne $b.Present) -or ($a.Present -and -not (Test-IdentitySameValue $a.Value $b.Value))
+        $row.Changed = $diff
+        if ($diff) { $changed++ }
+        $row.Border.Background = if ($diff) { Get-Brush 'AccentBgBrush' } else { [System.Windows.Media.Brushes]::Transparent }
+        $row.Border.BorderBrush = if ($diff) { Get-Brush 'AccentBrush' } else { [System.Windows.Media.Brushes]::Transparent }
+        $row.Revert.Visibility = if ($diff) { 'Visible' } else { 'Hidden' }
+        if ($diff) {
+            $was = if ($b.Present) { Format-IdentityFieldText $b.Value } else { 'не задано' }
+            $row.Revert.ToolTip = "Вернуть как в файле: $was"
+        }
+    }
+    $st.Changed = $changed
+    # Связанные поля — сразу, без записи файла.
+    $st.Relations = @{}
+    foreach ($r in @(Test-IdentityFieldRelations $st.Doc)) {
+        foreach ($i in $r.Ids) { if (-not $st.Relations.ContainsKey($i)) { $st.Relations[$i] = @() }; $st.Relations[$i] += $r }
+    }
+    foreach ($row in $st.Rows.Values) { if ($row.Id) { Update-SettingsRowIssue $row } }
+    Update-SettingsInfo
+}
+
+# Замечание у поля: ошибка ввода, ошибки и замечания проверки, связанные поля.
+function Update-SettingsRowIssue($Row) {
+    $st = $script:Set
+    $lines = @()
+    $tone = 'warn'
+    if ($st.InputErrors.ContainsKey($Row.Id)) { $lines += "не принято: $($st.InputErrors[$Row.Id])"; $tone = 'err' }
+    foreach ($i in @($st.SummaryIssues[$Row.Id])) { if ($i) { $lines += $i.Text; if ($i.Tone -eq 'err') { $tone = 'err' } } }
+    if ($st.Relations) { foreach ($r in @($st.Relations[$Row.Id])) { if ($r -and $lines -notcontains $r.Text) { $lines += $r.Text; if ($r.Tone -eq 'err') { $tone = 'err' } } } }
+    $Row.Issue.Text = (@($lines | Select-Object -Unique) | ForEach-Object { "• $_" }) -join "`n"
+    $Row.Issue.Foreground = Get-Brush (Get-SetBrush $tone)
+    $Row.Issue.Visibility = if ($lines.Count) { 'Visible' } else { 'Collapsed' }
+    $Row.HasIssue = [bool]$lines.Count
+}
+
+function Update-SettingsInfo {
+    $st = $script:Set
+    $ui = $script:Ui
+    $dirty = Test-EditorDirty
+    $ui.TabSettings.Header = if ($dirty) { 'Настройки ●' } else { 'Настройки' }
+    $ui.BtnSetSave.IsEnabled = $dirty
+    $ui.BtnSetRevert.IsEnabled = $dirty
+    if (-not $st -or -not $st.Ok) { return }
+    $parts = @("identities\$($st.Name).json")
+    if ($st.Changed) { $parts += "изменено полей: $($st.Changed)" }
+    if ($st.InputErrors.Count) { $parts += "не принято: $($st.InputErrors.Count)" }
+    $parts += $(if ($dirty) { 'не сохранено (Ctrl+S)' } else { 'сохранено' })
+    $ui.SetInfo.Text = $parts -join ' · '
+    $ui.SetInfo.Foreground = Get-Brush $(if ($st.InputErrors.Count) { 'ErrBrush' } elseif ($dirty) { 'WarnBrush' } else { 'DimBrush' })
+    # Неверный ввод важнее итога проверки: пока он есть, сохранить нельзя.
+    if ($st.CheckHead) {
+        if ($st.InputErrors.Count) {
+            $st.CheckHead.Text = "Не принято полей: $($st.InputErrors.Count) — исправьте их, иначе не сохранится"
+            $st.CheckHead.Foreground = Get-Brush 'ErrBrush'
+        } else {
+            $st.CheckHead.Text = $st.CheckHeadText
+            $st.CheckHead.Foreground = Get-Brush $st.CheckHeadBrush
+        }
+    }
+}
+
+# Итог проверки (Get-ProfileSummary того же текста) — к полям и в общую плашку.
+function Update-SettingsFromSummary($Summary) {
+    $st = $script:Set
+    if (-not $st -or -not $st.Ok) { return }
+    $ui = $script:Ui
+    $st.SummaryIssues = @{}
+    $general = New-Object System.Collections.ArrayList
+    $attach = {
+        param($text, $tone, $ids)
+        foreach ($i in $ids) { if (-not $st.SummaryIssues.ContainsKey($i)) { $st.SummaryIssues[$i] = @() }; $st.SummaryIssues[$i] += @{ Text = $text; Tone = $tone } }
+    }
+    $findFields = {
+        param($msg)
+        $ids = @()
+        foreach ($row in $st.Rows.Values) {
+            if (-not $row.Id -or $row.Field.Top) { continue }
+            $k = $row.Field.K
+            $pattern = if ($row.Field.S -eq 'switches') { "switches\.$([regex]::Escape($k))\b" } else { "(?<![\w.:-])$([regex]::Escape($k))(?![\w:-]|\.\w)" }
+            if ($msg -match $pattern) { $ids += $row.Id }
+        }
+        if ($msg -match '^экран личности') { $ids += 'config|screen.width', 'config|screen.height' }
+        if ($msg -match '^пояс личности') { $ids += 'config|timezone' }
+        return @($ids | Select-Object -Unique | Where-Object { $st.Rows.Contains($_) })
+    }
+    foreach ($f in @($Summary.Findings)) {
+        $id = if ($f.Key -like 'prefs.*') { 'prefs|' + $f.Key.Substring(6) } else { "config|$($f.Key)" }
+        $text = "$($f.Reason) $($f.Suggestion)"
+        if ($st.Rows.Contains($id)) { & $attach $text 'warn' @($id) } else { [void]$general.Add(@{ Text = "$($f.Key): $text"; Tone = 'warn' }) }
+    }
+    foreach ($e in @($Summary.Errors)) {
+        $ids = & $findFields $e
+        if ($ids.Count) { & $attach $e 'err' $ids } else { [void]$general.Add(@{ Text = $e; Tone = 'err' }) }
+    }
+    foreach ($w in @($Summary.Warnings | Select-Object -Skip @($Summary.Findings).Count)) {
+        $ids = & $findFields $w
+        if ($ids.Count) { & $attach $w 'warn' $ids } else { [void]$general.Add(@{ Text = $w; Tone = 'warn' }) }
+    }
+    foreach ($m in @($Summary.MissingFields)) {
+        foreach ($k in @($m -split ' / ')) {
+            foreach ($id in "config|$k", "prefs|$k") { if ($st.Rows.Contains($id)) { & $attach 'не заполнено: без этого поля личность неполная (полнота)' 'warn' @($id); break } }
+        }
+    }
+    foreach ($row in $st.Rows.Values) { if ($row.Id) { Update-SettingsRowIssue $row } }
+    # Общая плашка: итог и то, что к полю не привязалось.
+    $panel = $ui.SetCheckPanel
+    $panel.Children.Clear()
+    $tone = if ($Summary.Errors.Count) { 'err' } elseif ($Summary.StrictOk) { 'ok' } else { 'warn' }
+    $ui.SetCheck.Background = Get-Brush $ToneStyles[$tone][0]
+    $withIssues = @($st.Rows.Values | Where-Object { $_.HasIssue }).Count
+    $head = if ($Summary.Errors.Count) { "Ошибок: $($Summary.Errors.Count) — сохранить нельзя. Поля с ошибками отмечены красным." }
+            elseif ($Summary.StrictOk) { 'Проверка пройдена: ошибок и замечаний нет, полнота 8/8' }
+            else { "Сохранить можно · замечаний: $($Summary.WarnCount) · полнота $($Summary.Groups)/8" + $(if ($withIssues) { " · у полей: $withIssues" }) }
+    $st.CheckHead = New-Text $head $ToneStyles[$tone][1] 12.5 -Bold
+    $st.CheckHeadText = $head
+    $st.CheckHeadBrush = $ToneStyles[$tone][1]
+    [void]$panel.Children.Add($st.CheckHead)
+    foreach ($g in $general) {
+        $t = New-Text ('· ' + $g.Text) (Get-SetBrush $g.Tone) 12
+        $t.Margin = '0,3,0,0'
+        [void]$panel.Children.Add($t)
+    }
+    if ($withIssues) {
+        $jump = New-Button 'К первому полю с замечанием' ([string][char]0xE70D) { Show-SettingsFirstIssue } $null 'BtnGhost'
+        $jump.HorizontalAlignment = 'Left'; $jump.Margin = '-6,4,0,0'; $jump.Padding = '8,3'
+        [void]$panel.Children.Add($jump)
+    }
+    Update-SettingsInfo
+}
+
+function Show-SettingsFirstIssue {
+    $ui = $script:Ui
+    $ui.SetSearch.Text = ''
+    foreach ($row in $script:Set.Rows.Values) {
+        if ($row.HasIssue) { $row.Border.BringIntoView(); if ($row.Editor -is [System.Windows.UIElement]) { [void]$row.Editor.Focus() }; return }
+    }
+}
+
+# Поиск по полям; редкие пустые поля видны только при поиске.
+function Update-SettingsFilter {
+    $st = $script:Set
+    if (-not $st -or -not $st.Ok) { return }
+    $q = $script:Ui.SetSearch.Text.Trim()
+    $script:Ui.SetSearchHint.Visibility = if ($q) { 'Collapsed' } else { 'Visible' }
+    foreach ($g in $st.Groups) {
+        $groupHit = $q -and $g.Title.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0
+        $visible = 0
+        foreach ($row in $g.Rows) {
+            $show = $true
+            if ($row.Field.Opt -and -not $row.Present -and -not $row.Changed) { $show = [bool]$q }
+            if ($q -and -not $groupHit) { $show = $show -and $row.Hay.IndexOf($q, [StringComparison]::OrdinalIgnoreCase) -ge 0 }
+            $row.Border.Visibility = if ($show) { 'Visible' } else { 'Collapsed' }
+            if ($show) { $visible++ }
+        }
+        $g.Card.Visibility = if ($visible) { 'Visible' } else { 'Collapsed' }
+    }
+}
+
+# Кнопка группы «Язык и регион».
+function Invoke-SettingsLanguageFix {
+    Push-SettingsPending
+    $st = $script:Set
+    $fix = @(Get-IdentityLanguageFix $st.Doc)
+    if (-not $fix.Count) { Set-Status $(if ((Get-IdentityDocValue $st.Doc 'config' 'locale:all').Present) { 'Языки уже согласованы' } else { 'Сначала задайте «Языки страницы» (locale:all)' }) 'ok'; return }
+    Invoke-SettingsApply $fix
+    foreach ($c in $fix) { $id = "$($c['S'])|$($c['K'])"; if ($st.Rows.Contains($id)) { Set-SettingsEditorValue $st.Rows[$id] } }
+    Update-SettingsFilter
+    Set-Status ("Языки согласованы по списку: " + (($fix | ForEach-Object { $_['K'] }) -join ', ') + ' — не сохранено') 'warn'
+}
+
+# Кнопка группы «Экран и окно».
+function Invoke-SettingsScreenFix {
+    Push-SettingsPending
+    $st = $script:Set
+    $display = Get-DisplayScreen
+    if (-not $display) { Set-Status 'Монитор не определился' 'err'; return }
+    $cfg = if ($st.Doc['config'] -is [System.Collections.IDictionary]) { ConvertTo-DeepHashtable $st.Doc['config'] } else { [ordered]@{} }
+    $before = ConvertTo-DeepHashtable $cfg
+    Set-ConfigScreen $cfg $display
+    $fix = @(foreach ($k in $cfg.Keys) { if (-not $before.Contains($k) -or -not (Test-IdentitySameValue $before[$k] $cfg[$k])) { @{ S = 'config'; K = $k; Value = $cfg[$k]; Remove = $false } } })
+    if (-not $fix.Count) { Set-Status "Экран уже как у монитора: $($display.Text)" 'ok'; return }
+    Invoke-SettingsApply $fix
+    foreach ($c in $fix) { $id = "config|$($c['K'])"; if ($st.Rows.Contains($id)) { Set-SettingsEditorValue $st.Rows[$id] } }
+    Update-SettingsFilter
+    Set-Status "Экран — как у монитора ($($display.Text)); сайты, где личность уже бывала, увидят другой экран — не сохранено" 'warn'
+}
+
+# Сохранить из любой вкладки: сначала внести отложенный ввод; поле с неверным
+# вводом не даёт сохранить (иначе молча записалось бы старое значение).
+function Save-EditorUi {
+    Push-SettingsPending
+    $st = $script:Set
+    if ($st -and $st.Name -ceq $script:EditorName -and $st.InputErrors.Count) {
+        $first = @($st.InputErrors.Keys)[0]
+        $row = $st.Rows[$first]
+        Set-Status ("Не сохранено: поле «$($row.Field.L)» — $($st.InputErrors[$first])") 'err'
+        $script:Ui.Tabs.SelectedIndex = 1
+        try { $row.Border.BringIntoView(); [void]$row.Editor.Focus() } catch { }
+        return
+    }
+    if (Test-EditorDirty) { Save-Editor }
+}
+
 # ---- действия ---------------------------------------------------------
 
 function Start-CurrentIdentity {
@@ -860,7 +1587,7 @@ function Start-CurrentIdentity {
     $plan = Get-LaunchPlan $path
     if ($plan.Summary.Errors.Count) {
         Set-Status ("'$name' не запущена: " + $plan.Summary.Errors[0]) 'err'
-        $script:Ui.Tabs.SelectedIndex = 1
+        $script:Ui.Tabs.SelectedIndex = 2
         return
     }
     # Прокси через учётку: сначала IP этого захода (метка сеанса, ASN, привязка,
@@ -1343,7 +2070,7 @@ function Rename-CurrentIdentity {
     if ($answer.Index -ne 0) { return }
     $newName = $answer.Text.Trim()
     $result = Rename-Identity $name $newName
-    if ($script:EditorName -ceq $name) { $script:EditorName = $null; $script:EditorOriginal = '' }
+    if ($script:EditorName -ceq $name) { $script:EditorName = $null; $script:EditorOriginal = ''; $script:Set = $null; $script:SetPending.Clear() }
     Import-Summaries $newName
     $note = $result.Note
     if ($result.Shortcuts) { $note += ", ярлыков обновлено: $($result.Shortcuts)" }
@@ -1374,7 +2101,7 @@ function Remove-CurrentIdentity {
     $answer = Show-Dialog -Title "Удалить «$name»?" -Message $message -Buttons @('Удалить', 'Отмена') -Danger
     if ($answer.Index -ne 0) { return }
     $result = Remove-Identity $name
-    if ($script:EditorName -ceq $name) { $script:EditorName = $null; $script:EditorOriginal = '' }
+    if ($script:EditorName -ceq $name) { $script:EditorName = $null; $script:EditorOriginal = ''; $script:Set = $null; $script:SetPending.Clear() }
     Import-Summaries
     Set-Status "«$name» удалена → $($result.Trash)" 'ok'
 }
@@ -3324,8 +4051,8 @@ function Complete-ReleasesFetch($Result, $Context) {
     if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
 }
 
-function Save-WindowPng([string]$Path) {
-    $element = $script:Ui.RootBorder
+function Save-WindowPng([string]$Path, $Element) {
+    $element = if ($Element) { $Element } else { $script:Ui.RootBorder }
     $bitmap = New-Object System.Windows.Media.Imaging.RenderTargetBitmap(
         [int]$element.ActualWidth, [int]$element.ActualHeight, 96, 96, [System.Windows.Media.PixelFormats]::Pbgra32)
     $bitmap.Render($element)
@@ -4199,14 +4926,27 @@ try {
     $script:CheckTimer.Interval = [TimeSpan]::FromMilliseconds(600)
     $script:CheckTimer.Add_Tick({ Invoke-Safe { Invoke-EditorCheck } })
     $ui.JsonText.Add_TextChanged({
+        Invoke-Safe { Update-JsonGutter }
         if ($script:EditorLoading) { return }
         Invoke-Safe { Update-EditorState }
         $script:CheckTimer.Stop()
         $script:CheckTimer.Start()
     })
-    $ui.BtnSave.Add_Click({ Invoke-Safe { Save-Editor } })
+    # Номера строк прокручиваются вместе с текстом.
+    $ui.JsonText.AddHandler([System.Windows.Controls.ScrollViewer]::ScrollChangedEvent, [System.Windows.Controls.ScrollChangedEventHandler]{
+        param($sender, $e)
+        $script:Ui.JsonGutterScroll.ScrollToVerticalOffset($e.VerticalOffset)
+    })
+    $ui.BtnSave.Add_Click({ Invoke-Safe { Save-EditorUi } })
     $ui.BtnRevert.Add_Click({ Invoke-Safe { Undo-Editor } })
     $ui.BtnFormat.Add_Click({ Invoke-Safe { Format-Editor } })
+    # «Настройки»: ввод в поле уходит в текст личности через 0,4 с после последней буквы.
+    $script:SetTimer = New-Object System.Windows.Threading.DispatcherTimer
+    $script:SetTimer.Interval = [TimeSpan]::FromMilliseconds(400)
+    $script:SetTimer.Add_Tick({ Invoke-Safe { Push-SettingsPending } })
+    $ui.BtnSetSave.Add_Click({ Invoke-Safe { Save-EditorUi } })
+    $ui.BtnSetRevert.Add_Click({ Invoke-Safe { Undo-Editor } })
+    $ui.SetSearch.Add_TextChanged({ Invoke-Safe { Update-SettingsFilter } })
     $window.Add_Closing({
         param($sender, $e)
         try {
@@ -4284,7 +5024,7 @@ try {
         }
         elseif ($e.Key -eq 'S' -and [System.Windows.Input.Keyboard]::Modifiers -eq 'Control') {
             $e.Handled = $true
-            if (Test-EditorDirty) { Invoke-Safe { Save-Editor } }
+            Invoke-Safe { Save-EditorUi }
         }
     })
 
@@ -4315,6 +5055,32 @@ try {
             Invoke-Safe { Initialize-Launcher }
             Invoke-Safe { if (Test-UpdateCheckDue) { Start-UpdateCheck -Quiet } }
         })
+        # Для проверок: при CAMOUFOX_GUI_SHOTS=<папка> окно по файлу-запросу
+        # <папка>\shot.req (внутри — имя снимка) сохраняет себя в <папка>\<имя>.png.
+        # Нужно, когда экран не обновляется (виртуалка без монитора).
+        if ($env:CAMOUFOX_GUI_SHOTS) {
+            $script:ShotDir = $env:CAMOUFOX_GUI_SHOTS
+            $script:ShotPoll = New-Object System.Windows.Threading.DispatcherTimer
+            $script:ShotPoll.Interval = [TimeSpan]::FromMilliseconds(300)
+            $script:ShotPoll.Add_Tick({
+                $req = Join-Path $script:ShotDir 'shot.req'
+                if (-not (Test-Path -LiteralPath $req)) { return }
+                $name = ([IO.File]::ReadAllText($req)).Trim()
+                Remove-Item -LiteralPath $req -Force -ErrorAction SilentlyContinue
+                if (-not $name) { $name = 'shot' }
+                Invoke-Safe {
+                    Save-WindowPng (Join-Path $script:ShotDir "$name.png")
+                    # Открытые диалоги (свои окна) — рядом: <имя>-dlg1.png…
+                    $i = 0
+                    foreach ($ow in $script:Window.OwnedWindows) {
+                        if (-not $ow.IsVisible -or -not $ow.Content) { continue }
+                        $i++
+                        Save-WindowPng (Join-Path $script:ShotDir "$name-dlg$i.png") $ow.Content
+                    }
+                }
+            })
+            $script:ShotPoll.Start()
+        }
     } else {
         $script:ShotPath = [IO.Path]::GetFullPath($Screenshot)
         $window.Add_ContentRendered({

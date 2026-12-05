@@ -791,7 +791,7 @@
                       <TextBlock FontFamily="{StaticResource IconFont}" FontSize="15" Text="&#xE712;"/>
                     </Button>
                     <Button x:Name="BtnWarmup" Style="{StaticResource BtnGhost}" Padding="10,6" Margin="0,0,8,0" VerticalAlignment="Center"
-                            ToolTip="Прогрев профиля: запуск с набором обычных сайтов во вкладках (сайты страны, Google, Microsoft)">
+                            ToolTip="Прогрев профиля: запуск с набором обычных сайтов во вкладках (сайты страны, Google, Microsoft, Claude)">
                       <StackPanel Orientation="Horizontal">
                         <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE774;" FontSize="12" Margin="0,2,7,0"/>
                         <TextBlock Text="Прогрев"/>

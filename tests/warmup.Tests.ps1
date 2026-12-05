@@ -24,6 +24,7 @@ Describe 'Прогрев профиля' {
         @($data.Sets.Keys) -contains 'common' | Should Be $true
         @($data.Sets.Keys) -contains 'google' | Should Be $true
         @($data.Sets.Keys) -contains 'microsoft' | Should Be $true
+        @($data.Sets.Keys) -contains 'anthropic' | Should Be $true
         $data.Countries.Contains('*') | Should Be $true
         $data.Countries.Contains('ID') | Should Be $true
     }

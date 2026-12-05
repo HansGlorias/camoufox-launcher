@@ -16,6 +16,11 @@
       "title": "Microsoft и Bing",
       "hint": "Cookies Microsoft как основного сайта: регистрация и вход в учётную запись Microsoft",
       "urls": ["https://www.bing.com/", "https://www.msn.com/", "https://www.microsoft.com/", "https://outlook.live.com/"]
+    },
+    "anthropic": {
+      "title": "Claude и Anthropic",
+      "hint": "Cookies Claude и Anthropic как основного сайта: регистрация и вход в Claude, консоль разработчика",
+      "urls": ["https://claude.ai/", "https://www.claude.com/", "https://www.anthropic.com/", "https://platform.claude.com/"]
     }
   },
   "countries": {

@@ -11,7 +11,7 @@
     Полная защита cookies Firefox (cookieBehavior 5) разделяет cookies сторонних
     фреймов по основному сайту: накопленное видит только сам сайт и тот, кто открыт
     как основной сайт (переход на страницу входа Google или Microsoft). Поэтому
-    наборы — сайты страны личности и экосистемы Google и Microsoft.
+    наборы — сайты страны личности и экосистемы Google, Microsoft и Anthropic (Claude).
 
     Наборы — presets\warmup-sites.json (в git), свои — presets\my-warmup-sites.json
     (вне git; тот же ключ набора или страны заменяет готовый). Журнал прогревов

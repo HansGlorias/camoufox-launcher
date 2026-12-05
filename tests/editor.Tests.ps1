@@ -189,7 +189,7 @@ Describe 'Связанные поля' {
         $doc['config']['locale:language'] | Should Be 'id'
         $doc['config']['locale:region'] | Should Be 'ID'
         $doc['prefs']['intl.accept_languages'] | Should Be 'id-ID,id,en-US'
-        $doc['config']['headers.Accept-Language'] | Should Be 'id-ID,id;q=0.9,en-US;q=0.8'
+        $doc['config']['headers.Accept-Language'] | Should Be 'id-ID,id;q=0.7,en-US;q=0.3'
         @(Test-IdentityFieldRelations $doc).Count | Should Be 0
         @(Get-IdentityLanguageFix $doc).Count | Should Be 0
     }

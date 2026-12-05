@@ -65,6 +65,13 @@
       -Warmup [-WarmupSet common,google,microsoft]  запуск с сайтами для прогрева профиля во
                           вкладках (presets\warmup-sites.json; по умолчанию — сайты страны
                           личности); прогрев записывается в журнал профиля, см. -Info
+      -AddResult <итог> -Profile x -Service Outlook [-Note "текст"]  записать итог регистрации или
+                          проверки входа: registered (зарегистрирована), phone (запрошен телефон),
+                          captcha (капча), blocked (отказ в регистрации), alive (вход работает),
+                          suspended (учётная запись заблокирована); вместе с итогом записываются
+                          условия: машина, IP прокси, возраст профиля, прогрев, uBlock, видеокарта
+      -Results [-Profile x] [-Service y]  журнал результатов (identities\.results) и сводка по
+                          сервисам: попытки, регистрации, телефон, отказы, живые через 7 дней
 
     Личность с прокси через учётную запись (@имя_записи) перед каждым запуском проверяет IP:
     метка сеанса -> адрес выхода -> страна, пояс, ASN, расстояние до привязки и
@@ -160,6 +167,10 @@ param(
     [ValidateSet('url', 'hpup', 'uphp')][string]$LineFormat = 'url',
     [switch]$Warmup,
     [string[]]$WarmupSet,
+    [ValidateSet('registered', 'phone', 'captcha', 'blocked', 'alive', 'suspended')][string]$AddResult,
+    [string]$Service,
+    [string]$Note,
+    [switch]$Results,
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$BrowserArgs
 )
 
@@ -683,6 +694,9 @@ function Show-ProfileInfo([string]$Path) {
         }
     }
     if ($s.BrowserDataDir) { Write-Host ('Прогрев  : ' + (Get-WarmupState $s).Text) }
+    $res = Get-IdentityResultsState $s
+    Write-Host ('Результаты: ' + $res.Text) -ForegroundColor $(if ($res.Error) { 'Red' } else { 'Gray' })
+    foreach ($r in $res.Reminders) { Write-Host ('  ' + (Format-ResultReminder $r)) -ForegroundColor $(if ($r.IsDue) { 'Yellow' } else { 'DarkGray' }) }
 
     $renderer = [string]$s.Config['webGl:renderer']
     $vendor   = [string]$s.Config['webGl:vendor']
@@ -797,7 +811,7 @@ if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое
 if (($NewIp -or $Repin) -and ($List -or $Presets -or $Validate -or $New -or $Generate -or $Edit -or $Info -or $ProxyAccounts -or $DryRun)) {
     Fail '-NewIp и -Repin — только с -CheckProxy или при запуске личности'
 }
-$modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'CheckProxy', 'CheckBrowser', 'New', 'Generate', 'Edit', 'Info', 'Menu'
+$modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'AddResult', 'Results','CheckProxy', 'CheckBrowser', 'New', 'Generate', 'Edit', 'Info', 'Menu'
 $given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
 if ($given.Count -gt 1) {
     Warn ("указано несколько режимов (" + ($given -join ', ') + "): выполняется " + $given[0])
@@ -856,6 +870,44 @@ if ($ProxyLines) {
     return
 }
 
+if ($AddResult) {
+    if (-not $Profile) { Fail 'укажите -Profile <имя>' }
+    if (-not $Service) { Fail 'укажите -Service <сервис>, например -Service Outlook' }
+    $path = Get-IdentityPath $Profile
+    if (-not (Test-Path -LiteralPath $path)) { Fail "личности '$Profile' нет" }
+    try { $entry = Add-IdentityResult (Get-ProfileSummary $path) $Service $AddResult $Note } catch { Fail $_.Exception.Message }
+    if ($Json) { ConvertTo-Json -InputObject $entry -Depth 5; return }
+    Write-Host ("записано: {0} · {1} · {2}" -f $entry.service, $ResultOutcomes[$AddResult].Title, $Profile) -ForegroundColor Green
+    Write-Host ('условия: ' + (Format-ResultContext $entry.context)) -ForegroundColor DarkGray
+    return
+}
+
+if ($Results) {
+    try { $all = Read-Results } catch { Fail $_.Exception.Message }
+    $shown = @($all | Where-Object { (-not $Profile -or ([string]$_['identity'] -ceq $Profile -and -not $_['deleted'])) -and (-not $Service -or [string]$_['service'] -ieq $Service) })
+    if ($Json) {
+        [pscustomobject]@{ Entries = $shown; Stats = @(Get-ResultStats $shown) } | ConvertTo-Json -Depth 6
+        return
+    }
+    if (-not $shown.Count) { Write-Host "записей нет ($ResultsPath)"; return }
+    foreach ($e in $shown) {
+        $o = $ResultOutcomes[[string]$e['outcome']]
+        $color = switch ($o.Tone) { 'ok' { 'Green' } 'warn' { 'Yellow' } 'err' { 'Red' } default { 'Gray' } }
+        $who = [string]$e['identity'] + $(if ($e['deleted']) { ' (удалена)' } else { '' })
+        Write-Host ('{0}  {1,-14} {2,-12} {3}' -f $e['date'], $who, $e['service'], $o.Title) -ForegroundColor $color
+        if ($e['note']) { Write-Host "                  $($e['note'])" }
+        $ctx = Format-ResultContext $e['context']
+        if ($ctx) { Write-Host "                  $ctx" -ForegroundColor DarkGray }
+    }
+    Write-Host ''
+    Write-Host 'Сводка (попытка — личность и сервис):' -ForegroundColor Cyan
+    foreach ($st in @(Get-ResultStats $shown)) {
+        Write-Host ('{0}: попыток {1}, зарегистрировано {2}, телефон {3}, капча {4}, отказ {5}, заблокировано после регистрации {6}, вход работает через 7 дней {7}' -f
+            $st.Service, $st.Attempts, $st.Registered, $st.Phone, $st.Captcha, $st.Blocked, $st.Suspended, $st.Alive7)
+    }
+    return
+}
+
 if ($Presets) {
     $items = @(Get-PresetCatalog $OS)
     if (-not $items) { Fail "нет пресетов: $PresetsFile" }
@@ -888,14 +940,14 @@ if ($Validate) {
         Warn 'properties.json не найден (нет camoufox.exe рядом): ключи профиля не проверялись'
     }
     $failed = 0
-    $results = @()
+    $validated = @()
     foreach ($path in $paths) {
         if (-not (Test-Path $path)) { Fail "профиль не найден: $path" }
         $s = Get-ProfileSummary $path
         $ok = if ($Strict) { $s.StrictOk } else { $s.Errors.Count -eq 0 }
         if (!$ok) { $failed++ }
         if ($Json) {
-            $results += [pscustomobject]@{
+            $validated += [pscustomobject]@{
                 Name = $s.Name; Ok = $ok; StrictOk = $s.StrictOk; Readable = $s.Readable
                 Complete = $s.Complete; Groups = $s.Groups; Findings = $s.Findings; MissingFields = $s.MissingFields
                 Errors = $s.Errors; Warnings = $s.Warnings; Missing = $s.Missing
@@ -917,7 +969,7 @@ if ($Validate) {
         $s.Warnings | ForEach-Object { Write-Host "     ! $_" -ForegroundColor Yellow }
     }
     if ($Json) {
-        $results | ConvertTo-Json -Depth 4
+        $validated | ConvertTo-Json -Depth 4
         if ($failed) { exit 1 }
         return
     }

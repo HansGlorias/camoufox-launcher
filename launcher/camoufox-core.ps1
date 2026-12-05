@@ -1397,6 +1397,7 @@ function Get-ProfileSummary([string]$Path) {
         Generated = $null
         UaFrom   = $null
         Switches = $null
+        RenderNote = $null        # видеокарта личности не та, что выполняет отрисовку (Get-RenderMismatchNote)
     }
     try {
         $file = Get-Item $Path
@@ -1558,7 +1559,7 @@ function Get-ProfileSummary([string]$Path) {
             }
         }
         $gpuNote = Get-RenderMismatchNote $renderer $summary.Generated $prefs -RealGpu ([bool]$summary.Switches['realGpu'])
-        if ($gpuNote) { $problems.Warnings = @($problems.Warnings) + $gpuNote }
+        if ($gpuNote) { $problems.Warnings = @($problems.Warnings) + $gpuNote; $summary.RenderNote = $gpuNote }
         $summary.Errors    = $problems.Errors
         $summary.Findings  = $problems.Findings
         $summary.Warnings  = $problems.Warnings
@@ -3288,6 +3289,8 @@ function Rename-Identity([string]$Name, [string]$NewName) {
     $folders = Get-IdentityFolders
     if ($folders.Contains($Name)) { $f = $folders[$Name]; $folders.Remove($Name); $folders[$NewName] = $f; Set-IdentityFoldersMap $folders }
     if ((Get-LastProfile) -ceq $Name) { Set-LastProfile $NewName }
+    $resultsNote = ''
+    try { [void](Rename-IdentityResults $Name $NewName $ResultsPath) } catch { $resultsNote = "; записи журнала результатов не перенесены: $($_.Exception.Message)" }
     $shortcuts = 0
     foreach ($shortcut in @(Get-IdentityShortcuts $Name)) {
         $target = $shortcut.Path
@@ -3303,6 +3306,7 @@ function Rename-Identity([string]$Name, [string]$NewName) {
             elseif (-not $browser.Path) { 'профиль браузера зарегистрирован в Firefox, не трогал' }
             elseif (-not $browser.Owned) { "профиль браузера задан явно ($($browser.Path)), не трогал" }
             else { 'профиля браузера ещё нет' }
+    $note += $resultsNote
     return [pscustomobject]@{ Name = $NewName; BrowserDirRenamed = $dirRenamed; Shortcuts = $shortcuts; Note = $note }
 }
 
@@ -3333,6 +3337,8 @@ function Remove-Identity([string]$Name) {
     $meta = [ordered]@{ name = $Name; deleted = (Get-Date).ToString('s'); folder = (Get-IdentityFolder $Name); favorite = [bool](@(Get-Favorites) -ccontains $Name); profile = $profileMoved }
     try { [IO.File]::WriteAllText((Join-Path $trash $TrashMetaName), (ConvertTo-IdentityText $meta), (New-Object Text.UTF8Encoding($false))) } catch { }
     Remove-Item -LiteralPath $path -Force
+    # Записи журнала результатов остаются в общей сводке и вернутся при восстановлении.
+    try { [void](Set-IdentityResultsDeleted $Name (Split-Path $trash -Leaf) $ResultsPath) } catch { }
 
     Set-Favorite $Name $false
     Set-IdentityFolder @($Name) ''
@@ -3405,6 +3411,7 @@ function Restore-Identity([string]$TrashDir, [string]$NewName) {
     }
     if ($item.Folder) { try { Set-IdentityFolder @($name) $item.Folder } catch { } }
     if ($item.Favorite) { Set-Favorite $name $true }
+    try { [void](Restore-IdentityResults (Split-Path $item.Dir -Leaf) $name $ResultsPath) } catch { }
     Remove-Item -LiteralPath $item.Dir -Recurse -Force -ErrorAction SilentlyContinue
     return [pscustomobject]@{ Name = $name; ProfileRestored = $profileRestored; Folder = $item.Folder; Favorite = $item.Favorite }
 }
@@ -3420,3 +3427,5 @@ function Restore-Identity([string]$TrashDir, [string]$NewName) {
 . (Join-Path $PSScriptRoot 'browser-check.ps1')
 # Прогрев профиля: запуск личности с набором сайтов страны, Google или Microsoft.
 . (Join-Path $PSScriptRoot 'warmup.ps1')
+# Журнал результатов: итоги регистраций и проверок входа с условиями на момент записи.
+. (Join-Path $PSScriptRoot 'results.ps1')

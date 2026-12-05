@@ -583,6 +583,7 @@ function Show-Overview($s) {
     $cards += $script:ProxyCardEl
     $cards += New-SwitchesCard $s
     $cards += New-WarmupCard $s
+    $cards += New-ResultsCard $s
 
     $system = @()
     if ($s.OS -eq 'хост') {
@@ -1890,6 +1891,192 @@ function New-WarmupCard($s) {
     $rows += @{ K = 'Страна сайтов'; V = $(if ($country) { $country } else { 'не определена: общие сайты' }) }
     $rows += New-Text 'Кнопка «Прогрев» запускает личность с набором сайтов во вкладках. Просмотрите и прокрутите страницы, ответьте на запрос cookies, как обычный посетитель. Лучше несколько коротких сеансов за 1–3 дня до регистрации, а не непосредственно перед ней.' 'DimBrush' 12.5
     return New-Card 'Прогрев' $rows
+}
+
+# ---- журнал результатов ------------------------------------------------
+
+$ResultsCardMax = 6
+
+# Карточка «Регистрации» в обзоре: напоминания проверить вход и последние записи.
+function New-ResultsCard($s) {
+    $rows = @()
+    $state = Get-IdentityResultsState $s
+    if ($state.Error) {
+        $rows += New-Text $state.Error 'ErrBrush' 12.5
+    } else {
+        foreach ($r in $state.Reminders) {
+            $t = New-Text (Format-ResultReminder $r) $(if ($r.IsDue) { 'WarnBrush' } else { 'DimBrush' }) 12.5
+            $t.Margin = '0,0,0,6'
+            $rows += $t
+        }
+        $recent = @($state.Entries | Select-Object -Last $ResultsCardMax)
+        [array]::Reverse($recent)
+        foreach ($e in $recent) { $rows += New-ResultRow $e }
+        if ($state.Entries.Count -gt $ResultsCardMax) {
+            $rows += New-Text "Показаны последние $ResultsCardMax из $($state.Entries.Count). Все записи и сводка по сервисам: camoufox.cmd -Results" 'DimBrush' 12
+        }
+        if (-not $state.Entries.Count) {
+            $rows += New-Text 'Записей нет. После попытки регистрации запишите итог: вместе с ним сохраняются условия (машина, IP, возраст профиля, прогрев, uBlock, видеокарта), и по записям видно, при каких условиях сайт пропускает регистрацию.' 'DimBrush' 12.5
+        }
+    }
+    $add = New-Button 'Записать результат…' ([string][char]0xE710) { param($n) Show-ResultDialog $n } $s.Name
+    $add.HorizontalAlignment = 'Left'
+    $add.Margin = '0,8,0,0'
+    $add.ToolTip = 'Итог регистрации или проверки входа на сайте; условия записываются автоматически'
+    $add.IsEnabled = -not $state.Error
+    $rows += $add
+    return New-Card 'Регистрации' $rows
+}
+
+# Строка записи: дата, сервис, итог; заметка; условия. Правый клик — удалить.
+function New-ResultRow($Entry) {
+    $outcome = $ResultOutcomes[[string]$Entry['outcome']]
+    $panel = New-Object System.Windows.Controls.StackPanel
+    $panel.Margin = '0,0,0,7'
+    $panel.Background = [System.Windows.Media.Brushes]::Transparent
+    $head = New-Object System.Windows.Controls.TextBlock
+    $head.TextWrapping = 'Wrap'
+    $head.FontSize = 13
+    $date = New-Object System.Windows.Documents.Run (([datetime]::ParseExact([string]$Entry['date'], 'yyyy-MM-dd HH:mm', $null)).ToString('dd.MM HH:mm') + '  ')
+    $date.Foreground = Get-Brush 'DimBrush'
+    $svc = New-Object System.Windows.Documents.Run ([string]$Entry['service'] + ' · ')
+    $svc.Foreground = Get-Brush 'TextBrush'
+    $res = New-Object System.Windows.Documents.Run ($(if ($outcome) { $outcome.Title } else { [string]$Entry['outcome'] }))
+    $res.Foreground = Get-Brush $(if ($outcome) { $ToneStyles[$outcome.Tone][1] } else { 'DimBrush' })
+    $head.Inlines.Add($date); $head.Inlines.Add($svc); $head.Inlines.Add($res)
+    [void]$panel.Children.Add($head)
+    if ($Entry['note']) {
+        $note = New-Text ([string]$Entry['note']) 'TextBrush' 12.5
+        $note.Margin = '0,1,0,0'
+        [void]$panel.Children.Add($note)
+    }
+    $ctxText = Format-ResultContext $Entry['context']
+    if ($ctxText) {
+        $ctx = New-Text $ctxText 'MutedBrush' 11.5
+        $ctx.Margin = '0,1,0,0'
+        [void]$panel.Children.Add($ctx)
+    }
+    $c = $Entry['context']
+    if ($c -is [System.Collections.IDictionary]) {
+        $tip = @("машина: $($c['machine'])$(if ($c['vm']) { ' (VM)' })", "прокси: $($c['proxy'])")
+        if ($c['ip']) { $tip += "IP: $($c['ip'])$(if ($c['org']) { " ($($c['org']))" }), проверен $($c['ipChecked'])" }
+        if ($c['lastWarmup']) { $tip += "последний прогрев: $($c['lastWarmup'])" }
+        if ($c.Contains('realGpu')) { $tip += "настоящая видеокарта: $(if ($c['realGpu']) { 'да' } else { 'нет' })" }
+        if ($c.Contains('browserCheck')) { $tip += "проверка браузером: $(if ($c['browserCheck']) { 'пройдена' } else { 'не пройдена' })" }
+        $panel.ToolTip = ($tip -join "`n") + "`nПравый клик — удалить запись"
+    }
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('MenuDark')
+    [void]$menu.Items.Add((New-MenuItem 'Удалить запись' 0xE74D { param($id) Remove-ResultUi $id } -Danger -Argument ([string]$Entry['id'])))
+    $panel.ContextMenu = $menu
+    return $panel
+}
+
+function Remove-ResultUi([string]$Id) {
+    $answer = Show-Dialog -Title 'Удалить запись?' -Message 'Запись журнала результатов будет удалена без возможности восстановления.' -Buttons @('Удалить', 'Отмена') -Danger
+    if ($answer.Index -ne 0) { return }
+    Remove-IdentityResult $Id
+    Set-Status 'Запись журнала результатов удалена' 'ok'
+    Show-Selected
+}
+
+# Диалог записи результата: сервис (список или свой), итог, заметка; ниже — условия,
+# которые запишутся вместе с итогом.
+function Show-ResultDialog([string]$Name) {
+    $s = if ($script:Current -and $script:Current.Name -ceq $Name) { $script:Current } else { Get-ProfileSummary (Get-IdentityPath $Name) }
+    $all = Read-Results
+    $mine = @(Get-IdentityResults $Name $all)
+    $reminders = @(Get-ResultReminders $mine)
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent" SizeToContent="Height" Width="520"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" ResizeMode="NoResize"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+  <Border x:Name="RFrame" Background="#1E2126" BorderBrush="#3A404A" BorderThickness="1" CornerRadius="10" Padding="22,18,22,18" Margin="14">
+    <Border.Effect><DropShadowEffect BlurRadius="20" ShadowDepth="0" Opacity="0.55"/></Border.Effect>
+    <StackPanel>
+      <TextBlock x:Name="RTitle" FontSize="16" FontWeight="SemiBold" Foreground="#E7E9EC" TextWrapping="Wrap"/>
+      <TextBlock Text="Сервис" Foreground="#9AA3AF" Margin="0,14,0,4"/>
+      <ComboBox x:Name="RService" IsEditable="True" IsTextSearchEnabled="True" Height="34"/>
+      <TextBlock Text="Итог" Foreground="#9AA3AF" Margin="0,12,0,4"/>
+      <ComboBox x:Name="ROutcome" Height="34"/>
+      <TextBlock x:Name="RHint" Foreground="#9AA3AF" FontSize="12" Margin="2,5,0,0" TextWrapping="Wrap"/>
+      <TextBlock Text="Заметка (необязательно)" Foreground="#9AA3AF" Margin="0,12,0,4"/>
+      <TextBox x:Name="RNote"/>
+      <TextBlock x:Name="RContext" Foreground="#9AA3AF" FontSize="12" Margin="0,14,0,0" TextWrapping="Wrap"/>
+      <TextBlock x:Name="RError" Foreground="#FF6F6F" FontSize="12" Margin="2,6,0,0" TextWrapping="Wrap"/>
+      <StackPanel x:Name="RButtons" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0"/>
+    </StackPanel>
+  </Border>
+</Window>
+'@
+    $dialog = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    foreach ($key in [System.Windows.Controls.Primitives.ScrollBar], [System.Windows.Controls.ComboBox], [System.Windows.Controls.ComboBoxItem], [System.Windows.SystemColors]::ControlBrushKey) {
+        $dialog.Resources[$key] = $script:Window.FindResource($key)
+    }
+    $script:Dlg = @{
+        Window = $dialog; Choice = -1; Service = $dialog.FindName('RService'); Outcome = $dialog.FindName('ROutcome')
+        Note = $dialog.FindName('RNote'); Hint = $dialog.FindName('RHint'); Error = $dialog.FindName('RError')
+    }
+    $dialog.FindName('RTitle').Text = "Результат: $Name"
+    $dialog.FindName('RFrame').Add_MouseLeftButtonDown({ param($sender, $e) if ($e.OriginalSource -is [System.Windows.Controls.Border]) { try { $script:Dlg.Window.DragMove() } catch { } } })
+
+    # Сервисы: стандартный список и введённые раньше, без повторов.
+    $services = New-Object System.Collections.ArrayList
+    # Не $name: переменные без учёта регистра, это параметр $Name.
+    foreach ($svcName in @($ResultServices) + @($all | ForEach-Object { [string]$_['service'] })) {
+        if ($svcName -and -not @($services | Where-Object { $_ -ieq $svcName }).Count) { [void]$services.Add($svcName) }
+    }
+    $svc = $script:Dlg.Service
+    $svc.Style = $script:Window.FindResource([System.Windows.Controls.ComboBox])
+    $svc.ItemContainerStyle = $script:Window.FindResource([System.Windows.Controls.ComboBoxItem])
+    foreach ($svcName in $services) { [void]$svc.Items.Add($svcName) }
+    $svc.Text = if ($reminders.Count) { $reminders[0].Service } elseif ($mine.Count) { [string]$mine[-1]['service'] } else { $ResultServices[0] }
+
+    $out = $script:Dlg.Outcome
+    $out.Style = $script:Window.FindResource([System.Windows.Controls.ComboBox])
+    $out.ItemContainerStyle = $script:Window.FindResource([System.Windows.Controls.ComboBoxItem])
+    $defaultOutcome = if (@($reminders | Where-Object { $_.IsDue }).Count) { 'alive' } else { 'registered' }
+    Set-ComboItems $out @($ResultOutcomes.Keys | ForEach-Object { @{ Text = $ResultOutcomes[$_].Title; Tag = $_; Tip = $ResultOutcomes[$_].Hint } }) $defaultOutcome
+    $out.Add_SelectionChanged({ $script:Dlg.Hint.Text = $ResultOutcomes[(Get-ComboTag $script:Dlg.Outcome)].Hint })
+    $script:Dlg.Hint.Text = $ResultOutcomes[$defaultOutcome].Hint
+
+    $script:Dlg.Note.Style = $script:Window.FindResource('Field')
+    $script:Dlg.Note.MaxLength = $ResultNoteMax
+    $dialog.FindName('RContext').Text = 'Вместе с итогом записываются условия: ' + (Format-ResultContext (New-ResultContext $s))
+
+    $panel = $dialog.FindName('RButtons')
+    $labels = @('Записать', 'Отмена')
+    for ($i = 0; $i -lt $labels.Count; $i++) {
+        $button = New-Object System.Windows.Controls.Button
+        $button.Style = $script:Window.FindResource($(if ($i -eq 0) { 'BtnPrimary' } else { 'Btn' }))
+        $button.Content = $labels[$i]
+        $button.Margin = '8,0,0,0'
+        $button.MinWidth = 96
+        $button.Tag = $i
+        if ($i -eq 0) { $button.IsDefault = $true } else { $button.IsCancel = $true }
+        $button.Add_Click({
+            $index = [int]$this.Tag
+            if ($index -eq 0) {
+                $bad = Test-ResultService $script:Dlg.Service.Text
+                if ($bad) { $script:Dlg.Error.Text = $bad; return }
+            }
+            $script:Dlg.Choice = $index
+            $script:Dlg.Window.Close()
+        })
+        [void]$panel.Children.Add($button)
+    }
+    $dialog.Add_ContentRendered({ [void]$script:Dlg.Outcome.Focus() })
+    $dialog.Owner = $script:Window
+    [void]$dialog.ShowDialog()
+    $choice = $script:Dlg.Choice
+    $values = @{ Service = $script:Dlg.Service.Text; Outcome = (Get-ComboTag $script:Dlg.Outcome); Note = $script:Dlg.Note.Text }
+    $script:Dlg = $null
+    if ($choice -ne 0) { return }
+    $entry = Add-IdentityResult $s $values.Service $values.Outcome $values.Note
+    Set-Status ("Результат записан: {0} · {1} — {2}" -f $Name, $entry.service, $ResultOutcomes[$values.Outcome].Title) 'ok'
+    Show-Selected
 }
 
 function Show-ActionsMenu($Target, [switch]$AtMouse) {

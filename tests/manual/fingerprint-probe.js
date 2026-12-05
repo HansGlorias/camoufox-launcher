@@ -50,9 +50,10 @@ for (const n of ['geolocation', 'notifications', 'camera', 'microphone', 'persis
 return r;
 //@@ geolocation
 return await new Promise(res => {
-  const t = setTimeout(() => res('нет ответа за 5 с (запрос висит или ждёт разрешения)'), 5000);
-  navigator.geolocation.getCurrentPosition(p => { clearTimeout(t); res({ lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy }); },
-    e => { clearTimeout(t); res('отказ: code ' + e.code + ' ' + e.message); }, { timeout: 4500 });
+  const t0 = performance.now();
+  const t = setTimeout(() => res('нет ответа за 12 с (запрос висит или ждёт разрешения)'), 12000);
+  navigator.geolocation.getCurrentPosition(p => { clearTimeout(t); res({ lat: p.coords.latitude, lon: p.coords.longitude, acc: p.coords.accuracy, ms: Math.round(performance.now() - t0) }); },
+    e => { clearTimeout(t); res('отказ: code ' + e.code + ' ' + e.message + ' за ' + Math.round(performance.now() - t0) + ' мс'); }, { timeout: 11000 });
 });
 //@@ media
 return (await navigator.mediaDevices.enumerateDevices()).map(d => d.kind + ':' + (d.label || '-'));

@@ -1,21 +1,21 @@
 ﻿#Requires -Version 5.1
 <#
     Поставщики ротируемых прокси (данными, не кодом) и всё, что делается с
-    учётками без правки JSON руками: добавить, изменить, удалить, проверить
-    учётку, строки для копирования, пачка личностей. Подключается точкой в конце
+    учётными записями без ручной правки JSON: добавить, изменить, удалить, проверить
+    учётную запись, строки для копирования, пакет личностей. Подключается точкой в конце
     camoufox-core.ps1 (после proxy-session.ps1), отдельно не запускается.
 
     Поставщик — набор полей: шлюз, порты по протоколу, как к логину
-    пристыковываются параметры (разделители, имена ключей), срок сеанса,
+    добавляются параметры (разделители, имена ключей), срок сеанса,
     склейка значений, способ липкости. Из них собирается хвост шаблона логина.
     Готовые — presets\proxy-providers.json (в git), свои и поправленные —
     presets\my-proxy-providers.json (вне git; тот же ключ заменяет готовый).
 
-    Учётка по поставщику хранит только данные пользователя:
+    Учётная запись по поставщику хранит только данные пользователя:
 
       "dataimpulse": { "provider": "dataimpulse", "login": "...", "password": "...", "protocol": "socks5" }
 
-    Совсем свой синтаксис — старый вид учётки: server, username (шаблон), password,
+    Совсем свой синтаксис — старый вид учётной записи: server, username (шаблон), password,
     или у поставщика поле template (свой хвост логина целиком).
 #>
 
@@ -186,14 +186,14 @@ function Get-ProxyProvider([string]$Key) {
     return $null
 }
 
-# Пустая учётка (как у ConvertTo-ProxyAccount) — для поставщика не из файла.
+# Пустая учётная запись (как у ConvertTo-ProxyAccount) — для поставщика не из файла.
 function New-BlankProxyAccount([string]$Name) {
     $a = ConvertTo-ProxyAccount $Name ([ordered]@{})
     $a.Errors = @()
     return $a
 }
 
-# Учётка по поставщику: шаблон логина = логин пользователя + хвост поставщика.
+# Учётная запись по поставщику: шаблон логина = логин пользователя + хвост поставщика.
 # $Provider — поставщик напрямую (проверка поставщика из формы до сохранения).
 function ConvertTo-ProviderProxyAccount($A, $Value, $Provider) {
     $key = [string]$Value['provider']
@@ -202,7 +202,7 @@ function ConvertTo-ProviderProxyAccount($A, $Value, $Provider) {
     if ($p.Errors.Count) { $A.Errors += "поставщик '$($p.Key)': $($p.Errors -join '; ')" }
     foreach ($k in $Value.Keys) {
         if ($k -notin 'provider', 'login', 'password', 'protocol', 'ttl', 'stateJoin', 'note', 'ports', 'holdMinutes' -and -not $k.StartsWith('_')) {
-            $A.Errors += "неизвестное поле '$k' (у учётки поставщика: provider, login, password, protocol, ttl, ports, note)"
+            $A.Errors += "неизвестное поле '$k' (у учётной записи поставщика: provider, login, password, protocol, ttl, ports, note)"
         }
     }
     $A.Provider = $p.Key; $A.ProviderTitle = $p.Title; $A.Verified = $p.Verified; $A.MaxTtl = $p.MaxTtl
@@ -220,10 +220,10 @@ function ConvertTo-ProviderProxyAccount($A, $Value, $Provider) {
     if ($null -eq $pass) { $pass = '' }
     if ($pass -isnot [string]) { $A.Errors += 'password должен быть строкой'; $pass = '' }
     if (-not $pass) { $A.Errors += 'нет пароля (password)' }
-    if (($login + $pass) -match 'ВАШ_') { $A.Errors += 'учётка не заполнена: впишите свои логин и пароль из кабинета' }
+    if (($login + $pass) -match 'ВАШ_') { $A.Errors += 'учётная запись не заполнена: введите свои логин и пароль из личного кабинета' }
     $A.Login = $login
     if ($p.Sticky -eq 'ports') {
-        # Липкость портами: свой диапазон у учётки (купленные порты) или у поставщика.
+        # Липкость портами: свой диапазон у учётной записи (купленные порты) или у поставщика.
         $A.PortFrom = $p.PortFrom; $A.PortTo = $p.PortTo; $A.HoldMinutes = $p.HoldMinutes
         $own = [string]$Value['ports']
         if ($own) {
@@ -285,7 +285,7 @@ function Write-ProxyProvidersDocument($Doc) {
     $script:ProxyAccountsCache = $null
 }
 
-# Учётки, которые ссылаются на поставщика.
+# Учётные записи, которые ссылаются на поставщика.
 function Get-ProxyProviderUsers([string]$Key) {
     $out = @()
     try { $doc = Read-ProxyAccountsDocument } catch { return $out }
@@ -296,14 +296,14 @@ function Get-ProxyProviderUsers([string]$Key) {
     return $out
 }
 
-# Удалить своего поставщика. Свой поверх готового — вернуть готовый (учётки остаются).
+# Удалить своего поставщика. Свой поверх готового — вернуть готовый (учётные записи сохраняются).
 function Remove-ProxyProvider([string]$Key) {
     $doc = Read-ProxyProvidersDocument
-    if (-not $doc['providers'].Contains($Key)) { throw "поставщик '$Key' — готовый, его не удалить (можно скопировать и поправить копию)" }
+    if (-not $doc['providers'].Contains($Key)) { throw "поставщик '$Key' — готовый, его нельзя удалить (можно скопировать и изменить копию)" }
     $isOverride = (Read-ProxyProviders).Builtin -contains $Key
     if (-not $isOverride) {
         $users = @(Get-ProxyProviderUsers $Key)
-        if ($users.Count) { throw "поставщика '$Key' используют учётки: $($users -join ', '). Сначала смените им поставщика" }
+        if ($users.Count) { throw "поставщика '$Key' используют учётные записи: $($users -join ', '). Сначала смените им поставщика" }
     }
     $doc['providers'].Remove($Key)
     Write-ProxyProvidersDocument $doc
@@ -437,9 +437,9 @@ function ConvertFrom-ProxyProviderSample([string]$Text) {
     $res.Password = $pass
     if (-not $best) {
         $res.Login = $user
-        $res.Notes += 'параметров в логине не нашёл: лаунчер не сможет задавать страну и метку сеанса — заполните ключи вручную или выберите липкость портами'
+        $res.Notes += 'параметры в логине не найдены: лаунчер не сможет задавать страну и метку сеанса — заполните ключи вручную или выберите липкость портами'
         $v['sticky'] = 'ports'; $v['stickyPorts'] = "$port-$port"; $v['ports'] = [ordered]@{}
-        $res.Notes += "порт $port взят как диапазон липких портов $port-${port}: впишите весь диапазон из кабинета"
+        $res.Notes += "порт $port взят как диапазон липких портов $port-${port}: введите весь диапазон из кабинета"
         $res.Value = $v
         return $res
     }
@@ -452,7 +452,7 @@ function ConvertFrom-ProxyProviderSample([string]$Text) {
         if (-not $k) { $unknown += "$name$($best.KvSep)$val"; continue }
         $v['names'][$k] = $name
         if ($k -eq 'ttl') {
-            if ($val -match '^(\d+)([A-Za-z]{0,3})$') { $v['ttl'] = [int]$Matches[1]; $v['ttlSuffix'] = $Matches[2] } else { $res.Notes += "срок сеанса «$val» не число — впишите срок вручную" }
+            if ($val -match '^(\d+)([A-Za-z]{0,3})$') { $v['ttl'] = [int]$Matches[1]; $v['ttlSuffix'] = $Matches[2] } else { $res.Notes += "срок сеанса «$val» не число — введите срок вручную" }
         } elseif ($k -ne 'session') {
             $res.Values[$k] = $val
             if ($k -in 'state', 'city') {
@@ -465,15 +465,15 @@ function ConvertFrom-ProxyProviderSample([string]$Text) {
     if ($v['names']['session']) {
         $v['sticky'] = 'session'
         $v['ports'] = [ordered]@{ $res.Protocol = $port }
-        $res.Notes += "порт $port записан для $($res.Protocol); порт другого протокола впишите из кабинета, если нужен"
-        if (-not $v['names']['ttl']) { $v['ttl'] = $null; $res.Notes += 'срока сеанса в строке нет — поставщик держит IP своё время по умолчанию' }
+        $res.Notes += "порт $port записан для $($res.Protocol); порт другого протокола введите из кабинета, если нужен"
+        if (-not $v['names']['ttl']) { $v['ttl'] = $null; $res.Notes += 'срока сеанса в строке нет — поставщик удерживает IP в течение своего срока по умолчанию' }
     } else {
         $v['sticky'] = 'ports'; $v['stickyPorts'] = "$port-$port"; $v['ports'] = [ordered]@{}; $v['ttl'] = $null
-        $res.Notes += "метки сеанса в логине нет — липкость портами: впишите весь диапазон липких портов из кабинета (сейчас $port-$port)"
+        $res.Notes += "метки сеанса в логине нет — липкость портами: введите весь диапазон липких портов из кабинета (сейчас $port-$port)"
     }
     foreach ($k in $ProxyProviderParamKeys) {
         if (-not $v['names'][$k]) {
-            $res.Notes += "ключа для «$($ProxyProviderKeyTitles[$k])» в строке не было — если поставщик его знает, впишите имя"
+            $res.Notes += "ключа для «$($ProxyProviderKeyTitles[$k])» в строке не было — если поставщик его знает, введите имя"
         }
     }
     $res.Value = $v
@@ -485,13 +485,13 @@ function ConvertFrom-ProxyProviderSample([string]$Text) {
 function Read-ProxyAccountsDocument {
     if (-not (Test-Path -LiteralPath $ProxyAccountsFile)) { return [ordered]@{ accounts = [ordered]@{} } }
     $doc = Read-ProfileDocument $ProxyAccountsFile
-    if ($doc -isnot [System.Collections.IDictionary]) { throw 'presets\proxy-accounts.json: нужен JSON-объект — поправьте файл или удалите его' }
+    if ($doc -isnot [System.Collections.IDictionary]) { throw 'presets\proxy-accounts.json: нужен JSON-объект — исправьте файл или удалите его' }
     if ($null -eq $doc['accounts']) { $doc['accounts'] = [ordered]@{} }
     if ($doc['accounts'] -isnot [System.Collections.IDictionary]) { throw 'presets\proxy-accounts.json: accounts должен быть объектом' }
     return $doc
 }
 
-# Пишется только по явному действию пользователя (сохранить или удалить учётку);
+# Пишется только по явному действию пользователя (сохранить или удалить учётную запись);
 # прежний файл перед записью — в proxy-accounts.json.bak.
 function Write-ProxyAccountsDocument($Doc) {
     [void][IO.Directory]::CreateDirectory((Split-Path $ProxyAccountsFile))
@@ -502,7 +502,7 @@ function Write-ProxyAccountsDocument($Doc) {
     $script:ProxyAccountsCache = $null
 }
 
-# Значение учётки для файла из полей формы: Provider (ключ адаптера или 'custom'),
+# Значение учётной записи для файла из полей формы: Provider (ключ адаптера или 'custom'),
 # Login, Password, Protocol, Ttl; для 'custom' — Server, Username (шаблон), Password.
 function New-ProxyAccountValue($Form) {
     $provider = [string]$Form['Provider']
@@ -523,7 +523,7 @@ function New-ProxyAccountValue($Form) {
     return $o
 }
 
-# Новое имя учётки: имя поставщика, занято — с номером.
+# Новое имя учётной записи: имя поставщика, занято — с номером.
 function Get-FreeProxyAccountName([string]$Base) {
     $have = @((Read-ProxyAccounts).Accounts.Keys)
     $base = if ($Base -match '^[\w.-]+$') { $Base } else { 'proxy' }
@@ -531,8 +531,8 @@ function Get-FreeProxyAccountName([string]$Base) {
     for ($i = 2; ; $i++) { if ($have -notcontains "$base-$i") { return "$base-$i" } }
 }
 
-# Записывает учётку (новую или поверх старой с тем же именем). Ошибки учётки —
-# исключением, файл тогда не меняется. Личности ссылаются на учётку по имени,
+# Записывает учётную запись (новую или поверх старой с тем же именем). Ошибки записи —
+# исключением, файл тогда не меняется. Личности ссылаются на учётную запись по имени,
 # поэтому новый пароль сразу действует на все.
 function Save-ProxyAccount([string]$Name, $Value) {
     $check = ConvertTo-ProxyAccount $Name $Value
@@ -543,7 +543,7 @@ function Save-ProxyAccount([string]$Name, $Value) {
     return $check
 }
 
-# Личности, которые ссылаются на учётку.
+# Личности, которые ссылаются на учётную запись.
 function Get-ProxyAccountUsers([string]$Name) {
     $users = @()
     foreach ($n in @(Get-ProfileNames)) {
@@ -555,16 +555,16 @@ function Get-ProxyAccountUsers([string]$Name) {
 
 function Remove-ProxyAccount([string]$Name) {
     $users = @(Get-ProxyAccountUsers $Name)
-    if ($users.Count) { throw "учётку '$Name' используют личности: $(Format-IdentityNameList $users). Сначала смените им прокси" }
+    if ($users.Count) { throw "учётную запись '$Name' используют личности: $(Format-IdentityNameList $users). Сначала смените им прокси" }
     $doc = Read-ProxyAccountsDocument
-    if (-not $doc['accounts'].Contains($Name)) { throw "учётки '$Name' нет" }
+    if (-not $doc['accounts'].Contains($Name)) { throw "учётной записи '$Name' нет" }
     $doc['accounts'].Remove($Name)
     Write-ProxyAccountsDocument $doc
 }
 
-# ---- проверка учётки -------------------------------------------------------
+# ---- проверка учётной записи -------------------------------------------------------
 
-# Один заход через учётку с новой меткой: IP, страна, ASN — или понятная
+# Одно подключение через учётную запись с новой меткой: IP, страна, ASN — или понятная
 # ошибка (407 — неверный логин или пароль). В журнал IP не пишется.
 function Test-ProxyAccountLive([string]$Name, [string]$Country, $Account) {
     try {
@@ -592,12 +592,12 @@ function Test-ProxyAccountLive([string]$Name, [string]$Country, $Account) {
     return [pscustomobject]@{ Ok = $true; Ip = $exit.Ip; Ms = $exit.Ms; Info = $info; Label = $spec.Label; Text = (Format-ProxyIpInfo $info) }
 }
 
-# «Проверить поставщика» из формы, до сохранения: один заход по полям поставщика
-# с логином и паролем (из вставленной строки или учётки этого поставщика).
+# «Проверить поставщика» из формы, до сохранения: одно подключение по полям поставщика
+# с логином и паролем (из вставленной строки или учётной записи этого поставщика).
 function Test-ProxyProviderLive($Value, [string]$Login, [string]$Password, [string]$Protocol, [string]$Country) {
     $p = ConvertTo-ProxyProviderDef 'check' $Value 'local'
     if ($p.Errors.Count) { return [pscustomobject]@{ Ok = $false; Kind = 'config'; Error = ($p.Errors -join '; ') } }
-    # Поставщик ещё не сохранён — подставляю его в учётку напрямую.
+    # Поставщик ещё не сохранён — он подставляется в учётную запись напрямую.
     $acc = ConvertTo-ProviderProxyAccount (New-BlankProxyAccount 'check') `
         ([ordered]@{ provider = 'check'; login = $Login; password = $Password; protocol = $(if ($Protocol) { $Protocol } else { 'socks5' }) }) $p
     if ($acc.Errors.Count) { return [pscustomobject]@{ Ok = $false; Kind = 'config'; Error = ($acc.Errors -join '; ') } }
@@ -632,7 +632,7 @@ function Format-ProxyLine($Spec, [string]$Format = 'url') {
     }
 }
 
-# N липких строк по учётке и фильтру — для программ вне лаунчера. Каждая строка —
+# N липких строк по учётной записи и фильтру — для программ вне лаунчера. Каждая строка —
 # своя метка сеанса (или свой порт у липкости портом), т. е. свой IP. В журнал
 # IP не пишутся: лаунчер про эти IP не знает.
 function Get-ProxyStickyLines([string]$Name, $Values, [int]$Count, [string]$Format = 'url') {
@@ -648,7 +648,7 @@ function Get-ProxyStickyLines([string]$Name, $Values, [int]$Count, [string]$Form
         $held = Get-HeldProxyPorts @(Read-ProxyJournal 2) $acc '' ''
         $ports = @(for ($p = $acc.PortFrom; $p -le $acc.PortTo; $p++) { $p })
         $ports = @($ports | Where-Object { -not $held.ContainsKey($_) }) + @($ports | Where-Object { $held.ContainsKey($_) })
-        if ($Count -gt $ports.Count) { throw "у учётки '$Name' всего $($ports.Count) липких портов ($($acc.PortFrom)-$($acc.PortTo))" }
+        if ($Count -gt $ports.Count) { throw "у учётной записи '$Name' всего $($ports.Count) липких портов ($($acc.PortFrom)-$($acc.PortTo))" }
         foreach ($port in $ports[0..($Count - 1)]) {
             $ref = [pscustomobject]@{ Account = $Name; Values = $check.Values; SessionId = (New-ProxySessionId); N = 1; Port = $port; Learned = @() }
             [void]$lines.Add((Format-ProxyLine (Get-ProxyRefSpec $ref $acc 1 $port) $Format))
@@ -662,7 +662,7 @@ function Get-ProxyStickyLines([string]$Name, $Values, [int]$Count, [string]$Form
     return $lines.ToArray()
 }
 
-# ---- пачка личностей ------------------------------------------------------
+# ---- пакет личностей ------------------------------------------------------
 
 # Свободные имена Prefix-1..N: номера продолжаются после уже занятых.
 function Get-BatchNames([string]$Prefix, [int]$Count) {
@@ -674,9 +674,9 @@ function Get-BatchNames([string]$Prefix, [int]$Count) {
     return @(for ($i = 1; $i -le $Count; $i++) { "$Prefix-$($max + $i)" })
 }
 
-# Пачка личностей по учётке: у каждой своя метка, первый IP, личность от
+# Пакет личностей по учётной записи: у каждой своя метка, первый IP, личность от
 # camoucore под него и привязка (автопривязка, если фильтр — только страна).
-# Неудачные не останавливают пачку — они в отчёте. Папка — сразу всем.
+# Неудачные не останавливают пакет — они в отчёте. Папка — сразу всем.
 function New-IdentityBatch {
     param([string]$Account, [string]$Country, $Values, [int]$Count, [string]$Prefix, [string]$Folder,
           [string]$Os = 'windows', [switch]$SkipBrowserCheck, [scriptblock]$Progress)
@@ -713,7 +713,7 @@ function New-IdentityBatch {
             else { & $batchSay "  создана, но браузер не открыл страницы: $name · $($r.BrowserError)" }
         } catch {
             $failed += [pscustomobject]@{ Name = $name; Error = $_.Exception.Message }
-            & $batchSay "  не вышло: $($_.Exception.Message)"
+            & $batchSay "  не создана: $($_.Exception.Message)"
         }
     }
     return [pscustomobject]@{ Created = $created; Failed = $failed; Warnings = $warnings; Folder = $Folder; Filter = $refText }

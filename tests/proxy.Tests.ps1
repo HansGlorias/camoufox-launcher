@@ -116,7 +116,7 @@ Describe 'Прокси личности: учётка и старый форма
         [IO.File]::WriteAllText($path, (ConvertTo-IdentityText $doc))
         $s = Get-ProfileSummary $path
         @($s.Errors).Count | Should Be 0
-        ($s.Warnings -join ' ') | Should Match "учётки прокси 'nope' нет"
+        ($s.Warnings -join ' ') | Should Match "учётной записи прокси 'nope' нет"
         $plan = Get-LaunchPlan $path
         if (-not $HasEngine) { $ExePath = $CoreScript }
         { Start-IdentityBrowser $plan @() } | Should Throw 'после проверки IP'
@@ -436,7 +436,7 @@ Describe 'Липкость портом (DataImpulse sticky: порт на ли�
         (Read-ProfileDocument (Join-Path $ProfilesDir 'q2.json'))['proxy']['port'] | Should Be 10000
         # Все порты заняты другими — понятная ошибка до запросов.
         Add-ProxyJournalEntry (New-ProxyJournalEntry 'q3' 'q3sid' ':10000' 'dip' (New-TestInfo '36.68.60.0') $true '' 10000) $ProxyJournalPath
-        { Resolve-IdentityProxySession 'q2' } | Should Throw 'держат другие личности'
+        { Resolve-IdentityProxySession 'q2' } | Should Throw 'заняты другими личностями'
     }
     It '«Сменить IP» берёт другой порт' {
         $ProfilesDir = Join-Path $TestDrive 'ids-p2'
@@ -710,7 +710,7 @@ Describe 'Автопривязка держится: проверочные за
         $s.Ip | Should Be '180.241.1.1'
         $s.Learned['asn'] | Should Be '7713'
         $s.Learned['state'] | Should Be 'jakarta'
-        ($s.Attempts[0].Problems -join ' ') | Should Match 'AS152396 под фильтром не держится: IP дали 1 из 2'
+        ($s.Attempts[0].Problems -join ' ') | Should Match 'AS152396 под фильтром нестабилен: IP выданы в 1 из 2'
     }
     It 'под регион IP не держатся, под провайдера — держатся: закрепляется только провайдер' {
         $ProfilesDir = Join-Path $TestDrive 'ids-h2'

@@ -1,33 +1,33 @@
 ﻿#Requires -Version 5.1
 <#
-    Ставит портативный Python с camoucore (генератор личностей: fpgen, правила
-    согласованности, geoip) в runtime\ проекта. В систему ничего не ставится,
+    Устанавливает портативный Python с camoucore (генератор личностей: fpgen, правила
+    согласованности, geoip) в runtime\ проекта. В систему ничего не устанавливается,
     PATH не трогается; удалить — стереть runtime\.
 
-      install-runtime.cmd            поставить или достроить то, чего нет
-      install-runtime.cmd -Check     что стоит, ничего не качать
+      install-runtime.cmd            установить или дополнить недостающее
+      install-runtime.cmd -Check     что установлено, без загрузки
       install-runtime.cmd -Force     переставить Python и пакеты заново
                                      (скачанное из runtime\cache берётся повторно)
-      install-runtime.cmd -UpdateGeoip  перекачать базу GeoIP (~120 МБ) и базу ASN. Сама
+      install-runtime.cmd -UpdateGeoip  заново скачать базу GeoIP (~120 МБ) и базу ASN. Сама
                                      она больше не обновляется посреди проверки прокси
       install-runtime.cmd -UpdateAsn    только база ASN (DB-IP ASN Lite, ~5 МБ): провайдер
                                      по IP для привязки ротируемых прокси
 
-    runtime\ лежит рядом с лаунчером (на Z:, общей папке VirtualBox), поэтому
-    виртуалка и хост пользуются одной копией и качают всё один раз. В git не хранится.
+    runtime\ находится рядом с лаунчером (на Z:, общей папке VirtualBox), поэтому
+    виртуальная машина и хост используют одну копию и загружают всё один раз. В git не хранится.
 
       runtime\python\             Python из официального пакета python.org на nuget.org
                                   (SHA512 пакета сверяется с каталогом nuget.org)
       runtime\cache\              скачанный пакет Python и колёса pip — переустановка
                                   без интернета
-      runtime\data\geoip\         база GeoIP (daijro/geoip-all-in-one): качается при первой
+      runtime\data\geoip\         база GeoIP (daijro/geoip-all-in-one): загружается при первой
                                   проверке прокси, обновляется -UpdateGeoip
       runtime\data\asn\           база ASN (DB-IP ASN Lite, CC BY 4.0, обновляется раз в
                                   месяц): -UpdateAsn или -UpdateGeoip
       runtime\runtime.json        что и когда поставлено
 
-    Модель fpgen (scrapfly) ставит сам camoucore при первом запуске генератора,
-    с проверкой SHA256 по своей закреплённой версии; лежит внутри runtime\python.
+    Модель fpgen (scrapfly) устанавливает сам camoucore при первом запуске генератора,
+    с проверкой SHA256 по своей закреплённой версии; хранится внутри runtime\python.
 #>
 [CmdletBinding()]
 param(
@@ -104,15 +104,15 @@ function Install-PortablePython {
     $info = $null
     try { $info = Get-NugetPackageInfo $PythonVersion } catch {
         if (-not (Test-Path $pkg)) { throw "nuget.org недоступен, а пакета $pkg нет: $($_.Exception.Message)" }
-        Say "WARN: nuget.org недоступен — беру $pkg без сверки хэша с каталогом" 'Yellow'
+        Say "WARN: nuget.org недоступен — $pkg используется без сверки хэша с каталогом" 'Yellow'
     }
     if ($info -and (Test-Path $pkg) -and (Get-FileSha512Base64 $pkg) -ne $info.Sha512) {
-        Say 'Пакет Python в кэше не совпал с каталогом — качаю заново' 'Yellow'
+        Say 'Пакет Python в кэше не совпадает с каталогом — загрузка заново' 'Yellow'
         Remove-Item $pkg -Force
     }
     if (-not (Test-Path $pkg)) {
         $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
-        Say ("Качаю Python {0} ({1:N1} МБ) с nuget.org..." -f $PythonVersion, ($info.Size / 1MB))
+        Say ("Загрузка Python {0} ({1:N1} МБ) с nuget.org..." -f $PythonVersion, ($info.Size / 1MB))
         & $curl -L --fail --retry 3 -o "$pkg.part" $info.Url
         if ($LASTEXITCODE -ne 0) { throw "curl: код $LASTEXITCODE" }
         $actual = Get-FileSha512Base64 "$pkg.part"
@@ -144,7 +144,7 @@ function Install-Packages {
     $spec = if (Test-Path $LockFile) { @('-r', $LockFile) } else { @($Requirement) }
     Say "Пакеты: $($spec -join ' ')"
     try { Invoke-Python ($pipBase + @('download', '--only-binary=:all:', '-d', $WheelsDir) + $spec) }
-    catch { Say "WARN: не скачались ($($_.Exception.Message)) — пробую поставить из кэша" 'Yellow' }
+    catch { Say "WARN: не удалось скачать ($($_.Exception.Message)) — установка из кэша" 'Yellow' }
     Invoke-Python ($pipBase + @('install', '--no-warn-script-location', '--no-index', '--find-links', $WheelsDir, '--upgrade') + $spec)
     if (-not (Test-Path $LockFile)) {
         $frozen = & $PythonExe -m pip freeze --disable-pip-version-check --exclude pip
@@ -157,7 +157,7 @@ function Install-Packages {
 #
 # DB-IP «IP to ASN Lite» (CC BY 4.0, db-ip.com): mmdb в формате GeoLite2-ASN,
 # выходит 1-го числа каждого месяца. Читает её мост (camoucore_bridge lookup)
-# через maxminddb, который уже стоит вместе с camoucore[geoip].
+# через maxminddb, который уже установлен вместе с camoucore[geoip].
 $AsnDir = Join-Path $RuntimeDir 'data\asn'
 $AsnDb  = Join-Path $AsnDir 'dbip-asn-lite.mmdb'
 
@@ -170,12 +170,12 @@ function Update-AsnDatabase {
     # Свежий месяц появляется не сразу после полуночи 1-го — тогда прошлый.
     foreach ($month in $now, $now.AddMonths(-1)) {
         $url = 'https://download.db-ip.com/free/dbip-asn-lite-{0:yyyy-MM}.mmdb.gz' -f $month
-        Say "Качаю $url ..."
+        Say "Загрузка $url ..."
         & $curl -L --fail --retry 3 -s -S -o $gz $url
         if ($LASTEXITCODE -eq 0) { $got = $url; break }
         Say "  нет ($LASTEXITCODE)" 'Yellow'
     }
-    if (-not $got) { throw 'база ASN не скачалась (download.db-ip.com)' }
+    if (-not $got) { throw 'не удалось скачать базу ASN (download.db-ip.com)' }
     $tmp = "$AsnDb.tmp"
     $in = [IO.File]::OpenRead($gz)
     try {
@@ -187,7 +187,7 @@ function Update-AsnDatabase {
     # Метка метаданных MaxMind DB в конце файла: иначе это не mmdb (например, страница ошибки).
     $bytes = [IO.File]::ReadAllBytes($tmp)
     $tail = [Text.Encoding]::ASCII.GetString($bytes, [math]::Max(0, $bytes.Length - 200000), [math]::Min(200000, $bytes.Length))
-    if ($bytes.Length -lt 1MB -or -not $tail.Contains('MaxMind.com')) { Remove-Item -LiteralPath $tmp -Force; throw 'скачанное — не база mmdb' }
+    if ($bytes.Length -lt 1MB -or -not $tail.Contains('MaxMind.com')) { Remove-Item -LiteralPath $tmp -Force; throw 'скачанный файл — не база mmdb' }
     Move-Item -LiteralPath $tmp -Destination $AsnDb -Force
     Say ('База ASN: {0} ({1:N1} МБ) <- {2}' -f $AsnDb, ((Get-Item $AsnDb).Length / 1MB), $got) 'Green'
 }
@@ -213,7 +213,7 @@ try {
         if (-not $state.Camoucore) { throw 'генератор не установлен: сначала install-runtime.cmd' }
         # Сначала маленькая база ASN: большую GeoIP на медленной сети могут прервать.
         try { Update-AsnDatabase } catch { Say "WARN: база ASN не обновлена: $($_.Exception.Message)" 'Yellow' }
-        Say 'Качаю базу GeoIP...'
+        Say 'Загрузка базы GeoIP...'
         $env:PYTHONNOUSERSITE = '1'
         $ErrorActionPreference = 'Continue'
         $out = '{}' | & $PythonExe -I (Join-Path $PSScriptRoot 'camoucore_bridge.py') 'geoip-update' 2>&1 | ForEach-Object { "$_" }
@@ -226,7 +226,7 @@ try {
     if ($Force -or -not $state.Python -or $state.Python -ne $PythonVersion) { Install-PortablePython }
     if ($Force -or $state.Camoucore -ne $CamoucoreVersion -or -not $state.Python) { Install-Packages }
 
-    # Модель fpgen: camoucore ставит закреплённую версию со сверкой SHA256.
+    # Модель fpgen: camoucore устанавливает закреплённую версию со сверкой SHA256.
     Say 'Модель fpgen...'
     Invoke-Python @('-c', 'from camoucore.fpgen_model import ensure_fpgen_model; ensure_fpgen_model()')
 

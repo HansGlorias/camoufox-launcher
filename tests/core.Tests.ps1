@@ -312,6 +312,29 @@ Describe 'Update-ConfigBrowserVersion' {
     }
 }
 
+Describe 'Видеокарта личности против машины' {
+    $gtx = 'ANGLE (NVIDIA, NVIDIA GeForce GTX 980 Direct3D11 vs_5_0 ps_5_0), or similar'
+    $vbox = 'VirtualBox Graphics Adapter (WDDM)'
+    It 'без подмены карты — молчит' {
+        Get-RenderMismatchNote '' $null @{} $vbox $true | Should BeNullOrEmpty
+    }
+    It 'в VM с заявленной картой — замечание с её названием' {
+        Get-RenderMismatchNote $gtx @{ gpu = $vbox } @{} $vbox $true | Should Match 'в VM отрисовка программная, а личность заявляет NVIDIA GeForce GTX 980:'
+    }
+    It 'создана в VM, открыта на хосте' {
+        Get-RenderMismatchNote $gtx @{ gpu = $vbox } @{} 'NVIDIA GeForce RTX 3060' $false | Should Match '^личность создана в VM, а здесь отрисовку выполняет NVIDIA GeForce RTX 3060'
+    }
+    It 'создана на этой же машине — молчит' {
+        Get-RenderMismatchNote $gtx @{ gpu = 'NVIDIA GeForce GTX 980' } @{} 'NVIDIA GeForce GTX 980' $false | Should BeNullOrEmpty
+    }
+    It 'старая личность без generated.gpu: по заглушке canvas camoucore' {
+        $p = @{ 'privacy.baselineFingerprintingProtection.overrides' = '+CanvasImageExtractionPrompt,+CanvasExtractionBeforeUserInputIsBlocked' }
+        Get-RenderMismatchNote 'ANGLE (Intel, Intel(R) HD Graphics 400 Direct3D11 vs_5_0 ps_5_0), or similar' $null $p 'NVIDIA GeForce RTX 3060' $false |
+            Should Match 'Intel\(R\) HD Graphics 400 — не та видеокарта'
+        Get-RenderMismatchNote $gtx $null @{} 'NVIDIA GeForce RTX 3060' $false | Should BeNullOrEmpty
+    }
+}
+
 Describe 'JSON' {
     It 'ConvertTo-AsciiJson прячет не-ASCII в \u' {
         ConvertTo-AsciiJson '{"a":"Да"}' | Should BeExactly '{"a":"\u0414\u0430"}'

@@ -1,5 +1,5 @@
 {
-  "_": "Образец presets\\proxy-accounts.json. Руками править не обязательно: окно, раздел «Прокси» — «Добавить учётку». Учётка встроенного поставщика — только provider, login, password, protocol (socks5 или http): шлюз, порт и синтаксис параметров лаунчер знает сам. Свой поставщик — server, username (шаблон с {country} {state} {city} {asn} {ttl} {session}, [ ... ] — необязательная часть), password. Липкость — метка {session} в логине или {port} в server с диапазоном ports. Автопривязка (options.autoPin): провайдер (asn) и регион (state) первого удачного IP дописываются в фильтр личности.",
+  "_": "Образец presets\\proxy-accounts.json. Править вручную не обязательно: окно, раздел «Прокси» — «Добавить учётную запись». Учётная запись встроенного поставщика — только provider, login, password, protocol (socks5 или http): шлюз, порт и синтаксис параметров лаунчер берёт из описания поставщика. Свой поставщик — server, username (шаблон с {country} {state} {city} {asn} {ttl} {session}, [ ... ] — необязательная часть), password. Липкость — метка {session} в логине или {port} в server с диапазоном ports. Автопривязка (options.autoPin): провайдер (asn) и регион (state) первого удачного IP дописываются в фильтр личности.",
   "options": {
     "maxTries": 5,
     "radiusKm": 75,
@@ -17,7 +17,7 @@
       "protocol": "socks5"
     },
     "dataimpulse-ports": {
-      "note": "Свой шаблон, запасной способ DataImpulse: Sticky — отдельный порт на каждый липкий IP (10000, 10001, …). Сколько портов — смотрите в генераторе кабинета и поправьте ports; holdMinutes — как Rotation interval в кабинете (до 120 мин).",
+      "note": "Свой шаблон, запасной способ DataImpulse: Sticky — отдельный порт на каждый липкий IP (10000, 10001, …). Число портов указано в генераторе личного кабинета, исправьте ports; holdMinutes — как Rotation interval в кабинете (до 120 мин).",
       "server": "socks5://gw.dataimpulse.com:{port}",
       "ports": "10000-10099",
       "holdMinutes": 120,

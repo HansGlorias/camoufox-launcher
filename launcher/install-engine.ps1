@@ -1,26 +1,26 @@
 ﻿#Requires -Version 5.1
 <#
-    Ставит движок Camoufox из релизов https://github.com/daijro/camoufox и
+    Устанавливает движок Camoufox из релизов https://github.com/daijro/camoufox и
     накладывает на него наши правки (engine-overrides\).
 
       install-engine.cmd                     последний релиз в engine\<версия>\
       install-engine.cmd -Version 159.0-beta.43   конкретный релиз (тег с «v» или без)
       install-engine.cmd -Pre                последний, включая пререлизы
-      install-engine.cmd -List               релизы и что уже стоит
+      install-engine.cmd -List               релизы и установленные версии
       install-engine.cmd -Apply              заново наложить правки на текущий движок
                                              (после правки engine-overrides\)
       install-engine.cmd -Apply -Engine 158.0.1-beta.41   ... на конкретный
-      install-engine.cmd -ZipPath <zip>      поставить из уже скачанного архива
+      install-engine.cmd -ZipPath <zip>      установить из уже скачанного архива
 
     Что делает:
       1. Берёт описание релиза через GitHub API, находит архив под Windows
          (x86_64 или i686 по разрядности системы) и его SHA256 (поле digest).
-      2. Качает архив curl.exe в %LOCALAPPDATA%\Camoufox\Downloads (докачка при
+      2. Загружает архив curl.exe в %LOCALAPPDATA%\Camoufox\Downloads (продолжение загрузки при
          обрыве), сверяет SHA256. Не совпало — архив удаляется, установки нет.
       3. Распаковывает во временную папку рядом с engine\ и переименовывает в
          engine\<версия>\. Старые версии не трогает: откат — engine\current.txt.
       4. Накладывает правки: camoufox.cfg и distribution\policies.json собираются
-         из стоковых файлов релиза (копии рядом: *.stock) и engine-overrides\
+         из исходных файлов релиза (копии рядом: *.stock) и engine-overrides\
          overrides.json; uBlock Origin из релиза копируется в addons\ublock-origin,
          если там его нет или он старее.
 
@@ -36,15 +36,15 @@ param(
     [string]$ZipPath,
     [ValidateSet('', 'x86_64', 'i686')][string]$Arch = '',
     [switch]$Force,
-    # Только скачать и проверить архив в engine\archive\ (резервная копия), не ставить.
+    # Только скачать и проверить архив в engine\archive\ (резервная копия), без установки.
     [switch]$ArchiveOnly,
     # Сделать установленную версию основной (engine\current.txt).
     [string]$Use,
-    # Для окна: -List выводит JSON; curl без полосы прогресса (окно смотрит на размер .part).
+    # Для окна: -List выводит JSON; curl без полосы прогресса (окно следит за размером .part).
     [switch]$Json,
     [switch]$NoProgress,
     [string]$Repo = 'daijro/camoufox',
-    # Для проверок: куда ставить вместо engine\ (папка версий).
+    # Для проверок: куда устанавливать вместо engine\ (папка версий).
     [string]$EngineRootOverride
 )
 
@@ -60,8 +60,8 @@ $OverridesDir  = Join-Path $Root 'engine-overrides'
 $OverridesFile = Join-Path $OverridesDir 'overrides.json'
 $OurPolicies   = Join-Path $OverridesDir 'distribution\policies.json'
 # Архивы релизов — резервная копия движка на своём диске на случай, если релиз
-# пропадёт с GitHub (CloverLabsAI/camoufox уже в архиве, camoufox/camoufox — 404).
-# Лежат рядом с движками (engine\ в git не хранится), не удаляются.
+# будет удалён с GitHub (CloverLabsAI/camoufox уже в архиве, camoufox/camoufox — 404).
+# Хранятся рядом с движками (engine\ в git не хранится), не удаляются.
 $DownloadDir   = Join-Path $EngineRoot 'archive'
 $OldDownloadDir = Join-Path $env:LOCALAPPDATA 'Camoufox\Downloads'
 $CfgMarker     = '// ==== engine-overrides'
@@ -106,10 +106,10 @@ function Get-FileSha256([string]$Path) { (Get-FileHash -LiteralPath $Path -Algor
 function Save-ReleaseZip($Release) {
     [void][IO.Directory]::CreateDirectory($DownloadDir)
     $zip = Join-Path $DownloadDir $Release.Asset
-    # Старое место загрузок: перенести, что там осталось, чтобы не качать заново.
+    # Старое место загрузок: перенести, что там осталось, чтобы не загружать заново.
     $old = Join-Path $OldDownloadDir $Release.Asset
     if (-not (Test-Path $zip) -and (Test-Path $old)) {
-        Say "Переношу архив из $OldDownloadDir в $DownloadDir..."
+        Say "Перенос архива из $OldDownloadDir в $DownloadDir..."
         Move-Item $old $zip
     }
     if ((Test-Path $zip) -and $Release.Sha256) {
@@ -117,20 +117,20 @@ function Save-ReleaseZip($Release) {
             Say "Архив уже скачан и проверен: $zip" 'DarkGray'
             return $zip
         }
-        Say "Архив $zip повреждён (SHA256 не тот) — качаю заново" 'Yellow'
+        Say "Архив $zip повреждён (SHA256 не совпадает) — загрузка заново" 'Yellow'
         Remove-Item $zip -Force
     }
     $part = "$zip.part"
     $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
     if (-not (Test-Path $curl)) { throw "нет $curl (есть в Windows 10 1803+). Скачайте $($Release.Url) вручную и запустите с -ZipPath" }
-    # Один архив качает один процесс: второй curl в тот же .part испортил бы его.
+    # Один архив загружает один процесс: второй curl в тот же .part испортил бы его.
     try { $lock = [IO.File]::Open("$zip.lock", 'OpenOrCreate', 'ReadWrite', 'None') }
-    catch { throw "$($Release.Asset) уже качается другим процессом (окно или install-engine.cmd). Дождитесь его или остановите" }
+    catch { throw "$($Release.Asset) уже загружается другим процессом (окно или install-engine.cmd). Дождитесь его или остановите" }
     try {
-        Say "Качаю $($Release.Asset) ($(Format-Size $Release.Size))..."
+        Say "Загрузка $($Release.Asset) ($(Format-Size $Release.Size))..."
         [string[]]$quiet = if ($NoProgress) { @('-sS') } else { @() }
         & $curl -L --fail --retry 3 --retry-delay 5 @quiet -C - -o $part $Release.Url
-        if ($LASTEXITCODE -ne 0) { throw "curl завершился с кодом $LASTEXITCODE; запустите ещё раз — докачает с места обрыва" }
+        if ($LASTEXITCODE -ne 0) { throw "curl завершился с кодом $LASTEXITCODE; запустите ещё раз — загрузка продолжится с места обрыва" }
         if ((Get-Item $part).Length -ne $Release.Size) {
             throw "размер не совпал: $((Get-Item $part).Length) вместо $($Release.Size). Удалите $part и запустите заново"
         }
@@ -148,7 +148,7 @@ function Test-ZipHash([string]$Zip, $Release) {
         Say 'SHA256 архива не с чем сверить (нет данных о релизе) — проверка пропущена' 'Yellow'
         return
     }
-    Say 'Проверяю SHA256...'
+    Say 'Проверка SHA256...'
     $actual = Get-FileSha256 $Zip
     if ($actual -ne $Release.Sha256) {
         Remove-Item $Zip -Force
@@ -161,7 +161,7 @@ function Expand-EngineZip([string]$Zip, [string]$Target) {
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $tmp = Join-Path $EngineRoot ('.unpack-' + [IO.Path]::GetFileNameWithoutExtension($Zip))
     if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
-    Say "Распаковываю в $Target..."
+    Say "Распаковка в $Target..."
     [IO.Compression.ZipFile]::ExtractToDirectory($Zip, $tmp)
     $source = $tmp
     if (-not (Test-Path (Join-Path $tmp 'camoufox.exe'))) {
@@ -180,10 +180,10 @@ function Read-Overrides {
     return ConvertTo-DeepHashtable (ConvertFrom-Json $raw)
 }
 
-# Стоковая копия файла движка. Создаётся из самого файла, пока он не тронут
+# Исходная копия файла движка. Создаётся из самого файла, пока он не изменён
 # нами. Если в релизе файла нет, рядом остаётся отметка <копия>.none ($null —
-# стокового файла нет), чтобы следующий -Apply не принял наш файл за стоковый.
-# Если файл уже наш, а копии нет (установки до этой отметки), стоковый берётся
+# исходного файла нет), чтобы следующий -Apply не принял файл лаунчера за исходный.
+# Если файл уже изменён лаунчером, а копии нет (установки до этой отметки), исходный берётся
 # из архива релиза в engine\archive\; без архива — честная ошибка вместо порчи.
 #   $Entry — путь файла внутри архива релиза, например distribution/policies.json
 function Get-StockCopy([string]$Path, [string]$StockPath, [scriptblock]$IsOurs, [string]$EngineDir, [string]$Entry) {
@@ -191,25 +191,25 @@ function Get-StockCopy([string]$Path, [string]$StockPath, [scriptblock]$IsOurs, 
     $none = "$StockPath.none"
     if (Test-Path -LiteralPath $none) { return $null }
     if (-not (Test-Path -LiteralPath $Path)) {
-        Write-TextFile $none "В релизе нет ${Entry}: стокового файла нет, $([IO.Path]::GetFileName($Path)) целиком наш.`n"
+        Write-TextFile $none "В релизе нет ${Entry}: исходного файла нет, $([IO.Path]::GetFileName($Path)) целиком из правок лаунчера.`n"
         return $null
     }
     if (& $IsOurs (Get-Content -LiteralPath $Path -Raw -Encoding UTF8)) {
         $zip = Join-Path $DownloadDir ('camoufox-{0}-win.x86_64.zip' -f (Split-Path $EngineDir -Leaf))
         if (-not (Test-Path -LiteralPath $zip)) {
-            throw "$Path уже с нашими правками, а стоковой копии $([IO.Path]::GetFileName($StockPath)) нет, архива релиза тоже. Переустановите движок (-Force)"
+            throw "$Path уже с правками лаунчера, а исходной копии $([IO.Path]::GetFileName($StockPath)) нет, архива релиза тоже. Переустановите движок (-Force)"
         }
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $archive = [IO.Compression.ZipFile]::OpenRead($zip)
         try {
             $item = $archive.Entries | Where-Object { $_.FullName -eq $Entry } | Select-Object -First 1
             if (-not $item) {
-                Write-TextFile $none "В релизе нет $Entry (проверено по $([IO.Path]::GetFileName($zip))): стокового файла нет.`n"
-                Say "Стоковой копии $([IO.Path]::GetFileName($StockPath)) не было: по архиву релиза файла $Entry в нём нет" 'DarkGray'
+                Write-TextFile $none "В релизе нет $Entry (проверено по $([IO.Path]::GetFileName($zip))): исходного файла нет.`n"
+                Say "Исходной копии $([IO.Path]::GetFileName($StockPath)) не было: по архиву релиза файла $Entry в нём нет" 'DarkGray'
                 return $null
             }
             [IO.Compression.ZipFileExtensions]::ExtractToFile($item, $StockPath)
-            Say "Стоковая копия $([IO.Path]::GetFileName($StockPath)) восстановлена из архива релиза" 'DarkGray'
+            Say "Исходная копия $([IO.Path]::GetFileName($StockPath)) восстановлена из архива релиза" 'DarkGray'
             return $StockPath
         } finally { $archive.Dispose() }
     }
@@ -265,7 +265,7 @@ function Write-TextFile([string]$Path, [string]$Text) {
     [IO.File]::WriteAllText($Path, $Text, (New-Object Text.UTF8Encoding($false)))
 }
 
-# uBlock Origin из релиза -> addons\ublock-origin (лаунчер ставит его в профили).
+# uBlock Origin из релиза -> addons\ublock-origin (лаунчер устанавливает его в профили).
 # Подпись обязательна: Firefox удаляет из профиля расширение, не совпадающее с
 # подписью, поэтому версия из релиза берётся, только если после отката известных
 # правок Camoufox (Repair-AddonSignature) она подписана; иначе остаётся прежняя.
@@ -278,7 +278,7 @@ function Update-ProjectUblock([string]$EngineDir) {
     if ($old) {
         # Своя копия могла прийти испорченной из прошлых версий лаунчера.
         $own = Repair-AddonSignature $ours
-        foreach ($f in $own.Fixed) { Say "uBlock Origin $old (addons\ublock-origin): вернул подписанный $f" }
+        foreach ($f in $own.Fixed) { Say "uBlock Origin $old (addons\ublock-origin): восстановлен подписанный $f" }
         if ($own.Problems.Count) { Say ("WARN: uBlock Origin $old в addons\ublock-origin не сходится с подписью: " + ((@($own.Problems) | Select-Object -First 3) -join '; ')) 'Yellow' }
     }
     if (-not (Test-Path $manifest)) { return }
@@ -291,9 +291,9 @@ function Update-ProjectUblock([string]$EngineDir) {
     Copy-Item $ubo $staging -Recurse
     try {
         $check = Repair-AddonSignature $staging
-        foreach ($f in $check.Fixed) { Say "uBlock Origin ${new}: Camoufox правит $f, это ломает подпись — вернул подписанный (автообновление фильтров выключает наша политика)" }
+        foreach ($f in $check.Fixed) { Say "uBlock Origin ${new}: Camoufox изменяет $f, это нарушает подпись — восстановлен подписанный файл (автообновление фильтров отключает политика лаунчера)" }
         if ($check.Problems.Count) {
-            Say ("WARN: uBlock Origin $new из релиза не сходится с подписью (" + ((@($check.Problems) | Select-Object -First 3) -join '; ') + '): Firefox его удалит, ' + $(if ($old) { "оставляю $old" } else { 'в addons\ не кладу' })) 'Yellow'
+            Say ("WARN: uBlock Origin $new из релиза не совпадает с подписью (" + ((@($check.Problems) | Select-Object -First 3) -join '; ') + '): Firefox его удалит, ' + $(if ($old) { "остаётся $old" } else { 'в addons\ не копируется' })) 'Yellow'
             return
         }
         if ($old) { Remove-Item $ours -Recurse -Force; Say "uBlock Origin: $old -> $new (addons\ublock-origin)" }
@@ -315,18 +315,18 @@ function Set-EngineOverrides([string]$EngineDir) {
     if (-not $cfgStock) { throw "нет $cfg" }
     $built = Build-CamoufoxCfg (Get-Content -LiteralPath $cfgStock -Raw -Encoding UTF8) $edits['camoufox.cfg']
     Write-TextFile $cfg $built.Text
-    foreach ($m in $built.Missing) { $warnings += "camoufox.cfg: строки $m в стоковом файле нет — правка не нужна или имя поменялось" }
+    foreach ($m in $built.Missing) { $warnings += "camoufox.cfg: строки $m в исходном файле нет — правка не нужна или имя изменилось" }
 
     $dist = Join-Path $EngineDir 'distribution'
     [void][IO.Directory]::CreateDirectory($dist)
     $pol = Join-Path $dist 'policies.json'
     $polStock = Get-StockCopy $pol (Join-Path $dist 'policies.stock.json') { param($t) $t.Contains('__COMMENT__ engine-overrides') } $EngineDir 'distribution/policies.json'
     $stockDoc = if ($polStock) { ConvertTo-DeepHashtable (ConvertFrom-Json ((Get-Content -LiteralPath $polStock -Raw -Encoding UTF8).TrimStart([char]0xFEFF))) } else { $null }
-    if (-not $polStock) { $warnings += 'в релизе нет distribution\policies.json — ставлю только наш' }
+    if (-not $polStock) { $warnings += 'в релизе нет distribution\policies.json — устанавливается только файл лаунчера' }
     $ours = ConvertTo-DeepHashtable (ConvertFrom-Json ((Get-Content $OurPolicies -Raw -Encoding UTF8).TrimStart([char]0xFEFF)))
     $policies = Build-Policies $stockDoc $edits['policies.json']['remove'] $ours
     Write-TextFile $pol (Format-JsonText (ConvertTo-Json $policies.Doc -Depth 30 -Compress))
-    if ($polStock) { foreach ($k in $policies.Absent) { $warnings += "policies.json: ключа $k в стоковом файле нет" } }
+    if ($polStock) { foreach ($k in $policies.Absent) { $warnings += "policies.json: ключа $k в исходном файле нет" } }
 
     Update-ProjectUblock $EngineDir
     Write-TextFile (Join-Path $EngineDir 'engine-overrides.stamp') (Get-OverridesHash)
@@ -350,7 +350,7 @@ try {
         Say "Установлено в $EngineRoot`: $(if ($installed) { $installed -join ', ' } else { 'ничего' })"
         Say "Релизы $Repo`:"
         foreach ($r in Get-Releases) {
-            $mark = if ($installed -contains $r.Version) { '  [стоит]' } else { '' }
+            $mark = if ($installed -contains $r.Version) { '  [установлен]' } else { '' }
             Say ('  {0,-22} {1:yyyy-MM-dd} {2,10}{3}{4}' -f $r.Version, [datetime]$r.Published, (Format-Size $r.Size), $(if ($r.Pre) { '  пререлиз' } else { '' }), $mark)
         }
         exit 0
@@ -393,7 +393,7 @@ try {
     }
 
     if ($ArchiveOnly) {
-        if ($ZipPath) { throw '-ArchiveOnly качает релиз; с -ZipPath просто положите архив в engine\archive\' }
+        if ($ZipPath) { throw '-ArchiveOnly загружает релиз; с -ZipPath скопируйте архив в engine\archive\' }
         $zip = Save-ReleaseZip $release
         Test-ZipHash $zip $release
         Say "Архив $version сохранён: $zip" 'Green'
@@ -403,11 +403,11 @@ try {
     $target = Join-Path $EngineRoot $version
     if (Test-Path $target) {
         if (-not $Force) {
-            Say "Версия $version уже стоит: $target" 'Yellow'
+            Say "Версия $version уже установлена: $target" 'Yellow'
             Say 'Наложить правки заново: -Apply; переустановить: -Force'
             exit 0
         }
-        Say "Удаляю старую установку $target"
+        Say "Удаление старой установки $target"
         Remove-Item $target -Recurse -Force
     }
     [void][IO.Directory]::CreateDirectory($EngineRoot)

@@ -15,18 +15,18 @@
                 "preset": true | {...} | null,
                 "screen": {"width": 1920, "height": 1080} | null}   экран монитора, CSS px
                -> {"config": {...}, "prefs": {...}, "warnings": [...], "info": {...}}
-    geoip-update {} -> перекачать базу GeoIP (сам camoucore больше не качает её
+    geoip-update {} -> заново скачать базу GeoIP (сам camoucore больше не загружает её
                посреди проверки прокси, см. _redirect_geoip)
 
 Ответ — JSON в stdout (UTF-8). Ошибка — текст в stderr и код 1.
 
-generate — гибрид: fpgen рисует отпечаток «типичного пользователя» страны
+generate — гибрид: fpgen генерирует отпечаток «типичного пользователя» страны
 выхода прокси (условие location.country) вместе с его языками, остальное
 (согласованность, WebGL, шрифты, голоса, mediaDevices, seed'ы canvas/audio/
-шрифтов) достраивает launch_options() camoucore, как при своём запуске.
+шрифтов) дополняет launch_options() camoucore, как при собственном запуске.
 Пояс, координаты и WebRTC-IP — из GeoIP по IP выхода. Браузер при этом не
 запускается для личности; camoucore лишь один раз открывает движок без
-подмены, чтобы узнать, на какой видеокарте он рисует (как и сам camoucore).
+подмены, чтобы узнать, на какой видеокарте выполняется отрисовка (как и сам camoucore).
 """
 
 import json
@@ -46,7 +46,7 @@ def _redirect_geoip() -> None:
     назад и не проверялась сутки, — прямо внутри get_geolocation(). На медленной
     сети это минуты ожидания раз в сутки посреди «Проверить прокси» или
     генерации. Поэтому есть база — берём её как есть; обновление — отдельной
-    командой geoip-update. Нет базы — camoucore качает её, как раньше.
+    командой geoip-update. Нет базы — camoucore загружает её сам.
     """
     import camoucore.geolocation as geo
 
@@ -67,7 +67,7 @@ def _geoip_age_days():
 
 
 def cmd_geoip_update(req: dict) -> dict:
-    """Перекачать базу GeoIP (то, что camoucore делал сам раз в неделю)."""
+    """Заново скачать базу GeoIP (то, что camoucore делал сам раз в неделю)."""
     import camoucore.geolocation as geo
 
     _redirect_geoip()
@@ -79,17 +79,17 @@ def cmd_geoip_update(req: dict) -> dict:
 
 # Предупреждения camoucore, которые для лаунчера значат другое или ничего.
 _WARNING_TEXTS = (
-    # Отпечаток рисует тот же fpgen, только с условием страны.
+    # Отпечаток генерирует тот же fpgen, только с условием страны.
     ('Passing your own fingerprint', None),
-    # Без прокси (только страна) пояс ставим сами — от типичного пользователя страны.
+    # Без прокси (только страна) пояс задаёт лаунчер — от типичного пользователя страны.
     ('Please use the `geoip` parameter',
      'без прокси пояс взят у типичного пользователя страны, координат нет: '
-     'когда появится прокси, «Проверить прокси» впишет пояс и координаты по его адресу'),
+     'когда появится прокси, «Проверить прокси» → «Применить к личности» задаст пояс и координаты по его адресу'),
     ('Canvas and WebGL readback return random data',
-     'личность заявляет другую видеокарту, чем та, на которой рисует эта машина (VM, '
-     'программная отрисовка или другая ОС): пиксели canvas и WebGL будут от этой машины. '
-     'Заглушку canvas camoucore (случайные пиксели, как в LibreWolf) лаунчер при запуске '
-     'снимает — её ловят проверки; вернуть — переключатель «Шум canvas». На хосте с '
+     'личность заявляет другую видеокарту, чем та, на которой выполняет отрисовку эта машина (VM, '
+     'программная отрисовка или другая ОС): пиксели canvas и WebGL сформирует эта машина. '
+     'Шум canvas camoucore (случайные пиксели, как в LibreWolf) лаунчер при запуске '
+     'отключает — его обнаруживают сервисы проверки; вернуть — переключатель «Шум canvas». На хосте с '
      'настоящей видеокартой и той же ОС личность заявит её же.'),
 )
 
@@ -134,7 +134,7 @@ ASN_DB = RUNTIME / 'data' / 'asn' / 'dbip-asn-lite.mmdb'
 def cmd_lookup(req: dict) -> dict:
     """Всё об адресе выхода, что знают локальные базы: GeoIP camoucore (страна,
     пояс, координаты) и DB-IP ASN Lite (провайдер). Ошибка одной базы не мешает
-    другой: она уходит в geoError / asnError."""
+    другой: она записывается в geoError / asnError."""
     ip = str(req['ip']).strip()
     out = {'ip': ip}
     try:
@@ -188,9 +188,9 @@ def cmd_generate(req: dict) -> dict:
     locale = req.get('locale') or None
     preset = req.get('preset')
     info = {'os': os_name, 'country': None, 'source': None, 'locale': None}
-    # Экран монитора (CSS px): fpgen рисует железо под него. Условие мягкое —
-    # если под такой экран в данных ничего нет, camoucore рисует без него;
-    # точный экран лаунчер всё равно ставит сам после генерации.
+    # Экран монитора (CSS px): fpgen подбирает оборудование под него. Условие мягкое —
+    # если под такой экран в данных ничего нет, camoucore генерирует без него;
+    # точный экран лаунчер всё равно задаёт сам после генерации.
     scr = req.get('screen') or {}
     bound = None
     if scr.get('width') and scr.get('height'):
@@ -205,7 +205,7 @@ def cmd_generate(req: dict) -> dict:
             headless=False,
             # Предупреждения camoucore (LeakWarning) не глушим: они идут в отчёт.
             i_know_what_im_doing=False,
-            # Расширения (uBlock Origin) ставит лаунчер сам, через профиль.
+            # Расширения (uBlock Origin) устанавливает лаунчер сам, через профиль.
             exclude_addons=_all_default_addons(),
         )
         if ip:
@@ -224,12 +224,12 @@ def cmd_generate(req: dict) -> dict:
                 except Exception as exc:  # мало данных по стране для Firefox на этой ОС
                     region = _region_hint(country)
                     note = 'языки и пояс — по всем браузерам страны' if region else 'регион не учтён'
-                    warnings.warn(f'fpgen: Firefox на {os_name} в {country} не встречается в данных ({type(exc).__name__}); железо — без страны, {note}')
+                    warnings.warn(f'fpgen: Firefox на {os_name} в {country} не встречается в данных ({type(exc).__name__}); оборудование — без учёта страны, {note}')
             if fp is None:
                 fp = generate_fingerprint(os=os_name, screen=bound)
             kwargs['fingerprint'] = fp
             info['source'] = 'fpgen'
-            # Языки типичного пользователя страны: fpgen рисует их вместе с остальным.
+            # Языки типичного пользователя страны: fpgen генерирует их вместе с остальным.
             if not locale and region and region.get('languages'):
                 locale = [str(x) for x in region['languages'] if x]
             # Без IP выхода пояс берётся у того же пользователя страны.

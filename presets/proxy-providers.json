@@ -16,7 +16,7 @@
       "valueCase": "lower",
       "sticky": "session",
       "verified": true,
-      "note": "Проверено 03.12: метка sessid держит IP, страна, регион, город и ASN сочетаются. Регион и город — нижний регистр без пробелов (state.jakarta)."
+      "note": "Проверено 03.12: метка sessid удерживает IP, страна, регион, город и ASN сочетаются. Регион и город — нижний регистр без пробелов (state.jakarta)."
     },
     "nodemaven": {
       "title": "NodeMaven",

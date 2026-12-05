@@ -25,7 +25,7 @@ $IdentityFieldGroups = @(
         @{ S = 'config'; K = 'navigator.userAgent'; T = 'longtext'; L = 'User-Agent'
            H = 'Строка браузера для скриптов страницы. Версию Firefox при запуске лаунчер подставляет из движка сам; ОС в строке должна совпадать с платформой.'; D = 'как у сборки' }
         @{ Opt = $true; S = 'config'; K = 'headers.User-Agent'; T = 'longtext'; L = 'User-Agent в запросах'
-           H = 'Заголовок, который уходит на сервер. Должен совпадать со строкой выше; обычно не задают.'; D = 'как navigator.userAgent' }
+           H = 'Заголовок, который отправляется на сервер. Должен совпадать со строкой выше; обычно не задают.'; D = 'как navigator.userAgent' }
         @{ Opt = $true; S = 'config'; K = 'navigator.oscpu'; T = 'text'; L = 'oscpu'; H = 'Версия и разрядность ОС (Windows NT 10.0; Win64; x64). Сходится с User-Agent.'; D = 'как у сборки' }
         @{ Opt = $true; S = 'config'; K = 'navigator.appVersion'; T = 'text'; L = 'appVersion'; H = 'Короткая версия браузера: 5.0 (Windows).'; D = 'как у сборки' }
         @{ S = 'config'; K = 'navigator.maxTouchPoints'; T = 'uint'; L = 'Касания (сенсор)'; Min = 0; Max = 20
@@ -51,13 +51,13 @@ $IdentityFieldGroups = @(
     [ordered]@{ Id = 'geo'; Title = 'Часовой пояс и гео'; Fields = @(
         @{ S = 'config'; K = 'timezone'; T = 'choice'; L = 'Часовой пояс'
            C = @('Asia/Jakarta', 'Asia/Makassar', 'Asia/Manila', 'Asia/Ho_Chi_Minh', 'Asia/Bangkok', 'Asia/Kuala_Lumpur', 'Asia/Singapore', 'Asia/Almaty', 'Asia/Tashkent', 'Europe/Moscow', 'Europe/Berlin', 'Europe/London', 'America/New_York', 'America/Chicago', 'America/Los_Angeles', 'UTC')
-           H = 'Пояс IANA (Asia/Jakarta). Должен сходиться со страной выхода прокси: «Проверить прокси» → «Вписать в личность» ставит его сам.'; D = 'как у машины' }
+           H = 'Пояс IANA (Asia/Jakarta). Должен соответствовать стране выхода прокси: «Проверить прокси» → «Применить к личности» задаёт его автоматически.'; D = 'как у машины' }
         @{ S = 'config'; K = 'geolocation:latitude'; T = 'number'; L = 'Широта'; Min = -90; Max = 90; H = 'Координаты, которые получит сайт при запросе геопозиции. От −90 до 90.'; D = 'не задана' }
         @{ S = 'config'; K = 'geolocation:longitude'; T = 'number'; L = 'Долгота'; Min = -180; Max = 180; H = 'От −180 до 180. Задаётся парой с широтой.'; D = 'не задана' }
         @{ S = 'config'; K = 'geolocation:accuracy'; T = 'number'; L = 'Точность, м'; Min = 0; Max = 100000; H = 'Радиус точности в метрах: у компьютера без GPS — сотни метров и больше.'; D = 'по умолчанию' }
         @{ S = 'config'; K = 'webrtc:ipv4'; T = 'text'; L = 'WebRTC IPv4'
-           H = 'Адрес, который WebRTC покажет сайтам, — адрес выхода прокси. У прокси через учётку лаунчер подставляет его сам при каждом запуске.'; D = 'не задан' }
-        @{ Opt = $true; S = 'config'; K = 'webrtc:ipv6'; T = 'text'; L = 'WebRTC IPv6'; H = 'То же для IPv6, если прокси его отдаёт.'; D = 'не задан' }
+           H = 'Адрес, который WebRTC покажет сайтам, — адрес выхода прокси. У прокси через учётную запись лаунчер подставляет его сам при каждом запуске.'; D = 'не задан' }
+        @{ Opt = $true; S = 'config'; K = 'webrtc:ipv6'; T = 'text'; L = 'WebRTC IPv6'; H = 'То же для IPv6, если прокси его поддерживает.'; D = 'не задан' }
     ) }
     [ordered]@{ Id = 'screen'; Title = 'Экран и окно'; Fields = @(
         @{ S = 'config'; K = 'screen.width'; T = 'uint'; L = 'Ширина экрана'; Min = 320; Max = 16384; Unit = 'px'
@@ -77,7 +77,7 @@ $IdentityFieldGroups = @(
         @{ Opt = $true; S = 'config'; K = 'window.screenY'; T = 'int'; L = 'Окно: y'; Min = -16384; Max = 16384; Unit = 'px'; H = 'Где окно на экране.'; D = '0' }
         @{ Opt = $true; S = 'config'; K = 'window.devicePixelRatio'; T = 'number'; L = 'Масштаб (DPR)'; Min = 0.5; Max = 4; H = 'Масштаб Windows: 1 = 100%, 1.25 = 125%. Обычно не задают.'; D = 'как у машины' }
     ) }
-    [ordered]@{ Id = 'hardware'; Title = 'Железо и звук'; Fields = @(
+    [ordered]@{ Id = 'hardware'; Title = 'Оборудование и звук'; Fields = @(
         @{ S = 'config'; K = 'navigator.hardwareConcurrency'; T = 'uchoice'; L = 'Ядра процессора'; C = @('2', '4', '6', '8', '12', '16', '20', '24', '32'); Min = 1; Max = 256
            H = 'Сколько логических ядер видит страница. Типично 4–16; у дешёвых ноутбуков 2–4.'; D = 'как у машины' }
         @{ Opt = $true; S = 'config'; K = 'cpu:arch'; T = 'choice'; L = 'Архитектура'; C = @('x86', 'arm'); H = 'Архитектура процессора для страницы.'; D = 'как у машины' }
@@ -152,7 +152,7 @@ function New-IdentityGenericField([string]$Section, [string]$Key, $Value) {
             elseif ($Value -is [int] -or $Value -is [long]) { 'int' }
             elseif (Test-Number $Value) { 'number' }
             else { 'text' }
-    $hint = if ($Section -eq 'prefs') { 'Настройка Firefox (pref): уходит в user.js профиля при каждом запуске.' }
+    $hint = if ($Section -eq 'prefs') { 'Настройка Firefox (pref): записывается в user.js профиля при каждом запуске.' }
             elseif ($type) { "Ключ Camoufox, тип по схеме: $type." }
             elseif ($Properties) { 'Такого ключа нет в схеме этого движка: Camoufox его не знает и не применит.' }
             else { 'Ключ Camoufox (схема движка не найдена — тип не сверялся).' }
@@ -166,7 +166,7 @@ function Get-IdentityDocValue($Doc, [string]$Section, [string]$Key) {
     return @{ Present = $false; Value = $null }
 }
 
-# Ставит (или с -Remove убирает) значение раздела. Существующий ключ меняется на
+# Задаёт (или с -Remove убирает) значение раздела. Существующий ключ меняется на
 # месте, новый — в конец раздела; раздела нет — создаётся: switches перед prefs,
 # prefs перед config, config в конце. Остальные ключи и их порядок не трогаются.
 function Set-IdentityDocValue($Doc, [string]$Section, [string]$Key, $Value, [switch]$Remove) {
@@ -328,7 +328,7 @@ function Get-IdentityLanguageFix($Doc) {
     foreach ($id in $want.Keys) {
         $s, $k = $id -split '\|', 2
         $cur = Get-IdentityDocValue $Doc $s $k
-        # Коды языка и региона ставим, только если они уже есть в личности.
+        # Коды языка и региона задаются, только если они уже есть в личности.
         if (-not $cur.Present -and $k -in 'locale:language', 'locale:region') { continue }
         if (-not $cur.Present -and $k -eq 'navigator.language' -and -not (Get-IdentityDocValue $Doc 'config' 'locale:language').Present) { continue }
         if ($cur.Present -and $cur.Value -is [string] -and $cur.Value -ceq $want[$id]) { continue }
@@ -399,7 +399,7 @@ function Test-IdentityFieldRelations($Doc) {
 }
 
 # Место ошибки в тексте JSON: @{ Line; Column; Index; Message } или $null, если
-# синтаксис в порядке. Ловит и повтор ключа без учёта регистра: Camoufox такие
+# синтаксис в порядке. Обнаруживает и повтор ключа без учёта регистра: Camoufox такие
 # ключи различает, а разбор JSON в PowerShell 5.1 — нет.
 function Get-JsonSyntaxError([string]$Text) {
     $tokens = [regex]::Matches($Text, '"(?:[^"\\\x00-\x1f]|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null|[{}\[\]:,]|[ \t\r\n]+|[\s\S]')

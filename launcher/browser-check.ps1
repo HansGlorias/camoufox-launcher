@@ -2,7 +2,7 @@
 <#
     Проверка браузером: открывает ли личность страницы через свой прокси.
 
-    curl-проверка (Get-ProxyExitIp) и браузер ходят к прокси по-разному: у
+    curl-проверка (Get-ProxyExitIp) и браузер подключаются к прокси по-разному: у
     шлюза бывает несколько адресов, SOCKS с логином в Firefox идёт через
     расширение лаунчера, и «проверка прошла» ещё не значит, что сайт откроется.
     Test-IdentityBrowser запускает личность так же, как обычный запуск
@@ -140,7 +140,7 @@ function Get-BrowserPageResult($Check, $Values, [string]$NavError, [int]$Ms, [st
 function Format-BrowserMs([int]$Ms) { return '{0:0.#} с' -f ($Ms / 1000) }
 
 # Проверка браузером. $Session — проверенный сеанс прокси (как для запуска);
-# у личности с учёткой без него проверка не идёт. Итог: Ok, Ip, ExpectedIp,
+# у личности с учётной записью без него проверка не выполняется. Итог: Ok, Ip, ExpectedIp,
 # Pages (What, Ok, Ms, Text, Slow), Slow, Warning, Times («ipify 11 с · Google 34 с»),
 # Error, Ms. Ничего не пишет — это Save-IdentityBrowserCheck.
 function Test-IdentityBrowser {
@@ -172,7 +172,7 @@ function Test-IdentityBrowser {
     $plan.PrefsJson = ConvertTo-AsciiJson ($plan.Summary.Prefs | ConvertTo-Json -Depth 100 -Compress)
     $launch = $null; $conn = $null
     try {
-        & $say "проверка браузером: запускаю личность без окна (Marionette, порт $port)..."
+        & $say "проверка браузером: запуск личности без окна (Marionette, порт $port)..."
         $launch = Start-IdentityBrowser $plan @('-headless', '-marionette') -NoLast
         $conn = Connect-Marionette $port $launch.Process 60
         $s = $conn.Stream
@@ -240,7 +240,7 @@ function Save-IdentityBrowserCheck([string]$Name, $Result) {
     return Save-IdentityText $Name (ConvertTo-IdentityText $new)
 }
 
-# Проверка браузером по имени: сеанс прокси — как перед запуском (у учётки —
+# Проверка браузером по имени: сеанс прокси — как перед запуском (у учётной записи —
 # Resolve-IdentityProxySession, та же метка, если IP годится), итог — в личность.
 function Invoke-IdentityBrowserCheck {
     param([string]$Name, $Session, [scriptblock]$Progress)

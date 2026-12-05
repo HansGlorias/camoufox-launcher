@@ -19,7 +19,7 @@ $EngineRoot  = Join-Path $Root 'engine'
 $ProfilesDir = if ($env:CAMOUFOX_IDENTITIES) { $env:CAMOUFOX_IDENTITIES } else { Join-Path $Root 'identities' }
 $DataDir     = Join-Path $Root 'presets'
 $PresetsFile = Join-Path $DataDir 'fingerprint-presets.json'
-$MyPresetsFile = Join-Path $DataDir 'my-presets.json'   # свои пресеты и исключённые из жребия
+$MyPresetsFile = Join-Path $DataDir 'my-presets.json'   # свои пресеты и исключённые из случайного выбора
 $AddonsDir   = Join-Path $Root 'addons'
 $BrowserProfilesRoot = Join-Path $env:LOCALAPPDATA 'Camoufox\Profiles'
 $LastPath    = Join-Path $ProfilesDir '.last'
@@ -35,7 +35,7 @@ $GuiCmd      = Join-Path $Root 'camoufox-gui.cmd'
 $LauncherExe    = Join-Path $Root 'Camoufox.exe'
 $LauncherSource = Join-Path $PSScriptRoot 'stub\Camoufox.cs'
 $LauncherIcon   = Join-Path $PSScriptRoot 'gui\camoufox.ico'
-# Копия иконки на локальном диске: Explorer не всегда рисует иконки с общей
+# Копия иконки на локальном диске: Explorer не всегда показывает иконки с общей
 # папки VirtualBox, а путь к движку меняется при обновлении.
 $LocalIcon      = Join-Path $env:LOCALAPPDATA 'Camoufox\camoufox.ico'
 $ChunkSize   = 2047   # как в эталонном лончере на Windows
@@ -48,14 +48,19 @@ $PrefDefaults   = [ordered]@{
 }
 
 # В VM (VirtualBox 80EE, VMware 15AD) Firefox блокирует D3D11 по производителю
-# адаптера (BLOCKLIST_FEATURE_FAILURE_VM_VENDOR) и рисует страницы процессором.
+# адаптера (BLOCKLIST_FEATURE_FAILURE_VM_VENDOR) и отрисовывает страницы процессором.
 # С включённым 3D-ускорением VM эти две настройки переводят WebRender на GPU
 # (WebGL всё равно остаётся на WARP). На обычном хосте не добавляются.
 # Профиль может перекрыть их своими prefs.
 try {
-    $vmGpu = @(Get-CimInstance Win32_VideoController -ErrorAction Stop |
-        Where-Object { $_.PNPDeviceID -match 'VEN_(80EE|15AD)' }).Count -gt 0
-} catch { $vmGpu = $false }
+    $videoControllers = @(Get-CimInstance Win32_VideoController -ErrorAction Stop)
+    $vmGpu = @($videoControllers | Where-Object { $_.PNPDeviceID -match 'VEN_(80EE|15AD)' }).Count -gt 0
+} catch { $videoControllers = @(); $vmGpu = $false }
+# Видеокарты машины (без виртуальных экранов удалённого доступа): пишутся в
+# generated.gpu при создании личности и сверяются при открытии — canvas и WebGL
+# отрисовывает та машина, где запущен браузер, а не та, где личность создана.
+$MachineGpu = (@($videoControllers | Where-Object { $_.Name -and $_.PNPDeviceID -notmatch '^(ROOT|SWD)\\' } |
+    ForEach-Object { $_.Name.Trim() } | Sort-Object -Unique) -join '; ')
 if ($vmGpu) {
     $PrefDefaults['layers.d3d11.enable-blacklist'] = $false
     $PrefDefaults['gfx.webrender.all']             = $true
@@ -212,7 +217,7 @@ function ConvertTo-ProxySpec($Value) {
     }
 }
 
-# Живые адреса шлюза: соединение со всеми сразу, у SOCKS5 ещё и приветствие
+# Рабочие адреса шлюза: соединение со всеми сразу, у SOCKS5 ещё и приветствие
 # протокола (сервер должен ответить версией 5). Порядок — как отдал DNS.
 function Test-ProxyGatewayAddresses($Addresses, $Proxy, [int]$TimeoutMs = 4000) {
     $probes = @(foreach ($a in $Addresses) {
@@ -241,7 +246,7 @@ function Test-ProxyGatewayAddresses($Addresses, $Proxy, [int]$TimeoutMs = 4000) 
 # У шлюза поставщика бывает несколько адресов (gw.dataimpulse.com — три), и не
 # все отвечают из любой сети. curl перебирает их сам, а Firefox берёт один и
 # ждёт тайм-аута: проверка проходит, а браузер в сеть не выходит. Поэтому и
-# curl, и браузеру лаунчер отдаёт живой адрес, один и тот же: выбор помнится
+# curl, и браузеру лаунчер передаёт рабочий адрес, один и тот же: выбор помнится
 # 15 минут в tmp (проверка идёт в фоновом процессе окна, запуск — в самом окне).
 # Не вышло (нет DNS, один адрес, никто не ответил) — имя как есть.
 $script:GatewayHostCache = @{}
@@ -285,7 +290,7 @@ function Get-ProxyCurlUrl($Proxy) {
     return "${scheme}://${h}:$($Proxy.Port)"
 }
 
-# prefs, которые лаунчер держит сам в user.js профиля (перекрывают и prefs.js,
+# prefs, которые лаунчер сам задаёт в user.js профиля (перекрывают и prefs.js,
 # и ручную правку в настройках). Без прокси — только WebRTC выключен: иначе
 # он покажет настоящий адрес машины.
 function Get-ProxyPrefs($Proxy) {
@@ -297,8 +302,8 @@ function Get-ProxyPrefs($Proxy) {
     $p['network.proxy.type'] = 1
     $p['network.proxy.no_proxies_on'] = ''
     $p['network.proxy.failover_direct'] = $false     # прокси лёг — не идти напрямую
-    # Первые запросы при старте уходят ещё без логина (расширение грузится
-    # позже), прокси их отбивает, и Firefox считал бы его мёртвым 30 минут.
+    # Первые запросы при старте отправляются ещё без логина (расширение загружается
+    # позже), прокси их отклоняет, и Firefox считал бы его недоступным 30 минут.
     $p['network.proxy.failover_timeout'] = 2
     $p['network.proxy.allow_hijacking_localhost'] = $true
     if ($Proxy.Type -eq 'socks') {
@@ -424,7 +429,7 @@ function Get-ProxyExitIp($Proxy, [int]$TimeoutSec = 20) {
 }
 
 # Проверка прокси личности: адрес выхода, страна, пояс, координаты и что
-# в личности с ними не сходится. Прокси через учётку проверяется так же, как
+# в личности с ними не сходится. Прокси через учётную запись проверяется так же, как
 # перед запуском (Resolve-IdentityProxySession): с перебором меток, привязкой
 # и журналом; $NewIp — начать со следующей метки.
 function Test-IdentityProxy([string]$Name, [switch]$NewIp, [switch]$Repin, [scriptblock]$Progress) {
@@ -439,7 +444,7 @@ function Test-IdentityProxy([string]$Name, [switch]$NewIp, [switch]$Repin, [scri
             $geo = [ordered]@{ country = $i.Country; timezone = $i.TimeZone; latitude = $i.Lat; longitude = $i.Lon }
             if ($config['timezone'] -ne $i.TimeZone) { $diff += "пояс: $($config['timezone']) -> $($i.TimeZone)" }
             $lat = $config['geolocation:latitude']; $lon = $config['geolocation:longitude']
-            # Координаты личности держатся привязки, а не каждого нового IP:
+            # Координаты личности берутся из привязки, а не из каждого нового IP:
             # расхождение — только если личность вне радиуса привязки.
             $radius = if ($s.Pin -and $null -ne $s.Pin.RadiusKm) { $s.Pin.RadiusKm } else { (Read-ProxyAccounts).Options['radiusKm'] }
             if (-not (Test-Number $lat) -or ((Test-Number $i.Lat) -and (Get-GeoDistanceKm $lat $lon $i.Lat $i.Lon) -gt $radius)) {
@@ -482,7 +487,7 @@ function Set-IdentityFromProxyCheck([string]$Name, $Check) {
     $path = Get-IdentityPath $Name
     $doc = Read-ProfileDocument $path
     $config = $doc['config']
-    # С учёткой IP новый на каждом заходе: WebRTC-адрес лаунчер ставит при
+    # С учётной записью IP новый при каждом подключении: WebRTC-адрес лаунчер задаёт при
     # запуске, а последний адрес — в журнале IP, не в личности.
     $isRef = Test-ProxyRefValue $doc['proxy']
     if (-not $isRef) { $config[$(if ($Check.IPv6) { 'webrtc:ipv6' } else { 'webrtc:ipv4' })] = $Check.Ip }
@@ -502,11 +507,11 @@ function Set-IdentityFromProxyCheck([string]$Name, $Check) {
 
 # ---- новая личность через camoucore (гибрид) ---------------------------
 #
-# Прокси -> адрес выхода -> страна (GeoIP) -> fpgen рисует типичного
-# пользователя этой страны на этой ОС (железо, экран, языки) -> camoucore
-# достраивает согласованную личность (WebGL под экран, шрифты, голоса,
+# Прокси -> адрес выхода -> страна (GeoIP) -> fpgen генерирует типичного
+# пользователя этой страны на этой ОС (оборудование, экран, языки) -> camoucore
+# дополняет её до согласованной личности (WebGL под экран, шрифты, голоса,
 # mediaDevices, seed'ы canvas/audio/шрифтов) -> пояс, координаты и WebRTC —
-# по адресу выхода. $Country — нарисовать под страну без прокси/вместо неё.
+# по адресу выхода. $Country — создать личность под страну без прокси или вместо неё.
 function New-GeneratedIdentity {
     param([string]$Name, [string]$Os = 'windows', $Proxy, [string]$Country, [string]$Locale,
           [switch]$Preset, [switch]$DrawnScreen, [switch]$Force, [switch]$SkipBrowserCheck, [scriptblock]$Progress)
@@ -516,7 +521,7 @@ function New-GeneratedIdentity {
     if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { throw 'движок не найден: install-engine.cmd' }
     $say = { param($t) if ($Progress) { & $Progress $t } }
 
-    # Прокси через учётку: '@dataimpulse country=id asn=7713' или объект {account, values}.
+    # Прокси через учётную запись: '@dataimpulse country=id asn=7713' или объект {account, values}.
     $ref = $null; $pin = $null
     if ($Proxy -is [string] -and $Proxy.Trim().StartsWith('@')) { $ref = ConvertFrom-ProxyRefText $Proxy }
     elseif (Test-ProxyRefValue $Proxy) { $ref = ConvertTo-ProxyRef $Proxy }
@@ -526,7 +531,7 @@ function New-GeneratedIdentity {
         $account = Get-ProxyAccount $ref.Account
         $options = (Read-ProxyAccounts).Options
         if (-not $ref.SessionId) { $ref.SessionId = New-ProxySessionId }
-        & $say "подбираю IP через учётку $($ref.Account) ($(Format-ProxyRefText $ref))..."
+        & $say "подбор IP через учётную запись $($ref.Account) ($(Format-ProxyRefText $ref))..."
         $found = Find-ProxySession -Name $Name -Ref $ref -Account $account -Pin (New-ProxyPinFromValues $ref.Values) `
             -Options $options -StartN $ref.N -Progress $Progress
         if (-not $found.Ok) { throw (Format-ProxySessionFailure $found $ref) }
@@ -549,17 +554,17 @@ function New-GeneratedIdentity {
         if (-not $Country) { throw "страна выхода $($exit.Ip) не определилась: нужен генератор с базой GeoIP" }
     }
     if ($spec) {
-        & $say "проверяю прокси $($spec.Display)..."
+        & $say "проверка прокси $($spec.Display)..."
         $exit = Get-ProxyExitIp $spec
-        & $say "выход: $($exit.Ip) ($($exit.Ms) мс), ищу страну..."
+        & $say "выход: $($exit.Ip) ($($exit.Ms) мс), определение страны..."
         $geo = Invoke-CamoucoreBridge 'geo' @{ ip = $exit.Ip } 300
         if (-not $Country) { $Country = $geo['country'] }
     }
     # Экран — монитор этой машины (Set-ConfigScreen); fpgen получает его как
-    # условие, чтобы остальное железо нарисовать под такой экран.
+    # условие, чтобы остальное оборудование подобрать под такой экран.
     $display = if ($DrawnScreen) { $null } else { Get-DisplayScreen }
-    if (-not $DrawnScreen -and -not $display) { & $say 'монитор не определился: экран оставляю от генератора' }
-    & $say "camoucore рисует личность ($Os$(if ($Country) { ", $Country" })$(if ($display) { ", экран $($display.Text)" }))..."
+    if (-not $DrawnScreen -and -not $display) { & $say 'монитор не определён: экран берётся от генератора' }
+    & $say "camoucore создаёт личность ($Os$(if ($Country) { ", $Country" })$(if ($display) { ", экран $($display.Text)" }))..."
     $req = [ordered]@{ exe = $ExePath; os = $Os; ip = $(if ($exit) { $exit.Ip }); country = $Country; locale = $Locale; preset = [bool]$Preset }
     if ($display) { $req['screen'] = @{ width = $display.Width; height = $display.Height } }
     $gen = Invoke-CamoucoreBridge 'generate' $req 600
@@ -581,6 +586,7 @@ function New-GeneratedIdentity {
         screen = $(if ($display) { 'монитор ' + $display.Text } else { 'генератор' })
         date = (Get-Date).ToString('yyyy-MM-dd HH:mm'); engine = (Get-EngineVersion)
     }
+    if ($MachineGpu) { $doc['generated']['gpu'] = $MachineGpu }
     if ($exit -and -not $ref) { $doc['proxyCheck'] = [ordered]@{ ip = $exit.Ip; country = $geo['country']; checked = (Get-Date).ToString('yyyy-MM-dd HH:mm') } }
     $doc['prefs'] = $prefs
     $doc['config'] = $config
@@ -599,13 +605,34 @@ function New-GeneratedIdentity {
     }
     $notes = @($gen['warnings'])
     if ($display -and $vmGpu) {
-        $notes += "экран личности взят с монитора VM ($($display.Text)): в VirtualBox это размер окна VM. Если такого разрешения не бывает у живых мониторов, зафиксируйте разрешение VM и пересоздайте личность или нажмите «Экран по монитору»"
+        $notes += "экран личности взят с монитора VM ($($display.Text)): в VirtualBox это размер окна VM. Если такого разрешения не бывает у реальных мониторов, зафиксируйте разрешение VM и пересоздайте личность или нажмите «Экран по монитору»"
     }
     return [pscustomobject]@{
         Name = $Name; Saved = $saved.Saved; Summary = $saved.Summary
         Warnings = $notes; Ip = $(if ($exit) { $exit.Ip }); Country = $Country; Info = $gen['info']
         BrowserOk = $(if ($browser) { [bool]$browser.Ok } else { $null }); BrowserError = $(if ($browser -and -not $browser.Ok) { [string]$browser.Error })
     }
+}
+
+# Заявленная видеокарта против той, что выполняет отрисовку здесь. Простые проверки сверяют
+# только на название, а антифрод (Microsoft/Arkose, банки) сверяет картинку WebGL
+# и canvas с базой по заявленной карте. $null — расхождения не видно.
+#   $MachineGpuNow / $IsVm — для тестов, по умолчанию эта машина.
+function Get-RenderMismatchNote([string]$Renderer, $Generated, $Prefs, [string]$MachineGpuNow = $MachineGpu, $IsVm = $vmGpu) {
+    if (-not $Renderer) { return $null }   # карта не подменяется — отрисовка и название совпадают
+    $claimed = if ($Renderer -match '^ANGLE \([^,]+, (.+?)(?: \(0x[0-9A-Fa-f]+\))? Direct3D') { $Matches[1] } else { Shorten $Renderer 40 }
+    if ($IsVm) { return "в VM отрисовка программная, а личность заявляет ${claimed}: антифрод-системы (Microsoft, банки) это обнаруживают. Для регистраций используйте личность, созданную на хосте" }
+    $made = if ($Generated) { [string]$Generated['gpu'] } else { '' }
+    if ($made -and $MachineGpuNow -and $made -ne $MachineGpuNow) {
+        $where = if ($made -match 'VirtualBox|VMware') { 'в VM' } else { "на машине с $made" }
+        return "личность создана $where, а здесь отрисовку выполняет ${MachineGpuNow}: WebGL и canvas не совпадут с $claimed. Запускайте личность на той машине, где она создана"
+    }
+    # Старые личности без generated.gpu: шум canvas camoucore включает, когда
+    # заявленная карта отличается от той, на которой выполняла отрисовку машина создания (VM).
+    if (-not $made -and $Prefs -and ([string]$Prefs['privacy.baselineFingerprintingProtection.overrides']) -match 'CanvasImageExtractionPrompt') {
+        return "личность создана в VM или на другой машине: $claimed — не та видеокарта, что выполняет отрисовку здесь. Для регистраций используйте личность, созданную на этой машине"
+    }
+    return $null
 }
 
 function Get-RuntimeCamoucoreVersion {
@@ -622,7 +649,7 @@ function Get-RuntimeCamoucoreVersion {
 function Set-IdentityProxy([string]$Name, [string]$Text) {
     $doc = Read-ProfileDocument (Get-IdentityPath $Name)
     if ($Text.Trim().StartsWith('@')) {
-        # Через учётку: метка сеанса остаётся; привязка — если учётка и фильтр те же.
+        # Через учётную запись: метка сеанса остаётся; привязка — если учётная запись и фильтр те же.
         $ref = ConvertFrom-ProxyRefText $Text
         [void](Get-ProxyAccount $ref.Account)
         $old = if (Test-ProxyRefValue $doc['proxy']) { try { ConvertTo-ProxyRef $doc['proxy'] } catch { $null } } else { $null }
@@ -653,58 +680,58 @@ function Set-IdentityProxy([string]$Name, [string]$Text) {
 
 # ---- переключатели личности ---------------------------------------------
 #
-# Блок "switches" в файле личности: то, что удобно включать галочкой в окне,
+# Блок "switches" в файле личности: то, что удобно включать флажком в окне,
 # не правя config и prefs руками. Применяется при запуске (Get-LaunchPlan,
 # Install-ProfileAddons); config и prefs личности не меняются, поэтому
-# выключил — и всё как было (например, нарисованные медиа-устройства остаются
+# выключил — и всё как было (например, сгенерированные медиа-устройства остаются
 # в файле). В файле хранятся только значения, отличные от умолчания.
 #   "switches": { "realMedia": true, "ublock": false }
 $IdentitySwitches = [ordered]@{
     realMedia = @{
         Default = $false; Title = 'Настоящие микрофон и камера'
-        Hint = 'Подмена медиа-устройств выключается: сайт работает с настоящими микрофоном и камерой машины, но после разрешения видит их настоящие названия. Нарисованные устройства остаются в файле личности.'
+        Hint = 'Подмена медиа-устройств выключается: сайт работает с настоящими микрофоном и камерой машины, но после разрешения видит их настоящие названия. Сгенерированные устройства остаются в файле личности.'
     }
     noWebRtc = @{
         Default = $false; Title = 'Выключить WebRTC'
-        Hint = 'WebRTC выключен всегда, даже с прокси. Без прокси он и так выключен. Ломает звонки в браузере, а у обычного Firefox WebRTC включён.'
+        Hint = 'WebRTC выключен всегда, даже с прокси. Без прокси он выключен и так. Звонки в браузере не работают, а у обычного Firefox WebRTC включён.'
     }
     # Включено по умолчанию: наши правки движка (engine-overrides\overrides.json,
     # set browser.startup.page = 3) и так восстанавливают сеанс у всех личностей.
-    # Выключенный переключатель пишет в user.js 0 — пустая страница, как у стокового Camoufox.
+    # Выключенный переключатель пишет в user.js 0 — пустая страница, как у Camoufox без правок.
     restoreSession = @{
         Default = $true; Title = 'Открывать вкладки прошлого сеанса'
         Hint = 'При запуске браузер восстанавливает вкладки, открытые при прошлом закрытии (browser.startup.page = 3). Выключено — открывается пустая страница.'
     }
-    # Движок отдаёт координаты geolocation:* сразу, мимо разрешения: при запрете
+    # Движок передаёт координаты geolocation:* сразу, в обход разрешения: при запрете
     # (политика «блокировать новые запросы») сайт видел permissions = denied и
     # всё равно получал координаты — противоречие видно любой странице.
     geoAllow = @{
-        Default = $false; Title = 'Отдавать сайтам координаты личности'
+        Default = $false; Title = 'Передавать сайтам координаты личности'
         Hint = 'Выключено: местоположение запрещено, как в Firefox с «Блокировать новые запросы на доступ к местоположению» — сайт видит запрет и получает отказ. Включено: разрешение выдано (granted) и сайт без вопроса получает координаты личности (geolocation:*). Включайте только для сайтов, которым нужна геолокация.'
     }
-    # camoucore включает заглушку canvas (случайные пиксели при каждом чтении, как
+    # camoucore включает шум canvas (случайные пиксели при каждом чтении, как
     # resistFingerprinting), когда личность заявляет не ту видеокарту, на которой
-    # рисует машина (VM, другой ПК). Проверки это ловят сразу: BrowserScan −10%
+    # выполняет отрисовку машина (VM, другой ПК). Сервисы проверки это сразу обнаруживают: BrowserScan −10%
     # «canvas подменён», Pixelscan «Masking detected», CreepJS «rgba noise». Без
-    # заглушки canvas как у обычного Firefox: стабилен в сеансе, между запусками
+    # шума canvas как у обычного Firefox: стабилен в сеансе, между запусками
     # меняется его собственной защитой от отпечатков (проверено на Firefox 161).
     canvasNoise = @{
         Default = $false; Title = 'Шум canvas (как Tor Browser / LibreWolf)'
-        Hint = 'Включено: чтение canvas и WebGL отдаёт случайные пиксели, если личность сгенерирована с заглушкой (camoucore ставит её, когда видеокарта личности не та, на которой рисует машина). Сайты видят «Firefox с защитой от отпечатков» — таких мало, проверки отмечают подмену. Выключено: пиксели настоящие, как у обычного Firefox.'
+        Hint = 'Включено: чтение canvas и WebGL возвращает случайные пиксели, если личность сгенерирована с шумом (camoucore включает его, когда видеокарта личности отличается от той, на которой выполняет отрисовку машина). Сайты видят «Firefox с защитой от отпечатков» — таких браузеров мало, сервисы проверки отмечают подмену. Выключено: пиксели настоящие, как у обычного Firefox.'
     }
     ublock = @{
         Default = $true; Title = 'uBlock Origin'
         Hint = 'Блокировщик рекламы в этой личности. Выключение удаляет uBlock из профиля вместе с его настройками.'
     }
     # Для ротируемых прокси с оплатой за трафик. Картинки и шрифты не трогаются:
-    # без них ломается капча, и это видно антиботам.
+    # без них не работает капча, и антибот-системы это замечают.
     saveTraffic = @{
-        Default = $false; Title = 'Экономия трафика (для повторных заходов, не для регистрации)'
-        Hint = 'Видео и звук не играют сами (media.autoplay.default = 5) и грузят только заголовок, видео и звук больше 50 КБ не грузятся (расширение лаунчера, как «большие медиаэлементы» в uBlock), браузер ничего не грузит заранее (prefetch, предварительные соединения). Картинки и шрифты грузятся как обычно. Сайт может заметить запрет автозапуска — включайте для повторных заходов, не для регистрации.'
+        Default = $false; Title = 'Экономия трафика (для повторных посещений, не для регистрации)'
+        Hint = 'Видео и звук не воспроизводятся автоматически (media.autoplay.default = 5) и загружают только заголовок; видео и звук больше 50 КБ не загружаются (расширение лаунчера, как «большие медиаэлементы» в uBlock); браузер ничего не загружает заранее (prefetch, предварительные соединения). Картинки и шрифты загружаются как обычно. Сайт может обнаружить запрет автозапуска, поэтому режим предназначен для повторных посещений, а не для регистрации.'
     }
 }
-# prefs переключателя «Экономия трафика»: уходят в блок лаунчера в user.js,
-# выключил — лаунчер их оттуда и из prefs.js вычищает.
+# prefs переключателя «Экономия трафика»: записываются в блок лаунчера в user.js,
+# выключил — лаунчер удаляет их оттуда и из prefs.js.
 $SaveTrafficPrefs = [ordered]@{
     'media.autoplay.default' = 5                     # не играть сами ни видео, ни звук
     'media.preload.default' = 1                      # только метаданные
@@ -719,7 +746,7 @@ $SaveTrafficPrefs = [ordered]@{
     'browser.places.speculativeConnect.enabled' = $false
 }
 $SaveTrafficLargeMediaKB = 50
-# Цели заглушки canvas camoucore (camoucore/camoufox/host_rendering.py).
+# Цели шума canvas camoucore (camoucore/camoufox/host_rendering.py).
 $CanvasPlaceholderTargets = @('+CanvasImageExtractionPrompt', '+CanvasExtractionBeforeUserInputIsBlocked', '+CanvasExtractionFromThirdPartiesIsBlocked')
 # Переключатели, которые убирают расширение из профиля: ключ -> gecko id.
 $SwitchAddonIds = @{ ublock = 'uBlock0@raymondhill.net' }
@@ -744,7 +771,7 @@ function Read-IdentitySwitches($Document) {
     return [pscustomobject]@{ Values = $values; Errors = $errors; Warnings = $warnings }
 }
 
-# Ставит переключатель личности и записывает файл. Блок switches стоит перед
+# Задаёт переключатель личности и записывает файл. Блок switches находится перед
 # prefs и config, чтобы его было видно сразу.
 function Set-IdentitySwitch([string]$Name, [string]$Key, [bool]$On) {
     if (-not $IdentitySwitches.Contains($Key)) { throw "нет переключателя '$Key'" }
@@ -775,9 +802,9 @@ function Set-IdentityScreenToDisplay([string]$Name) {
     return Save-IdentityText $Name (ConvertTo-IdentityText $doc)
 }
 
-# ---- бэкап личностей ----------------------------------------------------
+# ---- резервная копия личностей ----------------------------------------------------
 #
-# Личности (identities\) и свои пресеты в git не хранятся: бэкап — zip с ними.
+# Личности (identities\) и свои пресеты в git не хранятся: резервная копия — zip с ними.
 # Профили браузера (куки, история) не входят: они большие и живут в
 # %LOCALAPPDATA%\Camoufox\Profiles\.
 function Get-DefaultBackupPath {
@@ -813,7 +840,7 @@ function Backup-Identities([string]$ZipPath) {
 #
 # Релизы лаунчера — на GitHub; к каждому GitHub Actions прикладывает
 # camoufox-launcher-<тег>.zip (проект + Camoufox.exe + version.txt) и
-# SHA256SUMS.txt. Обновление кладёт файлы релиза поверх папки лаунчера и не
+# SHA256SUMS.txt. Обновление записывает файлы релиза поверх папки лаунчера и не
 # трогает своё: identities\, presets\my-presets.json, engine\, runtime\,
 # addons\. Профили браузера живут в %LOCALAPPDATA% и тоже не затрагиваются.
 # Заменённые файлы сначала копируются в %LOCALAPPDATA%\Camoufox\update-backup\.
@@ -953,7 +980,7 @@ function Install-LauncherGitUpdate([scriptblock]$Progress) {
     $from = Get-LauncherVersion
     $dirty = Invoke-Git @('status', '--porcelain', '--untracked-files=no')
     if ($dirty.Code -ne 0) { throw "git status: $($dirty.Err)" }
-    if ($dirty.Out) { throw "в папке есть незакоммиченные правки — git pull не запускаю:`n$($dirty.Out)" }
+    if ($dirty.Out) { throw "в папке есть незакоммиченные правки — git pull не выполняется:`n$($dirty.Out)" }
     & $say 'git pull --ff-only...'
     $pull = Invoke-Git @('pull', '--ff-only', '--quiet') 180
     if ($pull.Code -ne 0) { throw "git pull: $(if ($pull.Err) { $pull.Err } else { $pull.Out })" }
@@ -964,7 +991,7 @@ function Install-LauncherGitUpdate([scriptblock]$Progress) {
     return [ordered]@{ from = $from; to = $to; changed = $(if ($from -ne $to) { 'git pull' } else { 0 }); added = 0; kept = 0; backup = $null; git = $true }
 }
 
-# Ставит последний релиз поверх этой папки (в git-клоне — git pull).
+# Устанавливает последний релиз поверх этой папки (в git-клоне — git pull).
 function Install-LauncherUpdate([scriptblock]$Progress) {
     $say = { param($t) if ($Progress) { & $Progress $t } }
     if (Test-LauncherIsGit) { return Install-LauncherGitUpdate $Progress }
@@ -979,18 +1006,18 @@ function Install-LauncherUpdate([scriptblock]$Progress) {
     try {
         $zip = Join-Path $work $rel.zipName
         $sums = Join-Path $work 'SHA256SUMS.txt'
-        & $say "качаю $($rel.zipName)..."
+        & $say "загрузка $($rel.zipName)..."
         & $curl -L --fail -sS --retry 2 -o $zip $rel.zipUrl
-        if ($LASTEXITCODE -ne 0) { throw "не скачался $($rel.zipName) (curl $LASTEXITCODE)" }
+        if ($LASTEXITCODE -ne 0) { throw "не удалось скачать $($rel.zipName) (curl $LASTEXITCODE)" }
         & $curl -L --fail -sS --retry 2 -o $sums $rel.sumsUrl
-        if ($LASTEXITCODE -ne 0) { throw "не скачался SHA256SUMS.txt (curl $LASTEXITCODE)" }
+        if ($LASTEXITCODE -ne 0) { throw "не удалось скачать SHA256SUMS.txt (curl $LASTEXITCODE)" }
         $sumPattern = '^([0-9a-f]{64})\s+\*?' + [regex]::Escape($rel.zipName) + '$'
         $want = $null
         foreach ($line in [IO.File]::ReadAllLines($sums)) { if (-not $want -and $line.Trim() -match $sumPattern) { $want = $Matches[1] } }
         if (-not $want) { throw "в SHA256SUMS.txt нет суммы для $($rel.zipName)" }
         $have = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
-        if ($have -ne $want) { throw "SHA256 архива не совпал с SHA256SUMS.txt — архив не ставлю" }
-        & $say 'SHA256 сошёлся, распаковываю...'
+        if ($have -ne $want) { throw "SHA256 архива не совпадает с SHA256SUMS.txt — архив не установлен" }
+        & $say 'SHA256 совпадает, распаковка...'
 
         Add-Type -AssemblyName System.IO.Compression.FileSystem
         $unpacked = Join-Path $work 'x'
@@ -1036,8 +1063,8 @@ function Install-LauncherUpdate([scriptblock]$Progress) {
     }
 }
 
-# Блок лаунчера в user.js профиля браузера. Ключи, которые лаунчер ставил
-# раньше, а теперь не ставит (у личности убрали прокси), вычищаются и из
+# Блок лаунчера в user.js профиля браузера. Ключи, которые лаунчер задавал
+# раньше, а теперь не задаёт (у личности убрали прокси), удаляются и из
 # prefs.js — тогда Firefox берёт свои значения по умолчанию.
 $UserJsBegin = '// ==== camoufox-launcher: начало (пишет лаунчер при запуске, не править) ===='
 $UserJsEnd   = '// ==== camoufox-launcher: конец ===='
@@ -1341,8 +1368,8 @@ function Get-ProfileSummary([string]$Path) {
         Prefs    = $null
         Proxy    = $null
         ProxyText = 'нет'
-        ProxyRef = $null          # прокси через учётку (proxy-session.ps1)
-        ProxyRefError = $null     # учётка не нашлась или шаблон не собирается
+        ProxyRef = $null          # прокси через учётную запись (proxy-session.ps1)
+        ProxyRefError = $null     # учётная запись не найдена или шаблон не собирается
         ProxyPin = $null
         ProxyCheck = $null
         BrowserCheck = $null      # проверка браузером (Test-IdentityBrowser): ok, date, ip, error
@@ -1377,7 +1404,7 @@ function Get-ProfileSummary([string]$Path) {
         }
         if ($document.Contains('proxy') -and $null -ne $document['proxy']) {
             if (Test-ProxyRefValue $document['proxy']) {
-                # Учётка и шаблон живут в presets\proxy-accounts.json: их ошибка —
+                # Учётная запись и шаблон хранятся в presets\proxy-accounts.json: их ошибка —
                 # предупреждение (личность остаётся правимой), запуск всё равно
                 # не пройдёт проверку сеанса.
                 $summary.ProxyRef = ConvertTo-ProxyRef $document['proxy']
@@ -1399,7 +1426,7 @@ function Get-ProfileSummary([string]$Path) {
         $summary.Switches = $switchRead.Values
         $config = $merged.Config
         $prefs  = $merged.Prefs
-        # UA — с версией движка (файл не меняется, меняется то, что уйдёт в браузер).
+        # UA — с версией движка (файл не меняется, меняется то, что передаётся браузеру).
         $summary.UaFrom = Update-ConfigBrowserVersion $config
         $summary.Config = $config
         $summary.Readable = $true
@@ -1439,7 +1466,7 @@ function Get-ProfileSummary([string]$Path) {
             $gaps = @(foreach ($key in $required[$group]) {
                 $v = $config[$key]
                 $present = switch ($group) {
-                    # Без UA и platform браузер отдаёт свои настоящие значения —
+                    # Без UA и platform браузер сообщает свои настоящие значения —
                     # это полная группа. Неполна только частичная подмена.
                     'navigator'   { ($v -is [string] -and ![string]::IsNullOrWhiteSpace($v)) -or
                                     (!$config['navigator.userAgent'] -and !$config['navigator.platform']) }
@@ -1478,17 +1505,17 @@ function Get-ProfileSummary([string]$Path) {
 
         $problems = Get-ProfileProblems $config $prefs $Properties
         if ($summary.Proxy -and -not $summary.ProxyRef -and -not $config['webrtc:ipv4'] -and -not $config['webrtc:ipv6']) {
-            $problems.Warnings = @($problems.Warnings) + 'прокси есть, а webrtc:ipv4 нет: WebRTC покажет не адрес выхода прокси. «Проверить прокси» впишет его'
+            $problems.Warnings = @($problems.Warnings) + 'прокси есть, а webrtc:ipv4 нет: WebRTC покажет не адрес выхода прокси. «Проверить прокси» → «Применить к личности» задаст его'
         }
         if (($summary.Proxy -or $summary.ProxyRef) -and -not $summary.BrowserDataDir) {
             $problems.Errors = @($problems.Errors) + 'прокси работает только с browserProfile.mode = isolated (своя папка профиля)'
         }
         if ($summary.ProxyRefError) { $problems.Warnings = @($problems.Warnings) + "прокси: $($summary.ProxyRefError)" }
         if ($summary.ProxyPin -and -not $summary.ProxyRef) {
-            $problems.Warnings = @($problems.Warnings) + 'proxyPin работает только с прокси через учётку (@учётка): сейчас не проверяется'
+            $problems.Warnings = @($problems.Warnings) + 'proxyPin работает только с прокси через учётную запись (@имя_записи): сейчас не проверяется'
         }
         if ($summary.ProxyRef -and $summary.ProxyPin -and $summary.ProxyPin.TimeZone -and $config['timezone'] -and $config['timezone'] -ne $summary.ProxyPin.TimeZone) {
-            $problems.Warnings = @($problems.Warnings) + "пояс личности $($config['timezone']), а привязка прокси $($summary.ProxyPin.TimeZone): «Проверить прокси» → «Вписать в личность»"
+            $problems.Warnings = @($problems.Warnings) + "пояс личности $($config['timezone']), а привязка прокси $($summary.ProxyPin.TimeZone): «Проверить прокси» → «Применить к личности»"
         }
         if ($switchRead.Errors.Count) { $problems.Errors = @($problems.Errors) + $switchRead.Errors }
         if ($switchRead.Warnings.Count) { $problems.Warnings = @($problems.Warnings) + $switchRead.Warnings }
@@ -1508,6 +1535,8 @@ function Get-ProfileSummary([string]$Path) {
                 $problems.Warnings[-1] += '. В VM разрешение меняется вместе с окном VirtualBox: сначала зафиксируйте его (полный экран или «Вид» → снять «Автоподстройку размера экрана гостевой ОС»), потом подгоняйте личность'
             }
         }
+        $gpuNote = Get-RenderMismatchNote $renderer $summary.Generated $prefs
+        if ($gpuNote) { $problems.Warnings = @($problems.Warnings) + $gpuNote }
         $summary.Errors    = $problems.Errors
         $summary.Findings  = $problems.Findings
         $summary.Warnings  = $problems.Warnings
@@ -1567,12 +1596,12 @@ function Set-LastProfile([string]$Name) {
     try { [IO.File]::WriteAllText($LastPath, $Name, (New-Object System.Text.UTF8Encoding($false))) } catch { }
 }
 
-# ---- генерация профилей: клон = личность из базы + железо из пресета ----
+# ---- генерация профилей: клон = личность из базы + оборудование из пресета ----
 
-# Пресеты железа: fingerprint-presets.json — как в репозитории Camoufox, не правим;
+# Пресеты оборудования: fingerprint-presets.json — как в репозитории Camoufox, не правим;
 # my-presets.json — свои пресеты и список исключённых из случайного выбора:
 #   { "excluded": ["<id>", ...], "presets": { "windows": [ { "label": "...", "navigator": {...}, ... } ] } }
-# id пресета — первые 8 знаков SHA-1 от его железа (navigator, screen, webgl, speechVoices),
+# id пресета — первые 8 знаков SHA-1 от его оборудования (navigator, screen, webgl, speechVoices),
 # поэтому он не меняется при обновлении файла Camoufox, если сам пресет не менялся.
 $PresetOsKeys = @('windows', 'macos', 'linux')
 $GpuVendorNames = [ordered]@{
@@ -1897,7 +1926,7 @@ function Format-PresetText($Preset) {
     return (Format-JsonText ($ordered | ConvertTo-Json -Depth 20 -Compress)) + "`n"
 }
 
-# Железо личности как пресет: экран, ядра, касания, WebGL-строки, голоса.
+# Оборудование личности как пресет: экран, ядра, касания, WebGL-строки, голоса.
 function New-PresetFromIdentity([string]$Name) {
     $path = Get-IdentityPath $Name
     $document = Read-ProfileDocument $path
@@ -2044,7 +2073,7 @@ function Set-ConfigScreen($Config, $Display) {
     $Config['screen.height'] = $Display.Height
     $Config['screen.availWidth'] = $Display.AvailWidth
     $Config['screen.availHeight'] = $Display.AvailHeight
-    # Сдвиг рабочей области — тоже настоящий: генератор иногда рисует экран вторым
+    # Сдвиг рабочей области — тоже настоящий: генератор иногда выдаёт экран вторым
     # монитором (availLeft = 1920) при окне в screenX = 0, так не бывает.
     if ($Config.Contains('screen.availLeft')) { $Config['screen.availLeft'] = $Display.AvailLeft }
     if ($Config.Contains('screen.availTop')) { $Config['screen.availTop'] = $Display.AvailTop }
@@ -2104,7 +2133,7 @@ function ConvertFrom-Preset($Preset, [string]$OsKey, $Warnings) {
     $config = [System.Collections.Specialized.OrderedDictionary]::new([System.StringComparer]::Ordinal)
     $nav = $Preset.navigator
     # Windows — ОС хоста: UA, platform, oscpu и appVersion не подменяем, Camoufox
-    # отдаёт настоящие значения своей сборки и они всегда совпадают с движком.
+    # сообщает настоящие значения своей сборки и они всегда совпадают с движком.
     # Подмена нужна только для чужой ОС (macOS/Linux на Windows-хосте).
     if ($OsKey -ne 'windows') {
         $ua = [string]$nav.userAgent
@@ -2113,7 +2142,7 @@ function ConvertFrom-Preset($Preset, [string]$OsKey, $Warnings) {
             $ua = $ua -replace 'Firefox/\d+\.0', "Firefox/$major.0"
             $ua = $ua -replace 'rv:\d+\.0', "rv:$major.0"
         } elseif ($Warnings) {
-            $Warnings.Add('version.json/application.ini не найдены: оставляю версию Firefox из пресета')
+            $Warnings.Add('version.json/application.ini не найдены: используется версия Firefox из пресета')
         }
         $config['navigator.userAgent'] = $ua
         if ($nav.platform) { $config['navigator.platform'] = [string]$nav.platform }
@@ -2168,18 +2197,18 @@ function New-CloneResult([string]$Name, $Errors, $Warnings, $OsKey, [string]$Pre
 }
 
 # Собирает новую личность, ничего не записывая (для предпросмотра и New-CloneProfile).
-#   -Filter   @{ Cores; Screen; Gpu } — из каких пресетов тянуть жребий (Test-PresetFilter)
-#   -PresetId конкретный пресет вместо жребия (можно и исключённый)
+#   -Filter   @{ Cores; Screen; Gpu } — из каких пресетов выбирать случайно (Test-PresetFilter)
+#   -PresetId конкретный пресет вместо случайного выбора (можно и исключённый)
 #   -NoGpu    не брать WebGL-строки из пресета: у личности остаются WebGL базы или настоящий GPU
 #   -NewName  если задан, проверяется, что такой личности нет (или -Force)
-# Итог: Errors, Warnings, OsKey, Document, Item (пресет из каталога), Pool (сколько было в жребии), Problems.
+# Итог: Errors, Warnings, OsKey, Document, Item (пресет из каталога), Pool (сколько участвовало в выборе), Problems.
 function New-CloneDocument {
     param([string]$FromName, [string]$OsOverride, [int]$Seed, $Filter, [string]$PresetId, [switch]$NoGpu,
           [switch]$PresetScreen, [string]$NewName, [switch]$Force)
     $warnings = [System.Collections.Generic.List[string]]::new()
     $r = [pscustomobject]@{ Errors = @(); Warnings = $warnings; OsKey = $null; Document = $null; Item = $null; Pool = 0; Problems = $null; Display = $null }
 
-    # Без базы (первая личность, генератора нет) — пустая личность: железо из
+    # Без базы (первая личность, генератора нет) — пустая личность: оборудование из
     # пресета, языки и пояс настоящие с этой машины.
     if ($FromName -and !(Test-ProfileName $FromName)) { $r.Errors = @("недопустимое имя базы: '$FromName'"); return $r }
     if ($NewName) {
@@ -2251,7 +2280,7 @@ function New-CloneDocument {
     if (-not $FromName) {
         $warnings.Add('без базы: языки, часовой пояс и регион будут настоящие с этой машины')
     } elseif (@($base['config'].Keys).Count -eq 0) {
-        $warnings.Add("база '$FromName' без личности: генерирую только железо")
+        $warnings.Add("база '$FromName' без личности: генерируется только оборудование")
     }
 
     $newConfig = ConvertTo-DeepHashtable $base['config']
@@ -2282,7 +2311,7 @@ function New-CloneDocument {
         }
         $newConfig[$key] = $presetConfig[$key]
     }
-    # Экран — монитор этой машины, пресет даёт остальное железо (-PresetScreen — экран пресета).
+    # Экран — монитор этой машины, пресет даёт остальное оборудование (-PresetScreen — экран пресета).
     if (-not $PresetScreen) {
         $display = Get-DisplayScreen
         if ($display) { Set-ConfigScreen $newConfig $display; $r.Display = $display }
@@ -2476,7 +2505,7 @@ function Get-AddonSignatureProblems([string]$Dir) {
 }
 
 # Правки Camoufox в подписанных расширениях своего релиза. Сам Camoufox грузит
-# их без проверки подписи, а мы ставим их в профиль, где подпись обязательна.
+# их без проверки подписи, а лаунчер устанавливает их в профиль, где подпись обязательна.
 $KnownAddonEdits = @(
     # 159.0-beta.43, uBlock Origin 1.75.4: автообновление списков фильтров
     # выключено прямо в коде. У нас его выключает политика (3rdparty в
@@ -2486,7 +2515,7 @@ $KnownAddonEdits = @(
 
 # Откатывает известные правки Camoufox, если после отката файл совпадает с
 # подписью (иначе файл не трогается). Итог: Fixed — что откачено, Problems —
-# что не сходится и после этого (пусто — расширение можно ставить).
+# что не сходится и после этого (пусто — расширение можно устанавливать).
 function Repair-AddonSignature([string]$Dir) {
     $problems = @(Get-AddonSignatureProblems $Dir)
     $fixed = @()
@@ -2509,8 +2538,8 @@ function Repair-AddonSignature([string]$Dir) {
     return [pscustomobject]@{ Fixed = $fixed; Problems = $problems }
 }
 
-# Расширения из addons\<папка>\ (распакованные, подписанные) кладутся в профиль
-# браузера как extensions\<id>.xpi: Firefox ставит их сам и держит установленными,
+# Расширения из addons\<папка>\ (распакованные, подписанные) копируются в профиль
+# браузера как extensions\<id>.xpi: Firefox устанавливает их сам и сохраняет установленными,
 # настройки расширения сохраняются. XPI пересобирается, если версия в addons\ другая.
 # Отметка о версии — в launcher-addons\ профиля, не в extensions\: файл без .xpi
 # Firefox там читает как ссылку на расширение и стирает.
@@ -2527,7 +2556,7 @@ function Install-ProfileAddons([string]$ProfileDir, [string[]]$Disabled = @()) {
         try { $manifest = Get-Content $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { Warn "addons\$($addon.Name): manifest.json не читается"; continue }
         $id = $manifest.browser_specific_settings.gecko.id
         if (-not $id) { $id = $manifest.applications.gecko.id }
-        if (-not $id) { Warn "addons\$($addon.Name): нет gecko id в manifest.json, пропускаю"; continue }
+        if (-not $id) { Warn "addons\$($addon.Name): нет gecko id в manifest.json, расширение пропущено"; continue }
         $xpi = Join-Path $extDir "$id.xpi"
         $oldStamp = "$xpi.version"
         if (Test-Path -LiteralPath $oldStamp) { Remove-Item -LiteralPath $oldStamp -Force }
@@ -2538,11 +2567,11 @@ function Install-ProfileAddons([string]$ProfileDir, [string[]]$Disabled = @()) {
         }
         if ((Test-Path $xpi) -and (Test-Path $stamp) -and ((Get-Content $stamp -Raw).Trim() -eq [string]$manifest.version)) { continue }
         # Неподписанное или испорченное расширение Firefox удалит из профиля: не
-        # ставим его поверх рабочего, оставляем то, что уже стоит.
+        # не устанавливается поверх рабочего, остаётся уже установленный.
         $check = Repair-AddonSignature $addon.FullName
-        foreach ($f in $check.Fixed) { Warn "addons\$($addon.Name): вернул подписанный $f (Camoufox правит его в своём релизе, Firefox такое удаляет)" }
+        foreach ($f in $check.Fixed) { Warn "addons\$($addon.Name): восстановлен подписанный $f (Camoufox изменяет его в своём релизе, Firefox удаляет такие расширения)" }
         if ($check.Problems.Count) {
-            Warn ("addons\$($addon.Name): подпись не сходится ({0}) — Firefox удалит такое расширение, не ставлю" -f ((@($check.Problems) | Select-Object -First 3) -join '; '))
+            Warn ("addons\$($addon.Name): подпись не сходится ({0}) — Firefox удалит такое расширение, не установлено" -f ((@($check.Problems) | Select-Object -First 3) -join '; '))
             continue
         }
         [void][IO.Directory]::CreateDirectory($extDir)
@@ -2630,7 +2659,7 @@ function Get-OverridesHash {
 # $null — всё в порядке.
 function Get-EngineProblem {
     if (-not $ExePath -or -not (Test-Path -LiteralPath $ExePath -PathType Leaf)) {
-        return 'движок не найден: поставьте его install-engine.cmd'
+        return 'движок не найден: установите его через install-engine.cmd'
     }
     $stamp = Join-Path (Split-Path $ExePath) 'engine-overrides.stamp'
     if (-not (Test-Path -LiteralPath $stamp)) { return 'на движок не наложены наши правки: install-engine.cmd -Apply' }
@@ -2642,8 +2671,8 @@ function Get-EngineProblem {
 }
 
 # Итоговый конфиг личности для запуска. JSON собирается, только если ошибок нет.
-# $ProxySession — проверенный сеанс прокси через учётку (Resolve-IdentityProxySession
-# или Get-IdentityProxySession): его логин уходит в расширение, его IP — в WebRTC.
+# $ProxySession — проверенный сеанс прокси через учётную запись (Resolve-IdentityProxySession
+# или Get-IdentityProxySession): его логин передаётся в расширение, его IP — в WebRTC.
 # Accept-Language так, как его строит современный Firefox из intl.accept_languages:
 # первый язык без веса, дальше 0.9, 0.8, ... и не ниже 0.1. Замерено на обычном
 # Firefox 161 (en-US,en -> en-US,en;q=0.9; 12 языков -> ...;q=0.1,q=0.1,q=0.1),
@@ -2668,7 +2697,7 @@ function Get-LaunchPlan([string]$Path, $ProxySession) {
         if ($ProxySession -and $summary.ProxyRef) {
             $plan.ProxySession = $ProxySession
             $summary.Proxy = $ProxySession.Spec
-            # WebRTC отдаёт адрес этого захода, а не прошлой проверки.
+            # WebRTC сообщает адрес этого подключения, а не прошлой проверки.
             $summary.Config[$(if ($ProxySession.IPv6) { 'webrtc:ipv6' } else { 'webrtc:ipv4' })] = $ProxySession.Ip
         }
         $sw = $summary.Switches
@@ -2680,7 +2709,7 @@ function Get-LaunchPlan([string]$Path, $ProxySession) {
         # логин прокси — через своё расширение, путь к нему — в config.addons.
         $plan.UserPrefs = Get-ProxyPrefs $summary.Proxy
         # Переключатели — в тот же блок: выключенный переключатель лаунчер
-        # из user.js и prefs.js вычищает, браузер возвращается к своему значению.
+        # из user.js и prefs.js удаляется, браузер возвращается к своему значению.
         if ($sw['noWebRtc']) { $plan.UserPrefs['media.peerconnection.enabled'] = $false }
         $plan.UserPrefs['browser.startup.page'] = $(if ($sw['restoreSession']) { 3 } else { 0 })
         if ($sw['saveTraffic']) { foreach ($k in $SaveTrafficPrefs.Keys) { $plan.UserPrefs[$k] = $SaveTrafficPrefs[$k] } }
@@ -2692,8 +2721,8 @@ function Get-LaunchPlan([string]$Path, $ProxySession) {
             $plan.UserPrefs['permissions.default.geo'] = 2
             foreach ($k in @($summary.Config.Keys)) { if ($k -like 'geolocation:*') { $summary.Config.Remove($k) } }
         }
-        # Заглушка canvas camoucore: без переключателя canvasNoise убираю её цели из
-        # overrides. Пишу в user.js явно (пусто — значение Firefox по умолчанию):
+        # Шум canvas camoucore: без переключателя canvasNoise его цели убираются из
+        # overrides. Значение записывается в user.js явно (пусто — значение Firefox по умолчанию):
         # старое значение могло остаться в prefs.js профиля.
         $fppKey = 'privacy.baselineFingerprintingProtection.overrides'
         if (-not $sw['canvasNoise'] -and $summary.Prefs.Contains($fppKey)) {
@@ -2722,7 +2751,7 @@ function Get-LaunchPlan([string]$Path, $ProxySession) {
     return $plan
 }
 
-# Firefox держит parent.lock открытым всё время работы и удаляет его при закрытии.
+# Firefox удерживает parent.lock открытым всё время работы и удаляет его при закрытии.
 function Test-BrowserProfileInUse([string]$Directory) {
     if (-not $Directory) { return $false }
     $lock = Join-Path $Directory 'parent.lock'
@@ -2739,7 +2768,7 @@ function Test-BrowserProfileInUse([string]$Directory) {
 function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs, [switch]$NoLast) {
     $summary = $Plan.Summary
     if ($summary.Errors.Count) { throw ("профиль '{0}': {1}" -f $Plan.Name, ($summary.Errors -join "`n")) }
-    if (-not (Test-Path $ExePath)) { throw "camoufox.exe не найден: $ExePath (поставьте движок install-engine.cmd или укажите путь через -Exe)" }
+    if (-not (Test-Path $ExePath)) { throw "camoufox.exe не найден: $ExePath (установите движок через install-engine.cmd или укажите путь через -Exe)" }
     $exe = (Resolve-Path $ExePath).Path
     # Профиль уже открыт (ярлык или командная строка по запущенной личности):
     # Firefox с -no-remote ответил бы окном «уже запущен», а лаунчер до этого
@@ -2749,9 +2778,9 @@ function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs, [switch]$NoLast) {
     }
     # Без проверенного сеанса логин собран бы с прошлой меткой, а WebRTC отдал бы старый IP.
     if ($summary.ProxyRef -and -not $Plan.ProxySession) {
-        throw "личность '$($Plan.Name)' с прокси через учётку запускается только после проверки IP (Resolve-IdentityProxySession)"
+        throw "личность '$($Plan.Name)' с прокси через учётную запись запускается только после проверки IP (Resolve-IdentityProxySession)"
     }
-    # Браузеру — живой адрес шлюза, тот же, через который прошла проверка
+    # Браузеру — рабочий адрес шлюза, тот же, через который прошла проверка
     # (Get-ProxyGatewayHost): сам Firefox из нескольких адресов берёт один.
     if ($summary.Proxy -and $Plan.UserPrefs) {
         $gw = Get-ProxyGatewayHost $summary.Proxy
@@ -2832,7 +2861,7 @@ function Save-IdentityText([string]$Name, [string]$Text) {
     return [pscustomobject]@{ Saved = $true; Summary = (Get-ProfileSummary $path) }
 }
 
-# Где лежит профиль браузера личности. Owned = каталог назван по имени личности
+# Где находится профиль браузера личности. Owned = каталог назван по имени личности
 # (нет явного directoryName), поэтому едет вместе с ней при переименовании.
 # Файл с ошибками считается привязанным к Profiles\<имя>, как по умолчанию.
 function Get-IdentityBrowserDir([string]$Name) {
@@ -2956,7 +2985,7 @@ function Resolve-FolderName($Index, [string]$Name) {
     return $Name
 }
 
-# Кладёт личности в папку (папки нет — появится); пустое имя — в корень, без папки.
+# Помещает личности в папку (папки нет — появится); пустое имя — в корень, без папки.
 function Set-IdentityFolder([string[]]$Names, [string]$Folder) {
     $index = Read-FolderIndex
     $folder = Resolve-FolderName $index (ConvertTo-FolderName $Folder)
@@ -2979,7 +3008,7 @@ function New-IdentityFolder([string]$Name) {
     return $folder
 }
 
-# Удаляет папку; её личности уходят в корень (сами не удаляются). Итог — сколько их было.
+# Удаляет папку; её личности переносятся в корень (сами не удаляются). Итог — сколько их было.
 function Remove-IdentityFolder([string]$Name) {
     $index = Read-FolderIndex
     if (-not $index.Folders.Contains($Name)) { throw "папки «$Name» нет" }
@@ -3162,7 +3191,7 @@ function New-WindowShortcut([string]$Path) {
 
 # Приводит ярлыки лаунчера к текущему виду: через Camoufox.exe, если он есть
 # (иначе обратно на .cmd), и с иконкой по умолчанию. Старые ярлыки брали
-# иконку из camoufox.exe движка, а она пропадала при его переносе.
+# иконку из camoufox.exe движка, а она терялась при его переносе.
 function Update-Shortcuts {
     $shell = New-Object -ComObject WScript.Shell
     $fixed = 0
@@ -3260,7 +3289,7 @@ function Remove-Identity([string]$Name) {
 
     $trash = Join-Path $TrashRoot ((Get-Date).ToString('yyyy-MM-dd HHmmss') + ' ' + $Name)
     [void][IO.Directory]::CreateDirectory($trash)
-    # Сначала профиль браузера: его чаще держит открытым кто-то ещё (антивирус,
+    # Сначала профиль браузера: его чаще удерживает открытым другой процесс (антивирус,
     # индексатор). Если не вышло, личность остаётся на месте.
     $profileMoved = $false
     if ($browser.Owned -and $browser.Path -and (Test-Path -LiteralPath $browser.Path)) {
@@ -3282,10 +3311,10 @@ function Remove-Identity([string]$Name) {
     return [pscustomobject]@{ Trash = $trash; ProfileMoved = $profileMoved; Shortcuts = $shortcuts }
 }
 
-# Ротируемые прокси через учётки поставщиков: шаблон логина, метка сеанса,
+# Ротируемые прокси через учётные записи поставщиков: шаблон логина, метка сеанса,
 # привязка, журнал IP, проверка перед запуском.
 . (Join-Path $PSScriptRoot 'proxy-session.ps1')
-# Встроенные поставщики, учётки без ручного JSON, строки для копирования, пачка личностей.
+# Встроенные поставщики, учётные записи без ручного JSON, строки для копирования, пакет личностей.
 . (Join-Path $PSScriptRoot 'proxy-providers.ps1')
 # Поля личности для правки без JSON: подписи, подсказки, запись значения, проверки связанных полей.
 . (Join-Path $PSScriptRoot 'identity-fields.ps1')

@@ -15,10 +15,10 @@
     ярлык на рабочем столе, удалить (в %LOCALAPPDATA%\Camoufox\Trash).
     «Новая личность» — «По прокси (camoucore)»: гибридный генератор через
     camoucore_bridge.py; «Из пресета» — как -Generate: база, ОС, фильтры
-    пресетов, seed, предпросмотр. «Пресеты железа» — список, исключение из
-    жребия, свои пресеты (presets\my-presets.json). «Движок» — версии, архив
+    пресетов, seed, предпросмотр. «Пресеты оборудования» — список, исключение из
+    случайного выбора, свои пресеты (presets\my-presets.json). «Движок» — версии, архив
     релизов, загрузка, генератор. Карточка «Прокси» в обзоре личности: задать,
-    проверить, вписать пояс/гео/WebRTC; для прокси через учётку — сеанс,
+    проверить, применить пояс/гео/WebRTC к личности; для прокси через учётную запись — сеанс,
     привязка, «Сменить IP», журнал IP, а запуск идёт после фоновой проверки IP.
     Долгое — фоновые задачи camoufox-task.ps1.
 
@@ -26,7 +26,7 @@
       -Exe <путь>          движок, как у launch-camoufox.ps1
       -Select <имя>        какую личность выбрать при открытии (иначе последняя запущенная)
       -Page <раздел>       открыть раздел: identities, generate, presets, validate, proxy, engine
-      -GenMode <режим>     режим «Новой личности»: camou, preset (по умолчанию camou, если генератор стоит)
+      -GenMode <режим>     режим «Новой личности»: camou, preset (по умолчанию camou, если генератор установлен)
       -Tab <0..4>          вкладка карточки: Обзор, Настройки, Проверка, JSON, Итоговый конфиг
       -Screenshot <png>    самопроверка: снимок окна в PNG и выход
 #>
@@ -72,7 +72,7 @@ $script:Favorites  = @()
 $script:Folders    = [ordered]@{}   # имя личности -> папка (identities\.folders)
 $script:FolderList = @()            # все папки, и пустые тоже
 $script:FolderCollapsed = @{}       # свёрнутые папки списка (помнятся в identities\.folders)
-$script:ActiveFolder = ''           # папка, выбранная в списке: туда ложатся новая личность и пачка
+$script:ActiveFolder = ''           # папка, выбранная в списке: в неё помещаются новая личность и пакет личностей
 $script:PageName = 'identities'     # открытый раздел окна
 $script:DragStart = $null           # перетаскивание личностей в папку: откуда начали
 $script:DragItem = $null
@@ -182,7 +182,7 @@ function New-Card([string]$Title, $Rows, [string]$Tone = '') {
     return $border
 }
 
-# Две колонки карточек разной высоты; карточка уходит в более короткую колонку.
+# Две колонки карточек разной высоты; карточка помещается в более короткую колонку.
 function New-CardColumns($Cards) {
     $grid = New-Object System.Windows.Controls.Grid
     foreach ($i in 0..2) {
@@ -425,7 +425,7 @@ function Show-Selected {
     $ui = $script:Ui
     $item = $ui.IdList.SelectedItem
     if ($item -and $item.IsPlaceholder) { $item = @($ui.IdList.SelectedItems | Where-Object { -not $_.IsPlaceholder } | Select-Object -First 1)[0] }
-    # Выбрали другую личность — её папка становится папкой для новой личности и пачки.
+    # Выбрали другую личность — её папка становится папкой для новой личности и пакета.
     if ($item -and $item.Name -cne $script:LastShownName) { $script:ActiveFolder = [string]$item.Folder; $script:LastShownName = $item.Name }
     $script:Rendered = @{}
     if (-not $item) {
@@ -433,7 +433,7 @@ function Show-Selected {
         $ui.DetailsPane.Visibility = 'Collapsed'
         $ui.EmptyText.Visibility = 'Visible'
         $ui.EmptyText.Text = if (@($script:Summaries).Count) { 'Ничего не найдено.' }
-                             else { "В папке identities\ нет личностей (*.json).`nНовую личность из пресета делает раздел «Новая личность», но ему нужна база." }
+                             else { "В папке identities\ нет личностей (*.json).`nНовую личность создаёт раздел «Новая личность»: по прокси (нужен генератор) или из пресета." }
         return
     }
     $s = $item.Summary
@@ -452,7 +452,7 @@ function Show-Selected {
     $favorite = $script:Favorites -ccontains $s.Name
     $ui.BtnFavoriteGlyph.Text = if ($favorite) { [string][char]0xE735 } else { [string][char]0xE734 }
     $ui.BtnFavoriteGlyph.Foreground = Get-Brush $(if ($favorite) { 'WarnBrush' } else { 'DimBrush' })
-    $ui.BtnFavorite.ToolTip = if ($favorite) { 'Убрать из избранного' } else { 'В избранное: такие личности стоят в списке первыми' }
+    $ui.BtnFavorite.ToolTip = if ($favorite) { 'Убрать из избранного' } else { 'В избранное: такие личности показываются в списке первыми' }
 
     if ($s.Errors.Count) {
         $ui.BtnLaunch.IsEnabled = $false
@@ -566,11 +566,11 @@ function Show-Overview($s) {
         $hardware += New-Text "Монитор этой машины — $($display.Text): экран личности с ним не совпадает." 'WarnBrush' 12.5
         $fit = New-Button "Экран по монитору" ([string][char]0xE7F4) { param($n) Set-IdentityScreenUi $n } $s.Name
         $fit.HorizontalAlignment = 'Left'; $fit.Margin = '0,6,0,0'
-        $fit.ToolTip = 'Экран и рабочая область — как у монитора, окно ужимается под них; остальное железо не меняется'
+        $fit.ToolTip = 'Экран и рабочая область — как у монитора, окно ужимается под них; остальные параметры оборудования не меняются'
         $hardware += $fit
         $hardwareTone = 'warn'
     }
-    $cards += New-Card 'Экран и железо' $hardware $hardwareTone
+    $cards += New-Card 'Экран и оборудование' $hardware $hardwareTone
 
     $language = @()
     $language += @{ K = 'Языки'; V = $s.LangList }
@@ -840,7 +840,7 @@ function Save-Editor([switch]$NoReload) {
 function Undo-Editor {
     $inputErrors = $script:Set -and $script:Set.InputErrors.Count
     if (-not (Test-EditorDirty) -and -not $inputErrors) { return }
-    $answer = Show-Dialog -Title "Отменить правку «$($script:EditorName)»?" -Message 'Личность вернётся к версии из файла (и поля, и JSON), несохранённые изменения пропадут.' -Buttons @('Отменить правку', 'Оставить')
+    $answer = Show-Dialog -Title "Отменить правку «$($script:EditorName)»?" -Message 'Личность вернётся к версии из файла (и поля, и JSON), несохранённые изменения будут потеряны.' -Buttons @('Отменить правку', 'Оставить')
     if ($answer.Index -ne 0) { return }
     $disk = Read-IdentityText $script:EditorName
     $script:Set = $null
@@ -877,7 +877,7 @@ function Restore-EditorSelection {
 }
 
 # Перед уходом с несохранённой правки: сохранить, выбросить или остаться.
-# Итог — в $script:LeaveOk: $true — можно уходить.
+# Итог — в $script:LeaveOk: $true — можно перейти к другой личности.
 function Confirm-LeaveEditor {
     $script:LeaveOk = $true
     if (-not (Test-EditorDirty)) { return }
@@ -914,7 +914,7 @@ function Show-Merged($s) {
     $plan = Get-LaunchPlan (Get-IdentityPath $s.Name)
     $chunks = [math]::Ceiling($plan.ConfigJson.Length / $ChunkSize)
     $profileArgs = if ($plan.Summary.BrowserProfileArgs.Count) { $plan.Summary.BrowserProfileArgs -join ' ' } else { '—' }
-    $ui.MergedInfo.Text = ("То, что уйдёт в браузер (как -DryRun). config: {0} ключей, {1} символов → CAMOU_CONFIG_1..{2} · prefs: {3} · аргументы: {4}" -f
+    $ui.MergedInfo.Text = ("Что будет передано браузеру (как -DryRun). config: {0} ключей, {1} символов → CAMOU_CONFIG_1..{2} · prefs: {3} · аргументы: {4}" -f
         $plan.Config.Count, $plan.ConfigJson.Length, $chunks, $plan.Prefs.Count, $profileArgs)
     $prefsJson = $plan.Prefs | ConvertTo-Json -Depth 100 -Compress
     $ui.MergedText.Text = Format-JsonText ('{"config":' + $plan.ConfigJson + ',"prefs":' + $prefsJson + '}')
@@ -927,7 +927,7 @@ function Show-Merged($s) {
 # меняет общий несохранённый текст редактора (JsonText): «Сохранить», «Отменить» и
 # вопрос при уходе с несохранённой правки — общие. Файл пишется только по
 # «Сохранить» (Save-IdentityText с проверкой Get-ProfileSummary). Пока печатают,
-# значение ждёт 0,4 с в $script:SetPending, потом уходит в текст.
+# значение ждёт 0,4 с в $script:SetPending, потом записывается в текст.
 
 $script:Set = $null
 $script:SetPending = [ordered]@{}
@@ -1006,7 +1006,7 @@ function Build-Settings([string]$Name, [string]$Text) {
         $hint = if ($IdentityServiceKeys.Contains($k)) { 'Ведёт лаунчер сам (прокси, проверки, генерация). Только просмотр: менять — в карточке прокси или на вкладке JSON.' } else { 'Этот блок лаунчер не знает и не трогает: при сохранении он останется как есть.' }
         $serviceRows += New-SettingsRow @{ S = '_top'; K = $k; T = 'view'; L = $title; H = $hint; Top = $true }
     }
-    if ($prefRows.Count) { Add-SettingsGroup 'prefs' "Настройки Firefox (prefs) · $($prefRows.Count)" $prefRows -Note 'Уходят в user.js профиля при каждом запуске. Значение — строка, целое число или да/нет; пусто — убрать pref из личности.' }
+    if ($prefRows.Count) { Add-SettingsGroup 'prefs' "Настройки Firefox (prefs) · $($prefRows.Count)" $prefRows -Note 'Записываются в user.js профиля при каждом запуске. Значение — строка, целое число или да/нет; пусто — убрать pref из личности.' }
     if ($configRows.Count) { Add-SettingsGroup 'other' "Прочие ключи Camoufox · $($configRows.Count)" $configRows -Note 'Ключи config без своей подписи. Тип — по схеме движка (во всплывающей подсказке у имени); таблицы и списки — только просмотр.' }
     if ($serviceRows.Count) { Add-SettingsGroup 'service' 'Служебное' $serviceRows -Note 'Ведёт лаунчер сам (прокси, проверки, генерация): только просмотр. Менять — в карточке «Прокси» или на вкладке JSON. Блоки, которых лаунчер не знает, при сохранении остаются как есть.' }
     Update-SettingsMarks
@@ -1058,12 +1058,12 @@ function Add-SettingsGroup([string]$Id, [string]$Title, $Rows, $Actions, [string
 function Add-SettingsProxyGroup {
     $s = $script:Current
     if (-not $s) { return }
-    $text = if ($s.ProxyRef) { "через учётку: $($s.ProxyText)" } elseif ($s.Proxy) { $s.ProxyText } else { 'нет: браузер ходит напрямую (или через VPN машины)' }
+    $text = if ($s.ProxyRef) { "через учётную запись: $($s.ProxyText)" } elseif ($s.Proxy) { $s.ProxyText } else { 'нет: браузер подключается напрямую (или через VPN машины)' }
     $row = @{ Border = (New-Object System.Windows.Controls.Border); Field = @{ L = 'Прокси'; K = 'proxy'; H = '' }; Hay = "прокси proxy $text"; Group = 'proxy' }
     $row.Border.Padding = '8,4,8,4'
     $sp = New-Object System.Windows.Controls.StackPanel
     [void]$sp.Children.Add((New-Text $text 'TextBrush' 13))
-    [void]$sp.Children.Add((New-Text 'Прокси, учётка, привязка и проверки — в карточке «Прокси» на вкладке «Обзор»: там же «Проверить прокси» и «Вписать в личность» (пояс, гео, WebRTC).' 'DimBrush' 11.5))
+    [void]$sp.Children.Add((New-Text 'Прокси, учётная запись, привязка и проверки — в карточке «Прокси» на вкладке «Обзор»: там же «Проверить прокси» и «Применить к личности» (пояс, гео, WebRTC).' 'DimBrush' 11.5))
     $row.Border.Child = $sp
     $go = New-Button 'Карточка прокси' ([string][char]0xE774) { Open-ProxyCardUi } $null 'BtnGhost'
     Add-SettingsGroup 'proxy' 'Прокси' @($row) @($go)
@@ -1592,13 +1592,13 @@ function Start-CurrentIdentity {
         $script:Ui.Tabs.SelectedIndex = 2
         return
     }
-    # Прокси через учётку: сначала IP этого захода (метка сеанса, ASN, привязка,
+    # Прокси через учётную запись: сначала IP этого подключения (метка сеанса, ASN, привязка,
     # журнал) — в фоне, это секунды на попытку; запуск — по готовности.
     if ($plan.Summary.ProxyRef) {
         if (Test-TaskRunning "proxy:$name") { Set-Status "Для «$name» уже идёт проверка прокси" 'warn'; return }
         $script:ProxyResults.Remove($name)
         if (Start-BackgroundTask "proxy:$name" 'proxy-check' @{ name = $name } 'Complete-ProxyLaunch' $name) {
-            Set-Status "«$name»: подбираю IP через учётку $($plan.Summary.ProxyRef.Account)…"
+            Set-Status "«$name»: подбор IP через учётную запись $($plan.Summary.ProxyRef.Account)…"
             if ($script:Current -and $script:Current.Name -eq $name) { Show-Overview $script:Current }
         }
         return
@@ -1723,7 +1723,7 @@ function Update-DialogValidation {
 
 # ---- меню действий ----------------------------------------------------
 
-# $Argument уходит в $Action первым параметром (как у New-Button).
+# $Argument передаётся в $Action первым параметром (как у New-Button).
 function New-MenuItem([string]$Header, [int]$Glyph, [scriptblock]$Action, [string]$Gesture, [switch]$Danger, [bool]$Enabled = $true, $Argument) {
     $item = New-Object System.Windows.Controls.MenuItem
     $item.Style = $script:Window.FindResource('MenuItemDark')
@@ -1793,7 +1793,7 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
         (New-MenuItem $(if ($favorite) { 'Убрать из избранного' } else { 'В избранное' }) $(if ($favorite) { 0xE735 } else { 0xE734 }) { Switch-Favorite $script:Current.Name })
         (New-MenuItem 'Переименовать…' 0xE8AC { Rename-CurrentIdentity } 'F2')
         (New-MenuItem 'Новая личность на основе этой…' 0xE710 { Open-Generator $script:Current.Name '' '' } 'Ctrl+N' -Enabled:([bool]$s.Readable))
-        (New-MenuItem 'Железо в свои пресеты…' 0xE7F4 { Add-PresetFromIdentity $script:Current.Name } -Enabled:([bool]$s.Readable))
+        (New-MenuItem 'Сохранить оборудование как пресет…' 0xE7F4 { Add-PresetFromIdentity $script:Current.Name } -Enabled:([bool]$s.Readable))
         (New-MenuItem $(if ($hasShortcut) { 'Пересоздать ярлык на рабочем столе' } else { 'Ярлык на рабочем столе' }) 0xE71B { New-CurrentShortcut })
     )
     if ($hasShortcut) { $items += New-MenuItem 'Убрать ярлык с рабочего стола' 0xE894 { Remove-CurrentShortcut } }
@@ -1825,7 +1825,7 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
 # ---- папки ------------------------------------------------------------
 
 # Папка — группа в списке, не подкаталог (identities\.folders). Пустые папки живут,
-# пока их не удалят; свёрнутые помнятся между запусками окна. Личности кладутся в
+# пока их не удалят; свёрнутые помнятся между запусками окна. Личности помещаются в
 # папку перетаскиванием (и нескольких выделенных), меню «Переместить в папку».
 
 # После записи .folders: перечитать индекс и подпись, чтобы таймер не перечитывал всё.
@@ -1875,7 +1875,7 @@ function Test-NewFolderName([string]$Text) {
 # Новая папка; с -Names — сразу переложить в неё эти личности. Итог — имя или $null.
 function New-FolderUi([string[]]$Names) {
     $Names = @($Names | Where-Object { $_ })
-    $what = if ($Names.Count -eq 1) { " В неё переедет «$($Names[0])»." } elseif ($Names.Count) { " В неё переедут выбранные личности: $($Names.Count)." } else { ' Личности кладутся в неё перетаскиванием, через меню «Переместить в папку» или сразу при создании («Новая личность», «Пачка»).' }
+    $what = if ($Names.Count -eq 1) { " В неё будет перемещена «$($Names[0])»." } elseif ($Names.Count) { " В неё будут перемещены выбранные личности: $($Names.Count)." } else { ' Личности помещаются в неё перетаскиванием, через меню «Переместить в папку» или сразу при создании («Новая личность», «Пакет личностей»).' }
     $answer = Show-Dialog -Title 'Новая папка' -WithInput -InputText '' -Buttons @('Создать', 'Отмена') `
         -Message ("Папка — группа в списке личностей, а не каталог на диске: файлы личностей, профили браузера и ярлыки остаются на месте.$what") `
         -Validate { param($text) Test-NewFolderName $text }
@@ -1951,7 +1951,7 @@ function Show-FolderMenu([string]$Folder, $Target) {
         $items += New-MenuItem "Папка «$Folder» · $count" 0xE8B7 { } -Enabled:$false
         $items += New-MenuSeparator
         $items += New-MenuItem 'Новая личность в папке…' 0xE710 { param($f) Open-Generator '' '' '' $f } -Argument $Folder
-        $items += New-MenuItem 'Пачка личностей в папку…' 0xE8F4 { param($f) Open-ProxyBatch $f } -Argument $Folder
+        $items += New-MenuItem 'Пакет личностей в папку…' 0xE8F4 { param($f) Open-ProxyBatch $f } -Argument $Folder
         $items += New-MenuItem 'Переименовать папку…' 0xE8AC { param($f) Rename-FolderUi $f } -Argument $Folder
         $items += New-MenuItem 'Удалить папку…' 0xE74D { param($f) Remove-FolderUi $f } -Danger -Argument $Folder
         $items += New-MenuSeparator
@@ -2096,10 +2096,10 @@ function Remove-CurrentIdentity {
     if ($browser.Owned -and $browser.Path -and (Test-Path -LiteralPath $browser.Path)) {
         $lines += "и профиль браузера: куки, история, пароли, закладки, кэш ($(Format-Size (Get-FolderSize $browser.Path)))"
     }
-    $message = ($lines -join ' ') + " переедут в папку удалённых:`n$TrashRoot`nВернуть можно оттуда вручную."
+    $message = ($lines -join ' ') + " будут перемещены в папку удалённых:`n$TrashRoot`nВернуть можно оттуда вручную."
     $shortcuts = @(Get-IdentityShortcuts $name).Count
     if ($shortcuts) { $message += "`nЯрлыки на рабочем столе ($shortcuts) будут удалены." }
-    if ((Test-EditorDirty) -and $script:EditorName -ceq $name) { $message += "`nНесохранённая правка в редакторе пропадёт." }
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $name) { $message += "`nНесохранённые изменения в редакторе будут потеряны." }
     $answer = Show-Dialog -Title "Удалить «$name»?" -Message $message -Buttons @('Удалить', 'Отмена') -Danger
     if ($answer.Index -ne 0) { return }
     $result = Remove-Identity $name
@@ -2216,7 +2216,7 @@ $script:GenResult   = $null
 $script:GenBaseOs   = 'windows'
 $GenNoBase = ':none'   # тег пункта «без базы» (имя личности таким быть не может)
 $script:GenForced   = ''      # пресет, выбранный в разделе «Пресеты» (может быть вне фильтра и исключённым)
-$script:GenGpuDefaultFor = '' # для какой базы уже выставлена галочка «не подменять GPU»
+$script:GenGpuDefaultFor = '' # для какой базы уже выставлен флажок «не подменять GPU»
 
 function Get-GenOsKey {
     $tag = Get-ComboTag $script:Ui.GenOs
@@ -2247,9 +2247,9 @@ function Update-GenBases([string]$Select) {
         $note = if ($s.Errors.Count) { ' · с ошибками' } elseif ($s.OS -ne 'хост') { " · $($s.OS)" } else { '' }
         @{ Text = ("$($s.Name)  ·  $($s.LangTag) · $($s.TimeZone)$note"); Tag = $s.Name }
     })
-    # Без базы — первая личность или личность «как эта машина» с железом из пресета.
+    # Без базы — первая личность или личность «как эта машина» с оборудованием из пресета.
     $items += @{ Text = 'без базы · языки и пояс этой машины'; Tag = $GenNoBase
-                 Tip = 'Пустая личность: железо из пресета, языки, часовой пояс и регион — настоящие с этой машины' }
+                 Tip = 'Пустая личность: оборудование из пресета, языки, часовой пояс и регион — настоящие с этой машины' }
     if (-not $Select) { $Select = $items[0].Tag }
     Set-ComboItems $ui.GenBase $items $Select
     Update-GenBaseOs
@@ -2274,7 +2274,7 @@ function Update-GenBaseOs {
     if ($s -and $s.Readable) { $os = Get-OsKey ([string]$s.Config['navigator.platform']) }
     $script:GenBaseOs = if ($os) { $os } else { 'windows' }
     # «Не подменять GPU» по умолчанию — как у базы: база без WebGL-строк (настоящая видеокарта)
-    # даёт личность тоже без них. Ставим только при смене базы, ручной выбор не трогаем.
+    # даёт личность тоже без них. Флажок меняется только при смене базы, ручной выбор сохраняется.
     if ($s -and $script:GenGpuDefaultFor -cne $name) {
         $script:GenGpuDefaultFor = $name
         $script:Ui.GenNoGpu.IsChecked = -not ($s.Readable -and ($s.Config['webGl:renderer'] -or $s.Config['webGl:vendor']))
@@ -2289,7 +2289,7 @@ function Update-GenBaseOs {
     Set-ComboItems $script:Ui.GenOs $items $selected
 }
 
-# Варианты фильтров — из пресетов выбранной ОС, что участвуют в жребии.
+# Варианты фильтров — из пресетов выбранной ОС, что участвуют в случайном выборе.
 function Update-GenFilters {
     $ui = $script:Ui
     $catalog = @(Get-PresetCatalog (Get-GenOsKey) | Where-Object { -not $_.Excluded })
@@ -2323,7 +2323,7 @@ function Update-GenPresets {
     if ($forced -and -not ($pool | Where-Object { $_.Id -eq $forced })) {
         $p = @(Get-PresetCatalog $os | Where-Object { $_.Id -eq $forced }) | Select-Object -First 1
         if ($p) {
-            $why = if ($p.Excluded) { 'исключён из жребия' } else { 'вне фильтра' }
+            $why = if ($p.Excluded) { 'исключён из случайного выбора' } else { 'вне фильтра' }
             $items += @{ Text = ((Format-PresetLine $p) + " · $why"); Tag = $p.Id }
         }
     }
@@ -2334,7 +2334,7 @@ function Update-GenPresets {
     $excluded = @(Get-PresetCatalog $os | Where-Object { $_.Excluded }).Count
     $note = if ($excluded) { ", исключено $excluded" } else { '' }
     $ui.GenPoolText.Text = if (Get-ComboTag $ui.GenPreset) { "Выбран конкретный пресет: seed не участвует. Пресетов $os всего $total$note." }
-                           else { "Жребий среди $($pool.Count) из $total пресетов $os$note." }
+                           else { "Случайный выбор среди $($pool.Count) из $total пресетов $os$note." }
     # Блок WebGL базы (строки и таблицы лимитов) переносится как есть, если ОС не меняется.
     $baseName = Get-GenBaseName
     $base = @($script:Summaries | Where-Object { $_.Name -ceq $baseName }) | Select-Object -First 1
@@ -2487,7 +2487,7 @@ function Show-GenPreview($Built) {
     $prefs = if ($Built.Document['prefs']) { $Built.Document['prefs'].Count } else { 0 }
     if ($baseName) {
         $changes += New-Text "Без изменений из «$baseName»: $same ключей config, prefs: $prefs." 'DimBrush' 12
-        if (@($changes).Count -eq 1) { $changes = @((New-Text 'Железо совпадает с базой: ключи config не меняются.' 'DimBrush' 12.5)) + $changes }
+        if (@($changes).Count -eq 1) { $changes = @((New-Text 'Оборудование совпадает с базой: ключи config не меняются.' 'DimBrush' 12.5)) + $changes }
     } else {
         $changes += New-Text 'Остальное (языки, часовой пояс, регион, шрифты) браузер возьмёт настоящее с этой машины.' 'DimBrush' 12
     }
@@ -2558,7 +2558,7 @@ function Update-GenCreateState {
         $ok = $ready -and -not $busy -and -not $nameError -and -not $form.Proxy -and -not $form.Country
         $ui.GenCreate.IsEnabled = [bool]$ok
         $ui.GenCreateHint.Text = if (-not $ready) { 'Сначала установите генератор (справа).' }
-            elseif ($busy) { 'Рисую…' }
+            elseif ($busy) { 'Создание…' }
             elseif ($nameError) { $nameError }
             elseif ($form.Proxy) { 'Проверьте адрес прокси.' }
             elseif ($form.Country) { $form.Country }
@@ -2620,7 +2620,7 @@ function Open-Generator([string]$Base, [string]$Os, [string]$PresetId, $Folder =
     $ui.GenName.SelectAll()
 }
 
-# ---- пресеты железа ---------------------------------------------------
+# ---- пресеты оборудования ---------------------------------------------------
 
 $script:PresetStamp = ''
 $script:PresetLoading = $false
@@ -2664,7 +2664,7 @@ function Update-PresetList([string]$SelectKey) {
     $inPool = @($all | Where-Object { -not $_.Excluded }).Count
     $own = @($all | Where-Object { $_.Source -eq 'own' }).Count
     $shown = if ($rows.Count -ne $all.Count) { "показано $($rows.Count) · " } else { '' }
-    $ui.PresetCount.Text = "${shown}$os`: всего $($all.Count), в жребии $inPool, исключено $($all.Count - $inPool), своих $own"
+    $ui.PresetCount.Text = "${shown}$os`: всего $($all.Count), участвуют $inPool, исключено $($all.Count - $inPool), своих $own"
     $script:PresetStamp = Get-PresetsStamp
     Show-PresetDetail
 }
@@ -2688,7 +2688,7 @@ function Show-PresetDetail {
     $title.TextWrapping = 'NoWrap'
     [void]$head.Children.Add($title)
     [void]$head.Children.Add((New-Chip $(if ($item.Source -eq 'own') { 'свой' } else { 'Camoufox' }) ''))
-    [void]$head.Children.Add((New-Chip $(if ($item.Excluded) { 'исключён из жребия' } else { 'в жребии' }) $(if ($item.Excluded) { 'warn' } else { 'ok' })))
+    [void]$head.Children.Add((New-Chip $(if ($item.Excluded) { 'исключён' } else { 'участвует' }) $(if ($item.Excluded) { 'warn' } else { 'ok' })))
     [void]$panel.Children.Add($head)
 
     $buttons = New-Object System.Windows.Controls.WrapPanel
@@ -2696,7 +2696,7 @@ function Show-PresetDetail {
     $use = New-Button 'Новая личность с ним' ([string][char]0xE710) { param($i) Open-Generator '' $i.Os $i.Id } $item 'BtnPrimary'
     $use.Name = 'BtnPresetUse'
     $use.Margin = '0,0,8,8'
-    $toggle = New-Button $(if ($item.Excluded) { 'Вернуть в жребий' } else { 'Исключить из жребия' }) $(if ($item.Excluded) { [string][char]0xE73E } else { [string][char]0xE894 }) { param($i) Switch-PresetExcluded $i } $item
+    $toggle = New-Button $(if ($item.Excluded) { 'Вернуть в случайный выбор' } else { 'Исключить из случайного выбора' }) $(if ($item.Excluded) { [string][char]0xE73E } else { [string][char]0xE894 }) { param($i) Switch-PresetExcluded $i } $item
     $toggle.Name = 'BtnPresetToggle'
     $toggle.Margin = '0,0,8,8'
     [void]$buttons.Children.Add($use); [void]$buttons.Children.Add($toggle)
@@ -2730,7 +2730,7 @@ function Show-PresetDetail {
         $rows += @{ K = 'platform'; V = [string]$p.navigator.platform }
         $rows += @{ K = 'User-Agent'; V = [string]$p.navigator.userAgent }
     }
-    [void]$panel.Children.Add((New-Card "Железо · $($item.Os)" $rows))
+    [void]$panel.Children.Add((New-Card "Оборудование · $($item.Os)" $rows))
 
     $voices = @($p.speechVoices | Where-Object { $_ })
     $voiceRows = if ($voices.Count) { @($voices | Select-Object -First 8 | ForEach-Object { ($_ -split ':')[0] }) } else { @('нет: у личности будут голоса хоста') }
@@ -2752,7 +2752,7 @@ function Switch-PresetExcluded($Item, [object]$On) {
     Update-PresetList $key
     if ($script:GenReady) { Update-GenFilters; Request-GenPreview }
     $left = @(Get-PresetPool $Item.Os $null).Count
-    $text = if ($exclude) { "Пресет $($Item.Id) исключён из жребия · в жребии $($Item.Os): $left" } else { "Пресет $($Item.Id) снова в жребии · в жребии $($Item.Os): $left" }
+    $text = if ($exclude) { "Пресет $($Item.Id) исключён из случайного выбора · участвуют ($($Item.Os)): $left" } else { "Пресет $($Item.Id) снова участвует в случайном выборе · участвуют ($($Item.Os)): $left" }
     Set-Status $text $(if ($left -eq 0) { 'warn' } else { 'ok' })
 }
 
@@ -2761,7 +2761,7 @@ function Copy-PresetToOwn($Item) {
     foreach ($k in 'navigator', 'screen', 'webgl', 'speechVoices') { if ($null -ne $Item.Preset.$k) { $data[$k] = $Item.Preset.$k } }
     $text = (Format-JsonText ($data | ConvertTo-Json -Depth 20 -Compress)) + "`n"
     $answer = Show-PresetEditor -Title "Свой пресет на основе $($Item.Id)" -Os $Item.Os -Text $text `
-        -Hint 'Поменяйте железо (экран, ядра, видеокарту): копия один в один не сохранится — такой пресет уже есть.'
+        -Hint 'Измените оборудование (экран, ядра, видеокарту): точная копия не сохранится — такой пресет уже есть.'
     if ($answer) { Save-NewPreset $answer }
 }
 
@@ -2799,7 +2799,7 @@ function Add-OwnPreset {
 
 function Add-PresetFromIdentity([string]$Name) {
     $made = New-PresetFromIdentity $Name
-    $answer = Show-PresetEditor -Title "Железо «$Name» в свои пресеты" -Os $made.Os -Text $made.Text -AllowOs `
+    $answer = Show-PresetEditor -Title "Пресет из личности «$Name»" -Os $made.Os -Text $made.Text -AllowOs `
         -Hint 'Экран, ядра, WebGL-строки и голоса личности. Таблицы WebGL-лимитов в пресет не входят.'
     if ($answer) { Save-NewPreset $answer }
 }
@@ -2842,7 +2842,7 @@ function Show-IdentityPicker($Target) {
         $item = New-MenuItem "$name  ·  $($s.Screen)" 0xE77B ([scriptblock]::Create("Add-PresetFromIdentity '$($name -replace "'", "''")'"))
         [void]$menu.Items.Add($item)
     }
-    if (-not $menu.Items.Count) { Set-Status 'Нет личностей, из которых можно взять железо' 'warn'; return }
+    if (-not $menu.Items.Count) { Set-Status 'Нет личностей, из которых можно взять оборудование' 'warn'; return }
     $menu.PlacementTarget = $Target
     $menu.Placement = 'Bottom'
     $menu.IsOpen = $true
@@ -3081,7 +3081,7 @@ function Invoke-Tick {
 # ---- фоновые задачи ---------------------------------------------------
 #
 # Долгое (проверка прокси, генерация, загрузка движка, установка генератора)
-# идёт в скрытом процессе camoufox-task.ps1; окно раз в 0,4 с смотрит его
+# идёт в скрытом процессе camoufox-task.ps1; окно раз в 0,4 с проверяет его
 # журнал и итог. По завершении вызывается функция $OnDone ($итог, $контекст).
 
 $script:Tasks = [ordered]@{}
@@ -3151,7 +3151,7 @@ function Update-TaskIndicators {
     $engineBusy = @($script:Tasks.Keys | Where-Object { $_ -like 'engine*' -or $_ -eq 'runtime' }).Count
     $ui.NavEngineText.Text = if ($engineBusy) { 'Движок · идёт…' } else { 'Движок' }
     if ($ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
-    # Пачка: строка хода работы в карточке, без перерисовки полей.
+    # Пакет: строка хода работы в карточке, без перерисовки полей.
     if ($script:Tasks.Contains('batch') -and $script:PxBatchStatus) { $script:PxBatchStatus.Text = Get-TaskLastLine 'batch' }
     if ($ui.PageGenerate.Visibility -eq 'Visible' -and $script:GenMode -eq 'camou') { Show-CamouPanel; Update-GenCreateState }
     if ($ui.PageIdentities.Visibility -eq 'Visible' -and $script:Current -and $ui.Tabs.SelectedIndex -eq 0) {
@@ -3176,12 +3176,12 @@ function New-ProxyCard($s) {
     $afterButtons = @()
     $running = Test-TaskRunning "proxy:$name"
     if ($s.ProxyRef) {
-        # Ротируемый прокси через учётку: IP новый на каждом заходе, держатся
+        # Ротируемый прокси через учётную запись: IP новый при каждом подключении, сохраняются
         # страна, провайдер и район (привязка).
         $ref = $s.ProxyRef
         $acc = (Read-ProxyAccounts).Accounts[$ref.Account]
-        $rows += @{ K = 'Учётка'; V = ('{0}{1}' -f $ref.Account, $(if ($acc -and $acc.Server) { " · $($acc.Server)" } else { '' })) }
-        $rows += @{ K = 'Фильтр'; V = $(if ($ref.Values.Count) { (@($ref.Values.Keys | ForEach-Object { "$_=$($ref.Values[$_])" }) -join ' ') } else { 'нет (любой IP учётки)' }); Mono = $true }
+        $rows += @{ K = 'Учётная запись'; V = ('{0}{1}' -f $ref.Account, $(if ($acc -and $acc.Server) { " · $($acc.Server)" } else { '' })) }
+        $rows += @{ K = 'Фильтр'; V = $(if ($ref.Values.Count) { (@($ref.Values.Keys | ForEach-Object { "$_=$($ref.Values[$_])" }) -join ' ') } else { 'нет (любой IP учётной записи)' }); Mono = $true }
         $learned = @(@($ref.Learned) | Where-Object { $ref.Values.Contains($_) })
         if ($learned.Count) {
             $what = @($learned | ForEach-Object { switch ($_) { 'asn' { "провайдер AS$($ref.Values['asn'])" } 'state' { "регион $($ref.Values['state'])" } default { "$_=$($ref.Values[$_])" } } })
@@ -3189,15 +3189,15 @@ function New-ProxyCard($s) {
         } elseif (-not $s.ProxyPin -and (Read-ProxyAccounts).Options['autoPin']) {
             $rows += @{ K = 'Закреплено'; V = 'пока ничего: провайдер и регион возьмутся с первого удачного IP' }
         }
-        $rows += @{ K = 'Сеанс'; V = $(if ($ref.SessionId) { "$(if ($s.Proxy) { $s.Proxy.Label } else { Get-ProxySessionLabel $ref.SessionId $ref.N }) (заход № $($ref.N))" } else { 'метка появится при первой проверке' }); Mono = $true }
+        $rows += @{ K = 'Сеанс'; V = $(if ($ref.SessionId) { "$(if ($s.Proxy) { $s.Proxy.Label } else { Get-ProxySessionLabel $ref.SessionId $ref.N }) (подключение № $($ref.N))" } else { 'метка появится при первой проверке' }); Mono = $true }
         $pinText = if ($s.ProxyPin) { Format-ProxyPin $s.ProxyPin (Read-ProxyAccounts).Options['radiusKm'] } else { 'ещё нет — запомнится при первой удачной проверке' }
         $rows += @{ K = 'Привязка'; V = $pinText }
         if ($s.ProxyRefError) { $rows += New-Text $s.ProxyRefError 'ErrBrush' 12.5; $tone = 'err' }
         $journal = @(Get-IdentityProxyJournal $name $ref.SessionId 5)
         $lastOk = @($journal | Where-Object { $_.ok }) | Select-Object -First 1
         $rows += @{ K = 'Последний IP'; V = $(if ($lastOk) { '{0} · {1}{2}' -f $lastOk.ip, $(if ($lastOk.asn) { "AS$($lastOk.asn) " }), $lastOk.t } else { 'ещё не было' }); Mono = $true }
-        if ($running) { $rows += New-Text ('Проверяю… ' + (Get-TaskLastLine "proxy:$name")) 'DimBrush' 12 }
-        $btn = New-Button $(if ($running) { 'Проверяю…' } else { 'Проверить прокси' }) ([string][char]0xE9D9) { param($n) Start-ProxyCheck $n } $name 'BtnPrimary'
+        if ($running) { $rows += New-Text ('Проверка… ' + (Get-TaskLastLine "proxy:$name")) 'DimBrush' 12 }
+        $btn = New-Button $(if ($running) { 'Проверка…' } else { 'Проверить прокси' }) ([string][char]0xE9D9) { param($n) Start-ProxyCheck $n } $name 'BtnPrimary'
         $btn.IsEnabled = -not $running
         $btn.ToolTip = 'Подбирает IP так же, как перед запуском: метка сеанса, страна, пояс, провайдер, расстояние до привязки, журнал IP'
         $btn.Margin = '0,0,8,6'
@@ -3218,7 +3218,7 @@ function New-ProxyCard($s) {
         $edit = New-Button 'Изменить…' ([string][char]0xE70F) { param($n) Edit-IdentityProxy $n } $name
         $edit.Margin = '0,0,8,6'
         [void]$buttons.Children.Add($edit)
-        $accBtn = New-Button 'Учётки…' ([string][char]0xE77B) { Open-ProxyAccountsFile } $null 'BtnGhost'
+        $accBtn = New-Button 'Учётные записи…' ([string][char]0xE77B) { Open-ProxyAccountsFile } $null 'BtnGhost'
         $accBtn.Margin = '0,0,8,6'
         [void]$buttons.Children.Add($accBtn)
         [void]$buttons.Children.Add((New-Button 'Убрать' ([string][char]0xE711) { param($n) Remove-IdentityProxyUi $n } $name 'BtnGhost'))
@@ -3245,7 +3245,7 @@ function New-ProxyCard($s) {
         $rows += @{ K = 'WebRTC'; V = $(if ($webrtc) { "включён, адрес $webrtc" } else { 'включён, адрес не задан — проверьте прокси' }) }
         if (-not $webrtc) { $tone = 'warn' }
         $running = Test-TaskRunning "proxy:$name"
-        $btn = New-Button $(if ($running) { 'Проверяю…' } else { 'Проверить прокси' }) ([string][char]0xE9D9) { param($n) Start-ProxyCheck $n } $name 'BtnPrimary'
+        $btn = New-Button $(if ($running) { 'Проверка…' } else { 'Проверить прокси' }) ([string][char]0xE9D9) { param($n) Start-ProxyCheck $n } $name 'BtnPrimary'
         $btn.IsEnabled = -not $running
         $btn.ToolTip = 'Адрес выхода через прокси, страна, пояс и координаты по базе GeoIP'
         $btn.Margin = '0,0,8,0'
@@ -3255,25 +3255,25 @@ function New-ProxyCard($s) {
         [void]$buttons.Children.Add($edit)
         [void]$buttons.Children.Add((New-Button 'Убрать' ([string][char]0xE711) { param($n) Remove-IdentityProxyUi $n } $name 'BtnGhost'))
     } else {
-        $rows += 'Нет: браузер ходит напрямую (или через VPN машины). WebRTC выключен.'
+        $rows += 'Нет: браузер подключается напрямую (или через VPN машины). WebRTC выключен.'
         $set = New-Button 'Задать прокси…' ([string][char]0xE710) { param($n) Edit-IdentityProxy $n } $name
         $set.Margin = '0,0,8,0'
         [void]$buttons.Children.Add($set)
-        $accBtn = New-Button 'Учётки…' ([string][char]0xE77B) { Open-ProxyAccountsFile } $null 'BtnGhost'
-        $accBtn.ToolTip = 'Учётки поставщиков ротируемых прокси (presets\proxy-accounts.json): шлюз, пароль, шаблон логина'
+        $accBtn = New-Button 'Учётные записи…' ([string][char]0xE77B) { Open-ProxyAccountsFile } $null 'BtnGhost'
+        $accBtn.ToolTip = 'Учётные записи поставщиков ротируемых прокси (presets\proxy-accounts.json): шлюз, пароль, шаблон логина'
         [void]$buttons.Children.Add($accBtn)
     }
     if ($s.ProxyRef -or $s.Proxy) {
         # Проверка браузером: открывает ли сам браузер личности страницы через прокси.
         $bRunning = Test-TaskRunning "browser:$name"
         $bc = $s.BrowserCheck
-        $bText = if ($bRunning) { 'проверяю… ' + (Get-TaskLastLine "browser:$name") }
+        $bText = if ($bRunning) { 'проверка… ' + (Get-TaskLastLine "browser:$name") }
                  elseif (-not $bc) { 'не проверялся' }
                  elseif ($bc['ok']) { "$($bc['date']) · страницы открываются$(if ($bc['ip']) { ", выход $($bc['ip'])" })" }
                  else { "$($bc['date']) · НЕ открыл страницы: $($bc['error'])" }
         $rows += @{ K = 'Браузер'; V = $bText }
         if ($bc -and $bc['ok'] -eq $false -and $tone -ne 'err') { $tone = 'warn' }
-        $bBtn = New-Button $(if ($bRunning) { 'Проверяю браузер…' } else { 'Проверить браузер' }) ([string][char]0xE774) { param($n) Start-BrowserCheck $n } $name
+        $bBtn = New-Button $(if ($bRunning) { 'Проверка браузера…' } else { 'Проверить браузер' }) ([string][char]0xE774) { param($n) Start-BrowserCheck $n } $name
         $bBtn.IsEnabled = -not $bRunning -and -not $running
         $bBtn.ToolTip = 'Запустить личность без окна на временном профиле и открыть ipify и Google через её прокси (15–30 с). Настоящий профиль браузера не трогается.'
         $bBtn.Margin = '0,0,8,6'
@@ -3303,7 +3303,7 @@ function New-ProxyCard($s) {
                 if ($d['PinCreated']) { $rows += New-Text ($(if ($d['Repinned']) { 'Перепривязано: ' } else { 'Привязка запомнена: ' }) + $d['Pin']) 'OkBrush' 12.5 }
                 $learnedNow = $d['Learned']
                 if ($learnedNow -is [System.Collections.IDictionary] -and $learnedNow.Count) {
-                    $rows += New-Text ('В фильтр дописано: ' + (@($learnedNow.Keys | ForEach-Object { "$_=$($learnedNow[$_])" }) -join ' ') + ' — со следующего захода логин с ними') 'OkBrush' 12.5
+                    $rows += New-Text ('В фильтр дописано: ' + (@($learnedNow.Keys | ForEach-Object { "$_=$($learnedNow[$_])" }) -join ' ') + ' — логин с ними со следующего подключения') 'OkBrush' 12.5
                 }
                 foreach ($w in @($d['Warnings'] | Where-Object { $_ })) { $rows += New-Text "! $w" 'WarnBrush' 12.5 }
                 # Провайдер и регион совпали с другой личностью — предложить взять ещё раз.
@@ -3323,10 +3323,10 @@ function New-ProxyCard($s) {
             } elseif ($d['GeoError']) { $rows += @{ K = 'GeoIP'; V = $d['GeoError'] } }
             $diff = @($d['Diff'] | Where-Object { $_ })
             if ($diff.Count) {
-                $rows += New-Text 'С личностью не сходится:' 'WarnBrush' 12.5
+                $rows += New-Text 'Расходится с личностью:' 'WarnBrush' 12.5
                 foreach ($line in $diff) { $rows += @{ NoLabel = $true; V = "· $line"; Mono = $true } }
-                $apply = New-Button 'Вписать в личность' ([string][char]0xE74E) { param($n) Start-ProxyApply $n } $name 'BtnPrimary'
-                $apply.ToolTip = $(if ($d['IsRef']) { 'Пояс и координаты — по выходу прокси (WebRTC лаунчер ставит при каждом запуске). Язык не меняется.' } else { 'Пояс, координаты и WebRTC-адрес — по выходу прокси. Язык не меняется.' })
+                $apply = New-Button 'Применить к личности' ([string][char]0xE74E) { param($n) Start-ProxyApply $n } $name 'BtnPrimary'
+                $apply.ToolTip = $(if ($d['IsRef']) { 'Пояс и координаты — по выходу прокси (адрес WebRTC лаунчер задаёт при каждом запуске). Язык не меняется.' } else { 'Пояс, координаты и WebRTC-адрес — по выходу прокси. Язык не меняется.' })
                 $apply.Margin = '0,6,0,0'
                 $apply.HorizontalAlignment = 'Left'
                 $rows += $apply
@@ -3343,7 +3343,7 @@ function Start-ProxyCheck([string]$Name, [switch]$NewIp, [switch]$Repin) {
     if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON: проверка пишет метку сеанса в личность' 'warn'; return }
     $script:ProxyResults.Remove($Name)
     if (Start-BackgroundTask "proxy:$Name" 'proxy-check' @{ name = $Name; newIp = [bool]$NewIp; repin = [bool]$Repin } 'Complete-ProxyCheck' $Name) {
-        Set-Status $(if ($Repin) { "«$Name»: перепривязываю — ищу IP с другими провайдером и регионом…" } elseif ($NewIp) { "«$Name»: беру следующую метку сеанса…" } else { "Проверяю прокси «$Name»…" })
+        Set-Status $(if ($Repin) { "«$Name»: перепривязка — поиск IP с другими провайдером и регионом…" } elseif ($NewIp) { "«$Name»: следующая метка сеанса…" } else { "Проверка прокси «$Name»…" })
         if ($script:Current -and $script:Current.Name -eq $Name) { Show-Overview $script:Current }
     }
 }
@@ -3353,7 +3353,7 @@ function Start-BrowserCheck([string]$Name) {
     if ($script:Running[$Name]) { Set-Status "«$Name» сейчас открыта: закройте браузер и проверьте снова" 'warn'; return }
     if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON: проверка пишет итог в личность' 'warn'; return }
     if (Start-BackgroundTask "browser:$Name" 'browser-check' @{ name = $Name } 'Complete-BrowserCheck' $Name) {
-        Set-Status "«$Name»: проверяю, открывает ли браузер страницы через прокси…"
+        Set-Status "«$Name»: проверка, открывает ли браузер страницы через прокси…"
         if ($script:Current -and $script:Current.Name -eq $Name) { Show-Overview $script:Current }
     }
 }
@@ -3372,7 +3372,7 @@ function Start-ProxyRepin([string]$Name) {
     if ($s.ProxyPin) {
         $answer = Show-Dialog -Title "Перепривязать «$Name»?" -Buttons @('Перепривязать', 'Отмена') `
             -Message ("Сейчас: $(Format-ProxyPin $s.ProxyPin (Read-ProxyAccounts).Options['radiusKm']).`n" +
-                      'Лаунчер возьмёт новый IP только по стране (и тому, что вы задали в фильтре сами), запомнит его провайдера и регион и будет держать их дальше. По возможности — не те, что у других личностей. Не найдётся подходящий IP — останется старая привязка.')
+                      'Лаунчер возьмёт новый IP только по стране (и тому, что вы задали в фильтре сами), запомнит его провайдера и регион и будет сохранять их дальше. По возможности — не те, что у других личностей. Не найдётся подходящий IP — останется старая привязка.')
         if ($answer.Index -ne 0) { return }
     }
     Start-ProxyCheck $Name -Repin
@@ -3406,7 +3406,7 @@ function Complete-ProxyCheck($Result, $Name) {
     if ($Result['ok']) {
         $d = $Result['data']
         $diff = @($d['Diff'] | Where-Object { $_ }).Count
-        Set-Status ("Прокси «$Name»: выход $($d['Ip']), $($d['Ms']) мс" + $(if ($diff) { " · не сходится с личностью: $diff" } elseif (-not $d['Geo']) { ' · страна не определилась, пояс и координаты не проверены' } else { ' · всё совпадает' })) $(if ($diff -or -not $d['Geo']) { 'warn' } else { 'ok' })
+        Set-Status ("Прокси «$Name»: выход $($d['Ip']), $($d['Ms']) мс" + $(if ($diff) { " · расходится с личностью: $diff" } elseif (-not $d['Geo']) { ' · страна не определена, пояс и координаты не проверены' } else { ' · всё совпадает' })) $(if ($diff -or -not $d['Geo']) { 'warn' } else { 'ok' })
     } else { Set-Status "Прокси «$Name» не прошёл проверку: $($Result['error'])" 'err' }
 }
 
@@ -3433,10 +3433,10 @@ function Edit-IdentityProxy([string]$Name) {
     }
     $accounts = Read-ProxyAccounts
     $have = @($accounts.Accounts.Keys)
-    $accText = if ($have.Count) { "Учётки: $($have -join ', ') (кнопка «Учётки…»)." } else { 'Учёток пока нет: «Учётки…» создаст presets\proxy-accounts.json из образца.' }
+    $accText = if ($have.Count) { "Учётные записи: $($have -join ', ') (кнопка «Учётные записи…»)." } else { 'Учётных записей пока нет: «Учётные записи…» создаст presets\proxy-accounts.json из образца.' }
     $answer = Show-Dialog -Title "Прокси «$Name»" -WithInput -InputText $current -Buttons @('Сохранить', 'Отмена') `
         -Message ("Постоянный прокси: socks5://логин:пароль@хост:порт или http://… Без логина — socks5://хост:порт.`n" +
-                  "Ротируемый через учётку поставщика: @учётка и фильтр, например @dataimpulse country=id city=jakarta asn=7713. Тогда IP подбирается перед каждым запуском, а страна, провайдер и район держатся привязкой. $accText") `
+                  "Ротируемый через учётную запись поставщика: @имя_записи и фильтр, например @dataimpulse country=id city=jakarta asn=7713. Тогда IP подбирается перед каждым запуском, а страна, провайдер и район закреплены привязкой. $accText") `
         -Validate { param($text) if (-not $text.Trim()) { return '' }; return (Test-ProxyInputText $text) }
     if ($answer.Index -ne 0) { return }
     $saved = Set-IdentityProxy $Name $answer.Text
@@ -3451,7 +3451,7 @@ function Edit-IdentityProxyPin([string]$Name) {
     if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
     $s = Get-ProfileSummary (Get-IdentityPath $Name)
     $answer = Show-Dialog -Title "Привязка прокси «$Name»" -WithInput -InputText (Format-ProxyPinText $s.ProxyPin) -Buttons @('Сохранить', 'Отмена') `
-        -Message ("Что держится от захода к заходу, хотя IP каждый раз новый: country=ID (страна), asn=7713 или asn=4775,132199 (провайдер), near=широта,долгота и radius=км (район: так надёжнее названия города — GeoIP путает, например, Кесон-Сити и Макати), tz=Asia/Jakarta (пояс), region=West_Java и city=Jakarta (подписи; регион ещё и для разнесения личностей).`n" +
+        -Message ("Что сохраняется между подключениями, хотя IP каждый раз новый: country=ID (страна), asn=7713 или asn=4775,132199 (провайдер), near=широта,долгота и radius=км (район: так надёжнее названия города — GeoIP путает, например, Кесон-Сити и Макати), tz=Asia/Jakarta (пояс), region=West_Java и city=Jakarta (подписи; регион ещё и для разнесения личностей).`n" +
                   'Пусто — сбросить: привязка (и то, что автопривязка дописала в фильтр) запомнится заново при следующей удачной проверке.') `
         -Validate { param($text) if (-not $text.Trim()) { return $null }; try { [void](ConvertFrom-ProxyPinText $text.Trim()); return $null } catch { return $_.Exception.Message } }
     if ($answer.Index -ne 0) { return }
@@ -3462,11 +3462,11 @@ function Edit-IdentityProxyPin([string]$Name) {
     Set-Status $(if ($answer.Text.Trim()) { "«$Name»: привязка сохранена" } else { "«$Name»: привязка сброшена, запомнится при следующей проверке" }) 'ok'
 }
 
-# Учётки поставщиков — в Блокноте; нет файла — из образца examples\.
+# Учётные записи поставщиков — в Блокноте; нет файла — из образца examples\.
 function Open-ProxyAccountsFile {
     $path = Initialize-ProxyAccountsFile
     Start-Process notepad.exe -ArgumentList ('"' + $path + '"')
-    Set-Status 'Учётки прокси открыты в Блокноте: впишите логин, пароль и шаблон из кабинета поставщика, сохраните. Синтаксис поставщиков в образце — пример, сверьте с кабинетом.' 'ok'
+    Set-Status 'Файл учётных записей прокси открыт в Блокноте: введите логин, пароль и шаблон из личного кабинета поставщика и сохраните файл. Синтаксис поставщиков в образце — пример, сверьте с кабинетом.' 'ok'
 }
 
 function Remove-IdentityProxyUi([string]$Name) {
@@ -3523,7 +3523,7 @@ function Set-IdentityScreenUi([string]$Name) {
     if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
     $d = Get-DisplayScreen
     $answer = Show-Dialog -Title "Экран «$Name» по монитору?" -Buttons @('Подогнать', 'Отмена') `
-        -Message "Экран личности станет $($d.Text) (рабочая область $($d.AvailWidth) × $($d.AvailHeight)), окно браузера ужмётся под него. Остальное железо не меняется. Сайты, где личность уже бывала, увидят другой экран."
+        -Message "Экран личности станет $($d.Text) (рабочая область $($d.AvailWidth) × $($d.AvailHeight)), окно браузера ужмётся под него. Остальные параметры оборудования не меняются. Сайты, где личность уже бывала, увидят другой экран."
     if ($answer.Index -ne 0) { return }
     $saved = Set-IdentityScreenToDisplay $Name
     if (-not $saved.Saved) { Set-Status ('Не записано: ' + ($saved.Summary.Errors -join '; ')) 'err'; return }
@@ -3531,11 +3531,11 @@ function Set-IdentityScreenUi([string]$Name) {
     Set-Status "«$Name»: экран $($d.Text), как у монитора" 'ok'
 }
 
-# ---- бэкап личностей --------------------------------------------------
+# ---- резервная копия личностей --------------------------------------------------
 
 function Backup-IdentitiesUi {
     $dialog = New-Object Microsoft.Win32.SaveFileDialog
-    $dialog.Title = 'Бэкап личностей'
+    $dialog.Title = 'Резервная копия личностей'
     $default = Get-DefaultBackupPath
     $dialog.InitialDirectory = Split-Path $default
     $dialog.FileName = Split-Path $default -Leaf
@@ -3543,7 +3543,7 @@ function Backup-IdentitiesUi {
     $dialog.OverwritePrompt = $true
     if (-not $dialog.ShowDialog($script:Window)) { return }
     $r = Backup-Identities $dialog.FileName
-    Set-Status ('Бэкап: {0} ({1} файлов, {2}). Профили браузера (куки, история) в него не входят.' -f $r.Path, $r.Count, (Format-Size $r.Size)) 'ok'
+    Set-Status ('Резервная копия: {0} ({1} файлов, {2}). Профили браузера (куки, история) в него не входят.' -f $r.Path, $r.Count, (Format-Size $r.Size)) 'ok'
 }
 
 # ---- версия и обновление лаунчера --------------------------------------
@@ -3583,12 +3583,12 @@ function New-LauncherCard {
     $rows += @{ K = 'На GitHub'; V = $(if ($st) { "$($st['latest']) · проверено $($st['checked'])" } else { 'ещё не проверялось' }) }
     $tone = ''
     if ($st -and $st['newer']) { $rows += New-Text "Вышла $($st['latest']). Личности, профили браузера, движок и генератор при обновлении не трогаются." 'WarnBrush' 12.5; $tone = 'warn' }
-    elseif ($st) { $rows += New-Text 'Стоит последняя версия.' 'OkBrush' 12.5 }
-    if ($isGit) { $rows += New-Text 'Папка — git-клон: «Обновить» делает git pull --ff-only (если нет незакоммиченных правок), версия — по тегам GitHub.' 'DimBrush' 12 }
+    elseif ($st) { $rows += New-Text 'Установлена последняя версия.' 'OkBrush' 12.5 }
+    if ($isGit) { $rows += New-Text 'Папка — git-клон: «Обновить» выполняет git pull --ff-only (если нет незакоммиченных правок), версия — по тегам GitHub.' 'DimBrush' 12 }
     if ($script:UpdateError) { $rows += New-Text $script:UpdateError 'ErrBrush' 12.5; $tone = 'err' }
 
     $checking = Test-TaskRunning 'update-check'; $updating = Test-TaskRunning 'self-update'
-    if ($updating) { $rows += New-Text ('Обновляю… ' + (Get-TaskLastLine 'self-update')) 'DimBrush' 12 }
+    if ($updating) { $rows += New-Text ('Обновление… ' + (Get-TaskLastLine 'self-update')) 'DimBrush' 12 }
     $wrap = New-Object System.Windows.Controls.WrapPanel
     $wrap.Margin = '0,8,0,0'
     if ($st -and $st['newer']) {
@@ -3597,7 +3597,7 @@ function New-LauncherCard {
         $up.Margin = '0,0,8,0'
         [void]$wrap.Children.Add($up)
     }
-    $check = New-Button $(if ($checking) { 'Проверяю…' } else { 'Проверить обновления' }) ([string][char]0xE72C) { Start-UpdateCheck } $null
+    $check = New-Button $(if ($checking) { 'Проверка…' } else { 'Проверить обновления' }) ([string][char]0xE72C) { Start-UpdateCheck } $null
     $check.IsEnabled = -not $checking -and -not $updating
     $check.Margin = '0,0,8,0'
     [void]$wrap.Children.Add($check)
@@ -3619,7 +3619,7 @@ function New-LauncherCard {
 function Start-UpdateCheck([switch]$Quiet) {
     $script:UpdateError = $null
     if (Start-BackgroundTask 'update-check' 'update-check' @{} 'Complete-UpdateCheck' @{ Quiet = [bool]$Quiet; Title = 'проверка обновлений' }) {
-        if (-not $Quiet) { Set-Status 'Проверяю обновления лаунчера…' }
+        if (-not $Quiet) { Set-Status 'Проверка обновлений лаунчера…' }
     }
 }
 
@@ -3644,13 +3644,13 @@ function Start-SelfUpdate {
     $message = if (Test-LauncherIsGit) {
         'Папка — git-клон: сделаю git pull --ff-only. Если в отслеживаемых файлах есть незакоммиченные правки, ничего не трону и скажу. Личности, свои пресеты, engine\, runtime\ и профили браузера в git не хранятся и не меняются. Потом окно попросит перезапуск.'
     } else {
-        "Скачаю архив релиза с GitHub, сверю SHA256 и положу его файлы поверх этой папки. Не трогаются: identities\, свои пресеты, engine\, runtime\, addons\ и профили браузера. Заменённые файлы сохранятся в $LauncherStateDir\update-backup\. Потом окно попросит перезапуск."
+        "Лаунчер скачает архив релиза с GitHub, проверит SHA256 и запишет его файлы поверх этой папки. Не изменяются: identities\, свои пресеты, engine\, runtime\, addons\ и профили браузера. Заменённые файлы сохранятся в $LauncherStateDir\update-backup\. Потом окно попросит перезапуск."
     }
     $answer = Show-Dialog -Title "Обновить лаунчер до $($st['latest'])?" -Buttons @('Обновить', 'Отмена') -Message $message
     if ($answer.Index -ne 0) { return }
     $script:UpdateError = $null
     if (Start-BackgroundTask 'self-update' 'self-update' @{} 'Complete-SelfUpdate' @{ Title = 'обновление лаунчера' }) {
-        Set-Status 'Обновляю лаунчер…'
+        Set-Status 'Обновление лаунчера…'
         if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
     }
 }
@@ -3693,8 +3693,8 @@ function Set-GenMode([string]$Mode) {
     $ui.GenCamouScroll.Visibility = if ($camou) { 'Visible' } else { 'Collapsed' }
     $ui.GenTabs.Visibility = if ($camou) { 'Collapsed' } else { 'Visible' }
     $ui.GenModeHint.Text = if ($camou) {
-        'fpgen рисует типичного пользователя страны выхода прокси (железо, языки), camoucore достраивает согласованную личность. Пояс, координаты и WebRTC — по адресу выхода.'
-    } else { 'Язык, часовой пояс, гео и prefs берутся из базы, железо — ядра, GPU, голоса — из пресета.' }
+        'fpgen генерирует типичного пользователя страны выхода прокси (оборудование, языки), camoucore дополняет его до согласованной личности. Пояс, координаты и WebRTC — по адресу выхода.'
+    } else { 'Язык, часовой пояс, гео и prefs берутся из базы, оборудование (ядра, GPU, голоса) — из пресета.' }
     $prev = $script:GenLoading; $script:GenLoading = $true
     try { $ui.GenModeCamou.IsChecked = $camou; $ui.GenModePreset.IsChecked = -not $camou } finally { $script:GenLoading = $prev }
     if ($camou) { Show-CamouPanel }
@@ -3708,8 +3708,8 @@ function Test-CamouForm {
     $text = $ui.GenProxy.Text.Trim()
     if ($text) { $res.Proxy = Test-ProxyInputText $text }
     $c = Get-PxCountry $ui.GenCountry
-    if ($c -and $c -notmatch '^[A-Za-z]{2}$') { $res.Country = 'Выберите страну из списка или впишите код из двух латинских букв: ID, KZ, DE…' }
-    if (-not $text -and -not $c) { $res.Country = 'Без прокси укажите страну — для кого рисовать.' }
+    if ($c -and $c -notmatch '^[A-Za-z]{2}$') { $res.Country = 'Выберите страну из списка или введите код из двух латинских букв: ID, KZ, DE…' }
+    if (-not $text -and -not $c) { $res.Country = 'Без прокси укажите страну: под неё будет создана личность.' }
     return $res
 }
 
@@ -3718,10 +3718,10 @@ function Show-CamouPanel {
     $panel = $ui.GenCamouPanel
     $panel.Children.Clear()
     if (-not (Test-RuntimeReady)) {
-        $rows = @('Генератор — портативный Python с camoucore в runtime\ проекта (~250 МБ на диске, качается один раз, общий для VM и хоста).')
+        $rows = @('Генератор — портативный Python с camoucore в runtime\ проекта (~250 МБ на диске, загружается один раз, общий для VM и хоста).')
         $running = Test-TaskRunning 'runtime'
-        if ($running) { $rows += New-Text ('Ставлю… ' + (Get-TaskLastLine 'runtime')) 'DimBrush' 12 }
-        $b = New-Button $(if ($running) { 'Ставится…' } else { 'Установить генератор' }) ([string][char]0xE896) { Start-RuntimeInstall } $null 'BtnPrimary'
+        if ($running) { $rows += New-Text ('Установка… ' + (Get-TaskLastLine 'runtime')) 'DimBrush' 12 }
+        $b = New-Button $(if ($running) { 'Установка…' } else { 'Установить генератор' }) ([string][char]0xE896) { Start-RuntimeInstall } $null 'BtnPrimary'
         $b.IsEnabled = -not $running; $b.HorizontalAlignment = 'Left'; $b.Margin = '0,8,0,0'
         $rows += $b
         [void]$panel.Children.Add((New-Card 'Генератор не установлен' $rows 'warn'))
@@ -3729,7 +3729,7 @@ function Show-CamouPanel {
     if (Test-TaskRunning 'generate') {
         $t = $script:Tasks['generate']
         $sec = [int]((Get-Date) - $t.Started).TotalSeconds
-        [void]$panel.Children.Add((New-Card "Рисую «$($t.Context)» · $sec с" @((Get-TaskLastLine 'generate'), 'Обычно 20–60 секунд: camoucore один раз открывает движок без подмены, чтобы узнать, на какой видеокарте он рисует. С прокси — ещё 15–30 секунд: личность без окна открывает ipify и Google, чтобы убедиться, что браузер выходит в сеть.')))
+        [void]$panel.Children.Add((New-Card "Создание «$($t.Context)» · $sec с" @((Get-TaskLastLine 'generate'), 'Обычно 20–60 секунд: camoucore один раз открывает движок без подмены, чтобы определить видеокарту, на которой выполняется отрисовка. С прокси — ещё 15–30 секунд: личность без окна открывает ipify и Google, чтобы убедиться, что браузер выходит в сеть.')))
     }
     $last = $script:CamouLast
     if ($last) {
@@ -3764,13 +3764,13 @@ function Show-CamouPanel {
         }
     }
     $how = @(
-        '1. Через прокси узнаётся адрес выхода, по базе GeoIP — страна, пояс и координаты.',
-        '2. fpgen (модель реального трафика Scrapfly) рисует пользователя Firefox этой страны на выбранной ОС: ядра, языки, железо под экран. Экран — как у монитора этой машины (галочка слева), иначе тоже от fpgen.',
-        '3. camoucore достраивает остальное: WebGL под экран и видеокарту, шрифты, голоса, устройства, правила согласованности.',
+        '1. Через прокси определяется адрес выхода, по базе GeoIP — страна, пояс и координаты.',
+        '2. fpgen (модель реального трафика Scrapfly) генерирует пользователя Firefox этой страны на выбранной ОС: ядра, языки, оборудование под экран. Экран — как у монитора этой машины (флажок слева), иначе тоже от fpgen.',
+        '3. camoucore дополняет остальное: WebGL под экран и видеокарту, шрифты, голоса, устройства, правила согласованности.',
         '4. Личность записывается в identities\ вместе с прокси; запускается обычным образом.',
-        'Видеокарта: на машине той же ОС camoucore заявляет настоящую (на чём рисует движок); если она другая или программная, как в VM, личность получает другую видеокарту, а пиксели canvas — от этой машины. Заглушку canvas (шум, как в LibreWolf) лаунчер снимает: её ловят проверки. Личность лучше создавать и запускать на одной машине.'
+        'Видеокарта: на машине той же ОС camoucore заявляет настоящую (ту, на которой движок выполняет отрисовку); если она другая или программная, как в VM, личность получает другую видеокарту, а пиксели canvas формирует эта машина. Шум canvas (как в LibreWolf), который camoucore включает в этом случае, лаунчер отключает: сервисы проверки его обнаруживают. Личность лучше создавать и запускать на одной машине.'
     )
-    [void]$panel.Children.Add((New-Card 'Как рисуется личность' $how))
+    [void]$panel.Children.Add((New-Card 'Как создаётся личность' $how))
 }
 
 function Start-CamouGenerate {
@@ -3786,7 +3786,7 @@ function Start-CamouGenerate {
     }
     $script:CamouLast = $null
     if (Start-BackgroundTask 'generate' 'generate' $req 'Complete-CamouGenerate' $name) {
-        Set-Status "Рисую личность «$name»…"
+        Set-Status "Создание личности «$name»…"
         Show-CamouPanel; Update-GenCreateState
     }
 }
@@ -3815,20 +3815,20 @@ function Complete-CamouGenerate($Result, $Name) {
 
 function Start-RuntimeInstall {
     if (Start-BackgroundTask 'runtime' 'runtime' @{ args = @() } 'Complete-RuntimeInstall' $null) {
-        Set-Status 'Ставлю генератор (портативный Python с camoucore)…'
+        Set-Status 'Установка генератора (портативный Python с camoucore)…'
     }
 }
 
 function Start-GeoipUpdate {
     if (Start-BackgroundTask 'runtime' 'runtime' @{ args = @('-UpdateGeoip') } 'Complete-RuntimeInstall' @{ geoip = $true; Title = 'Обновление GeoIP' }) {
-        Set-Status 'Качаю базу GeoIP (~120 МБ)…'
+        Set-Status 'Загрузка базы GeoIP (~120 МБ)…'
     }
     if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
 }
 
 function Start-AsnUpdate {
     if (Start-BackgroundTask 'runtime' 'runtime' @{ args = @('-UpdateAsn') } 'Complete-RuntimeInstall' @{ asn = $true; Title = 'Обновление базы ASN' }) {
-        Set-Status 'Качаю базу ASN (DB-IP ASN Lite, ~5 МБ)…'
+        Set-Status 'Загрузка базы ASN (DB-IP ASN Lite, ~5 МБ)…'
     }
     if ($script:Ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
 }
@@ -3874,7 +3874,7 @@ function Show-EnginePage {
     # Установленные версии.
     $installed = @($inv | Where-Object { $_.Installed })
     $cards = @()
-    if (-not $installed.Count) { $cards += New-Card 'Движок не установлен' @('Нажмите «Релизы на GitHub» и поставьте последнюю версию.') 'warn' }
+    if (-not $installed.Count) { $cards += New-Card 'Движок не установлен' @('Нажмите «Релизы на GitHub» и установите последнюю версию.') 'warn' }
     foreach ($e in $installed) {
         $rows = @()
         $rows += @{ K = 'Папка'; V = "engine\$($e.Version)" }
@@ -3888,7 +3888,7 @@ function Show-EnginePage {
         }
         $apply = New-Button 'Наложить правки' ([string][char]0xE90F) { param($v) Start-EngineTask "engine-apply:$v" @('-Apply', '-Engine', $v) "Правки на $v" } $e.Version
         $apply.Margin = '0,0,8,0'; $apply.IsEnabled = -not $busyEngine.Count
-        $apply.ToolTip = 'Заново собрать camoufox.cfg и policies.json из стоковых и engine-overrides\'
+        $apply.ToolTip = 'Заново собрать camoufox.cfg и policies.json из исходных файлов релиза и engine-overrides\'
         [void]$wrap.Children.Add($apply)
         if (-not $e.Active) {
             $del = New-Button 'Удалить' ([string][char]0xE74D) { param($v) Remove-EngineUi $v } $e.Version 'BtnGhost'
@@ -3911,7 +3911,7 @@ function Show-EnginePage {
         foreach ($a in $archived) {
             $g = New-Object System.Windows.Controls.DockPanel
             $g.Margin = '0,2,0,4'
-            $b = New-Button 'Поставить из архива' ([string][char]0xE896) { param($z) Start-EngineTask "engine-install" @('-ZipPath', $z) 'Установка из архива' } $a.Zip.FullName
+            $b = New-Button 'Установить из архива' ([string][char]0xE896) { param($z) Start-EngineTask "engine-install" @('-ZipPath', $z) 'Установка из архива' } $a.Zip.FullName
             $b.IsEnabled = -not $busyEngine.Count
             [System.Windows.Controls.DockPanel]::SetDock($b, 'Right')
             [void]$g.Children.Add($b)
@@ -3933,7 +3933,7 @@ function Show-EnginePage {
         if ($line) { $rows += New-Text $line 'DimBrush' 12 }
         $stop = New-Button 'Остановить' ([string][char]0xE71A) { param($key) Stop-BackgroundTask $key } $k
         $stop.HorizontalAlignment = 'Left'; $stop.Margin = '0,8,0,0'
-        $stop.ToolTip = 'Скачанное не пропадёт: в следующий раз curl докачает с места остановки'
+        $stop.ToolTip = 'Скачанная часть сохранится: в следующий раз curl продолжит загрузку с места остановки'
         $rows += $stop
         $title = if ($t.Context -and $t.Context.Title) { $t.Context.Title } else { 'Идёт' }
         [void]$panel.Children.Add((New-Card "$title · $([int]((Get-Date) - $t.Started).TotalMinutes) мин" $rows 'warn'))
@@ -3952,7 +3952,7 @@ function Show-EnginePage {
             $v = $r['version']
             $have = $inv | Where-Object { $_.Version -eq $v } | Select-Object -First 1
             $part = Get-ArchivePartSize $v
-            $state = if ($have -and $have.Installed) { 'стоит' } elseif ($have) { 'в архиве' } elseif ($part) { 'начат: {0:P0}' -f ($part / [double]$r['size']) } else { '' }
+            $state = if ($have -and $have.Installed) { 'установлен' } elseif ($have) { 'в архиве' } elseif ($part) { 'начат: {0:P0}' -f ($part / [double]$r['size']) } else { '' }
             $g = New-Object System.Windows.Controls.DockPanel
             $g.Margin = '0,2,0,4'
             $btns = New-Object System.Windows.Controls.StackPanel
@@ -3960,19 +3960,19 @@ function Show-EnginePage {
             [System.Windows.Controls.DockPanel]::SetDock($btns, 'Right')
             $ctx = @{ Version = $v; Size = [long]$r['size'] }
             if (-not ($have -and $have.Installed)) {
-                $b1 = New-Button $(if ($have) { 'Поставить' } else { 'Скачать и поставить' }) ([string][char]0xE896) { param($c) Start-EngineTask 'engine-install' @('-Version', $c.Version) "Установка $($c.Version)" $c } $ctx
+                $b1 = New-Button $(if ($have) { 'Установить' } else { 'Скачать и установить' }) ([string][char]0xE896) { param($c) Start-EngineTask 'engine-install' @('-Version', $c.Version) "Установка $($c.Version)" $c } $ctx
                 $b1.IsEnabled = -not $busyEngine.Count; $b1.Margin = '0,0,6,0'
                 [void]$btns.Children.Add($b1)
             }
             if (-not $have) {
                 $b2 = New-Button 'Только в архив' ([string][char]0xE8B7) { param($c) Start-EngineTask 'engine-archive' @('-Version', $c.Version, '-ArchiveOnly') "В архив $($c.Version)" $c } $ctx 'BtnGhost'
                 $b2.IsEnabled = -not $busyEngine.Count
-                $b2.ToolTip = 'Скачать и проверить SHA256, но не ставить: резервная копия'
+                $b2.ToolTip = 'Скачать и проверить SHA256 без установки: резервная копия'
                 [void]$btns.Children.Add($b2)
             }
             [void]$g.Children.Add($btns)
             $text = '{0}   {1:yyyy-MM-dd}   {2:N0} МБ{3}{4}' -f $v, [datetime]$r['published'], ([long]$r['size'] / 1MB), $(if ($r['pre']) { '   пререлиз' } else { '' }), $(if ($state) { "   · $state" } else { '' })
-            $t = New-Text $text $(if ($state -eq 'стоит') { 'DimBrush' } else { 'TextBrush' }) 13 -Mono
+            $t = New-Text $text $(if ($state -eq 'установлен') { 'DimBrush' } else { 'TextBrush' }) 13 -Mono
             $t.VerticalAlignment = 'Center'
             [void]$g.Children.Add($t)
             $rows += $g
@@ -3992,31 +3992,31 @@ function Show-EnginePage {
         $rows += @{ K = 'Python'; V = $(if ($info) { $info.python } else { 'есть' }) }
         $rows += @{ K = 'camoucore'; V = $(if ($info) { $info.camoucore } else { Get-RuntimeCamoucoreVersion }) }
         $rows += @{ K = 'Папка'; V = (Join-Path $Root 'runtime') }
-        # База GeoIP сама не обновляется (иначе camoucore качал бы 120 МБ посреди
+        # База GeoIP сама не обновляется (иначе camoucore загружал бы 120 МБ посреди
         # проверки прокси) — дата и кнопка здесь.
         $mmdb = @(Get-ChildItem (Join-Path $Root 'runtime\data\geoip\mmdb') -Filter '*.mmdb' -File -ErrorAction SilentlyContinue |
             Sort-Object LastWriteTime | Select-Object -Last 1)
         $rows += @{ K = 'База GeoIP'; V = $(if ($mmdb.Count) {
             $age = [int]((Get-Date) - $mmdb[0].LastWriteTime).TotalDays
-            '{0:yyyy-MM-dd} ({1} дн.){2}' -f $mmdb[0].LastWriteTime, $age, $(if ($age -gt 60) { ' — стоит обновить' } else { '' })
+            '{0:yyyy-MM-dd} ({1} дн.){2}' -f $mmdb[0].LastWriteTime, $age, $(if ($age -gt 60) { ' — рекомендуется обновить' } else { '' })
         } else { 'нет (скачается при первой проверке прокси)' }) }
         # Провайдер по IP (ASN) для ротируемых прокси: DB-IP ASN Lite, ~5 МБ, раз в месяц.
         $asnDate = Get-AsnDbDate
         $rows += @{ K = 'База ASN'; V = $(if ($asnDate) {
             $age = [int]((Get-Date) - $asnDate).TotalDays
-            '{0:yyyy-MM-dd} ({1} дн.){2}' -f $asnDate, $age, $(if ($age -gt 45) { ' — стоит обновить' } else { '' })
+            '{0:yyyy-MM-dd} ({1} дн.){2}' -f $asnDate, $age, $(if ($age -gt 45) { ' — рекомендуется обновить' } else { '' })
         } else { 'нет — без неё провайдер прокси сверяется только онлайн (ip-api)' }) }
     } else { $rows += 'Не установлен: нужен для «Новая личность → По прокси» и «Проверить прокси» (страна, пояс).' }
     $running = Test-TaskRunning 'runtime'
     if ($running) { $rows += New-Text (Get-TaskLastLine 'runtime') 'DimBrush' 12 }
     $btns = New-Object System.Windows.Controls.WrapPanel
     $btns.Margin = '0,8,0,0'
-    $b = New-Button $(if ($running) { 'Идёт…' } elseif (Test-RuntimeReady) { 'Проверить и достроить' } else { 'Установить' }) ([string][char]0xE896) { Start-RuntimeInstall } $null
+    $b = New-Button $(if ($running) { 'Установка…' } elseif (Test-RuntimeReady) { 'Проверить и дополнить' } else { 'Установить' }) ([string][char]0xE896) { Start-RuntimeInstall } $null
     $b.IsEnabled = -not $running; $b.Margin = '0,0,8,0'
     [void]$btns.Children.Add($b)
     if (Test-RuntimeReady) {
         $g = New-Button 'Обновить GeoIP' ([string][char]0xE72C) { Start-GeoipUpdate } $null
-        $g.ToolTip = 'Перекачать базу «страна и пояс по IP» (~120 МБ) и базу ASN'
+        $g.ToolTip = 'Заново скачать базу «страна и пояс по IP» (~120 МБ) и базу ASN'
         $g.IsEnabled = -not $running
         $g.Margin = '0,0,8,0'
         [void]$btns.Children.Add($g)
@@ -4075,7 +4075,7 @@ function Set-ActiveEngineUi([string]$Version) {
 function Remove-EngineUi([string]$Version) {
     $dir = Join-Path $EngineRoot $Version
     $zip = @(Get-EngineInventory | Where-Object { $_.Version -eq $Version -and $_.Zip })
-    $note = if ($zip.Count) { 'Архив в engine\archive\ останется — поставить заново можно без интернета.' } else { 'Архива этой версии нет: вернуть можно только скачав заново.' }
+    $note = if ($zip.Count) { 'Архив в engine\archive\ сохранится — установить заново можно без интернета.' } else { 'Архива этой версии нет: вернуть можно только скачав заново.' }
     $answer = Show-Dialog -Title "Удалить Camoufox $Version?" -Buttons @('Удалить', 'Отмена') -Danger `
         -Message "Папка engine\$Version будет удалена насовсем (не в корзину). Профили браузеров и личности не трогаются. $note"
     if ($answer.Index -ne 0) { return }
@@ -4108,15 +4108,15 @@ function Save-WindowPng([string]$Path, $Element) {
 
 # ---- раздел «Прокси» --------------------------------------------------
 #
-# Учётки поставщиков (presets\proxy-accounts.json) без правки JSON: список
-# слева, справа — учётка (проверка, правка, удаление), пачка личностей и
+# Учётные записи поставщиков (presets\proxy-accounts.json) без правки JSON: список
+# слева, справа — учётная запись (проверка, правка, удаление), пакет личностей и
 # строки для копирования, или форма добавления/правки.
 
 $script:ProxyMode = 'view'          # view | form
-$script:ProxyFormName = $null       # правка: имя учётки; новая — $null
-$script:ProxyCheckResults = @{}     # учётка -> итог «Проверить учётку»
+$script:ProxyFormName = $null       # правка: имя учётной записи; новая — $null
+$script:ProxyCheckResults = @{}     # учётная запись -> итог «Проверить учётную запись»
 $script:ProxyLines = @{ Account = ''; Text = '' }
-$script:ProxyBatchResult = $null    # @{ Account; Result } последней пачки
+$script:ProxyBatchResult = $null    # @{ Account; Result } последнего пакета
 $script:ProxyBatchLast = @{ Country = 'ID'; Auto = $true; Count = '5'; Prefix = ''; Folder = ''; Os = 'windows'; State = ''; City = ''; Asn = '' }
 $script:PxF = @{}; $script:PxL = @{}; $script:PxB = @{}
 
@@ -4138,7 +4138,7 @@ function New-PxLabel([string]$Text) {
 function New-PxRow($Pairs) {
     $wrap = New-Object System.Windows.Controls.WrapPanel
     foreach ($p in $Pairs) {
-        # DockPanel, а не StackPanel: поле тянется на высоту ряда, и списки
+        # DockPanel, а не StackPanel: поле растягивается на высоту ряда, и списки
         # (ниже текстовых полей) встают вровень с ними.
         $col = New-Object System.Windows.Controls.DockPanel
         $col.Margin = '0,0,12,0'
@@ -4154,7 +4154,7 @@ function New-PxRow($Pairs) {
 }
 
 # Страны выхода: сначала Юго-Восточная Азия, дальше частые. Список с вводом:
-# можно выбрать, начать печатать название или вписать любой код ISO.
+# можно выбрать, начать печатать название или ввести любой код ISO.
 $PxCountries = [ordered]@{
     ID = 'Индонезия'; PH = 'Филиппины'; VN = 'Вьетнам'; TH = 'Таиланд'; MY = 'Малайзия'; SG = 'Сингапур'
     KH = 'Камбоджа'; MM = 'Мьянма'; LA = 'Лаос'; IN = 'Индия'; BD = 'Бангладеш'; PK = 'Пакистан'
@@ -4177,7 +4177,7 @@ function New-PxCountry([string]$Code, [bool]$AllowEmpty = $false) {
     $combo.IsTextSearchEnabled = $true
     $combo.Width = 190
     $combo.HorizontalAlignment = 'Left'
-    $combo.ToolTip = 'Выберите из списка, начните печатать название или впишите код ISO из двух букв'
+    $combo.ToolTip = 'Выберите из списка, начните печатать название или введите код ISO из двух букв'
     if ($AllowEmpty) { [void]$combo.Items.Add('') }
     foreach ($k in $PxCountries.Keys) { [void]$combo.Items.Add("$($PxCountries[$k]) ($k)") }
     $combo.Text = Format-PxCountry $Code
@@ -4239,7 +4239,7 @@ function Show-ProxyPanel {
     $item = $script:Ui.ProxyAccList.SelectedItem
     if (-not $item) {
         $rows = @(
-            'Учёток пока нет. «Добавить учётку» внизу слева: поставщик, логин, пароль и протокол из кабинета — больше ничего вводить не нужно.'
+            'Учётных записей пока нет. «Добавить учётную запись» внизу слева: поставщик, логин, пароль и протокол из личного кабинета; остальные параметры лаунчер берёт из описания поставщика.'
             'Шлюз, порт, синтаксис параметров в логине и срок липкого сеанса берутся у поставщика (DataImpulse проверен, NodeMaven — нет). Другой поставщик — «Поставщики…» → «Вставить строку из кабинета».'
         )
         [void]$panel.Children.Add((New-Card 'Прокси' $rows))
@@ -4263,7 +4263,7 @@ function New-ProxyAccountCard($a) {
     $rows += @{ K = 'Шлюз'; V = $a.Server; Mono = $true }
     if ($a.Login) { $rows += @{ K = 'Логин'; V = $a.Login; Mono = $true } }
     $rows += @{ K = 'Пароль'; V = $(if ($a.Password) { '•' * [math]::Min(12, $a.Password.Length) } else { 'нет' }) }
-    $rows += @{ K = 'Липкость'; V = $(if (Test-ProxyPortMode $a) { "порт на IP: $($a.PortFrom)-$($a.PortTo), держится $($a.HoldMinutes) мин" } else { "метка в логине, сеанс $(if ($a.Ttl) { "$($a.Ttl) мин" } else { 'по умолчанию поставщика' })$(if ($a.MaxTtl) { " (не больше $($a.MaxTtl))" })" }) }
+    $rows += @{ K = 'Липкость'; V = $(if (Test-ProxyPortMode $a) { "порт на IP: $($a.PortFrom)-$($a.PortTo), удерживается $($a.HoldMinutes) мин" } else { "метка в логине, сеанс $(if ($a.Ttl) { "$($a.Ttl) мин" } else { 'по умолчанию поставщика' })$(if ($a.MaxTtl) { " (не больше $($a.MaxTtl))" })" }) }
     $rows += @{ K = 'Шаблон логина'; V = $a.Username; Mono = $true }
     $users = @(Get-ProxyAccountUsers $a.Name)
     $rows += @{ K = 'Личности'; V = $(if ($users.Count) { "$($users.Count): $(Format-IdentityNameList $users)" } else { 'пока ни одной' }) }
@@ -4271,15 +4271,15 @@ function New-ProxyAccountCard($a) {
     $tone = ''
     foreach ($e in $a.Errors) { $rows += New-Text "! $e" 'ErrBrush' 12.5; $tone = 'err' }
 
-    # Проверка: один заход, страна по желанию.
+    # Проверка: одно подключение, страна по желанию.
     $running = Test-TaskRunning "acc:$($a.Name)"
     $country = New-PxCountry $(if ($script:PxF['CheckCountry']) { $script:PxF['CheckCountry'] } else { '' }) $true
     $country.ToolTip = 'Страна для проверки (пусто — любая)'
     $script:PxL['CheckCountryBox'] = $country
-    $check = New-Button $(if ($running) { 'Проверяю…' } else { 'Проверить учётку' }) ([string][char]0xE9D9) { param($n) Start-ProxyAccountCheck $n } $a.Name 'BtnPrimary'
+    $check = New-Button $(if ($running) { 'Проверка…' } else { 'Проверить учётную запись' }) ([string][char]0xE9D9) { param($n) Start-ProxyAccountCheck $n } $a.Name 'BtnPrimary'
     $check.IsEnabled = -not $running -and -not $a.Errors.Count
     $check.Margin = '8,0,8,0'
-    $check.ToolTip = 'Один запрос через учётку с новой меткой: IP, страна, провайдер. В журнал IP не пишется.'
+    $check.ToolTip = 'Один запрос через учётную запись с новой меткой: IP, страна, провайдер. В журнал IP не записывается.'
     $edit = New-Button 'Изменить…' ([string][char]0xE70F) { param($n) Open-ProxyForm $n } $a.Name
     $edit.Margin = '0,0,8,0'
     $del = New-Button 'Удалить' ([string][char]0xE74D) { param($n) Remove-ProxyAccountUi $n } $a.Name 'BtnGhost'
@@ -4296,16 +4296,16 @@ function New-ProxyAccountCard($a) {
             if ($r['Info'] -and $r['Info']['Hosting'] -and (Read-ProxyAccounts).Options['rejectHosting']) { $rows += New-Text '! ip-api считает адрес дата-центром — для личностей такой отбракуется' 'WarnBrush' 12.5 }
         } else { $rows += New-Text ('Не работает: ' + $r['Error']) 'ErrBrush' 12.5; if ($tone -ne 'err') { $tone = 'warn' } }
     }
-    return New-Card 'Учётка' $rows $tone
+    return New-Card 'Учётная запись' $rows $tone
 }
 
 function Start-ProxyAccountCheck([string]$Name) {
     $country = if ($script:PxL['CheckCountryBox']) { Get-PxCountry $script:PxL['CheckCountryBox'] } else { '' }
-    if ($country -and $country -notmatch '^[A-Za-z]{2}$') { Set-Status "Страна «$country»: выберите из списка или впишите код из двух букв" 'warn'; return }
+    if ($country -and $country -notmatch '^[A-Za-z]{2}$') { Set-Status "Страна «$country»: выберите из списка или введите код из двух букв" 'warn'; return }
     $script:PxF['CheckCountry'] = $country
     $script:ProxyCheckResults.Remove($Name)
     if (Start-BackgroundTask "acc:$Name" 'account-check' @{ name = $Name; country = $country } 'Complete-ProxyAccountCheck' $Name) {
-        Set-Status "Проверяю учётку «$Name»…"
+        Set-Status "Проверка учётной записи «$Name»…"
         Show-ProxyPanel
     }
 }
@@ -4314,21 +4314,21 @@ function Complete-ProxyAccountCheck($Result, $Name) {
     $data = if ($Result['ok']) { $Result['data'] } else { @{ Ok = $false; Error = $Result['error'] } }
     $script:ProxyCheckResults[$Name] = $data
     if ($script:Ui.PageProxy.Visibility -eq 'Visible' -and $script:ProxyMode -eq 'view') { Show-ProxyPanel }
-    if ($data['Ok']) { Set-Status "Учётка «$Name» работает: $($data['Ip'])" 'ok' } else { Set-Status "Учётка «$Name»: $($data['Error'])" 'err' }
+    if ($data['Ok']) { Set-Status "Учётная запись «$Name» работает: $($data['Ip'])" 'ok' } else { Set-Status "Учётная запись «$Name»: $($data['Error'])" 'err' }
 }
 
 function Remove-ProxyAccountUi([string]$Name) {
     $users = @(Get-ProxyAccountUsers $Name)
-    if ($users.Count) { Set-Status "Учётку «$Name» используют личности: $(Format-IdentityNameList $users). Сначала смените им прокси" 'warn'; return }
-    $answer = Show-Dialog -Title "Удалить учётку «$Name»?" -Message 'Логин и пароль пропадут из presets\proxy-accounts.json. Личностей на ней нет.' -Buttons @('Удалить', 'Отмена') -Danger
+    if ($users.Count) { Set-Status "Учётную запись «$Name» используют личности: $(Format-IdentityNameList $users). Сначала смените им прокси" 'warn'; return }
+    $answer = Show-Dialog -Title "Удалить учётную запись «$Name»?" -Message 'Логин и пароль будут удалены из presets\proxy-accounts.json. Личности эту запись не используют.' -Buttons @('Удалить', 'Отмена') -Danger
     if ($answer.Index -ne 0) { return }
     Remove-ProxyAccount $Name
     $script:ProxyCheckResults.Remove($Name)
     Update-ProxyAccountList
-    Set-Status "Учётка «$Name» удалена" 'ok'
+    Set-Status "Учётная запись «$Name» удалена" 'ok'
 }
 
-# ---- форма учётки ----
+# ---- форма учётной записи ----
 
 function Open-ProxyForm([string]$Name) {
     $script:ProxyMode = 'form'
@@ -4349,8 +4349,8 @@ function New-ProxyFormCard {
     $f.Provider = New-PxCombo $providers $provider 260
     $f.Name = New-PxField $(if ($name) { $name } else { Get-FreeProxyAccountName $provider }) 'Field' 260
     $f.Name.IsEnabled = -not $name
-    $f.Name.ToolTip = $(if ($name) { 'Имя учётки не меняется: на него ссылаются личности' } else { 'По нему личности ссылаются на учётку: @имя country=id' })
-    $rows += New-PxRow @(@('Поставщик', $f.Provider), @('Имя учётки', $f.Name))
+    $f.Name.ToolTip = $(if ($name) { 'Имя учётной записи изменить нельзя: на него ссылаются личности' } else { 'По этому имени личности ссылаются на учётную запись: @имя country=id' })
+    $rows += New-PxRow @(@('Поставщик', $f.Provider), @('Имя учётной записи', $f.Name))
 
     # Встроенный поставщик: логин, пароль, протокол.
     $f.Login = New-PxField $(if ($raw) { [string]$raw['login'] } else { '' }) 'Field' 260
@@ -4364,7 +4364,7 @@ function New-ProxyFormCard {
     [void]$f.ProviderBox.Children.Add((New-PxRow @(@('Логин из кабинета', $f.Login), @('Пароль', $f.Password), @('Протокол', $f.Protocol))))
     # Поставщик с липкостью портами: свой диапазон купленных портов (пусто — как у поставщика).
     $f.AccPorts = New-PxField $(if ($raw -and $raw['ports'] -and $provider -ne 'custom') { [string]$raw['ports'] } else { '' }) 'Field' 160
-    $f.AccPortsRow = New-PxRow @(,@('Липкие порты учётки (пусто — как у поставщика)', $f.AccPorts))
+    $f.AccPortsRow = New-PxRow @(,@('Липкие порты учётной записи (пусто — как у поставщика)', $f.AccPorts))
     [void]$f.ProviderBox.Children.Add($f.AccPortsRow)
     $f.ProviderNote = New-Text '' 'DimBrush' 12
     $f.ProviderNote.Margin = '0,8,0,0'
@@ -4387,7 +4387,7 @@ function New-ProxyFormCard {
     [void]$f.CustomBox.Children.Add((New-PxRow @(,@('Шаблон логина', $f.Username))))
     [void]$f.CustomBox.Children.Add((New-PxRow @(@('Срок сеанса ({ttl})', $f.Ttl), @('Порты ({port}), например 10000-10099', $f.Ports))))
     $hint = New-Text ("Подстановки: {country} {state} {city} {asn} — фильтр личности, {session} — метка сеанса (лаунчер меняет её для нового IP), {ttl} — срок сеанса. " +
-        "[ … ] — необязательная часть: выпадает, если значения нет. Пример: МОЙЛОГИН-country-{country}[-city-{city}]-session-{session}. " +
+        "[ … ] — необязательная часть: опускается, если значения нет. Пример: МОЙЛОГИН-country-{country}[-city-{city}]-session-{session}. " +
         "Липкость — {session} в логине или {port} в шлюзе с диапазоном портов.") 'DimBrush' 12
     $hint.Margin = '0,8,0,0'
     [void]$f.CustomBox.Children.Add($hint)
@@ -4407,7 +4407,7 @@ function New-ProxyFormCard {
 
     $f.Provider.Add_SelectionChanged({ Invoke-Safe { Update-ProxyFormMode } })
     Update-ProxyFormMode
-    return New-Card $(if ($name) { "Учётка «$name»" } else { 'Новая учётка' }) $rows
+    return New-Card $(if ($name) { "Учётная запись «$name»" } else { 'Новая учётная запись' }) $rows
 }
 
 function Update-ProxyFormMode {
@@ -4436,8 +4436,8 @@ function Save-ProxyFormUi {
     $name = $f.Name.Text.Trim()
     try {
         if (-not $script:ProxyFormName) {
-            if ($name -notmatch '^[\w.-]+$') { throw 'имя учётки: латиница, цифры, точка, дефис, подчёркивание' }
-            if ((Read-ProxyAccounts).Accounts.Contains($name)) { throw "учётка «$name» уже есть" }
+            if ($name -notmatch '^[\w.-]+$') { throw 'имя учётной записи: латиница, цифры, точка, дефис, подчёркивание' }
+            if ((Read-ProxyAccounts).Accounts.Contains($name)) { throw "учётная запись «$name» уже существует" }
         }
         $form = if ($key -eq 'custom') {
             @{ Provider = 'custom'; Server = $f.Server.Text; Username = $f.Username.Text; Password = $f.CustomPassword.Password; Ttl = $f.Ttl.Text.Trim(); Ports = $f.Ports.Text.Trim() }
@@ -4446,7 +4446,7 @@ function Save-ProxyFormUi {
                Ports = $(if ((Get-ProxyProvider $key).Sticky -eq 'ports') { $f.AccPorts.Text.Trim() } else { '' }) }
         }
         if ($form['Ttl'] -and $form['Ttl'] -notmatch '^\d+$') { throw 'срок сеанса: целое число' }
-        # Своё примечание у учётки сохраняется.
+        # Своё примечание у учётной записи сохраняется.
         if ($script:ProxyFormName) {
             $old = (Read-ProxyAccountsDocument)['accounts'][$name]
             if ($old -and $old['note'] -and -not ($old['provider'] -and $key -ne 'custom')) { $form['Note'] = $old['note'] }
@@ -4457,7 +4457,7 @@ function Save-ProxyFormUi {
     $script:ProxyCheckResults.Remove($name)
     Update-ProxyAccountList $name
     $users = @(Get-ProxyAccountUsers $name).Count
-    Set-Status ("Учётка «$name» сохранена" + $(if ($users) { " — действует на личностей: $users" } else { ' — проверьте её кнопкой «Проверить учётку»' })) 'ok'
+    Set-Status ("Учётная запись «$name» сохранена" + $(if ($users) { " — применяется к личностям: $users" } else { ' — проверьте её кнопкой «Проверить учётную запись»' })) 'ok'
 }
 
 # ---- поставщики ----
@@ -4480,8 +4480,8 @@ function New-ProxyProvidersView {
     $head = New-Text 'Поставщики прокси' 'TextBrush' 20 -Bold
     $head.Margin = '0,0,0,6'
     $out += $head
-    $intro = New-Text ('Поставщик — это шлюз, порты и то, как к логину пристыковываются страна, регион, город, провайдер и метка сеанса. ' +
-        'Учётка ссылается на поставщика и хранит только логин и пароль. Готовые (DataImpulse, NodeMaven) можно поправить или скопировать; ' +
+    $intro = New-Text ('Поставщик — это шлюз, порты и то, как к логину добавляются страна, регион, город, провайдер и метка сеанса. ' +
+        'Учётная запись ссылается на поставщика и хранит только логин и пароль. Готовых поставщиков (DataImpulse, NodeMaven) можно изменить или скопировать; ' +
         'свой проще всего завести по строке из генератора в кабинете поставщика.') 'DimBrush' 12.5
     $intro.Margin = '0,0,0,10'
     $out += $intro
@@ -4493,7 +4493,7 @@ function New-ProxyProvidersView {
     $new = New-Button 'Новый поставщик…' ([string][char]0xE710) { Open-ProxyProviderForm } $null
     $new.Margin = '0,0,8,6'
     [void]$bar.Children.Add($new)
-    $back = New-Button 'К учёткам' ([string][char]0xE72B) { $script:ProxyMode = 'view'; Show-ProxyPanel } $null 'BtnGhost'
+    $back = New-Button 'К учётным записям' ([string][char]0xE72B) { $script:ProxyMode = 'view'; Show-ProxyPanel } $null 'BtnGhost'
     $back.Margin = '0,0,8,6'
     [void]$bar.Children.Add($back)
     $out += $bar
@@ -4508,7 +4508,7 @@ function New-ProxyProvidersView {
         if ($pv.Line) { $rows += @{ K = 'Пример'; V = $pv.Line; Mono = $true } }
         $rows += @{ K = 'Хвост логина'; V = $p.Suffix; Mono = $true }
         $users = @(Get-ProxyProviderUsers $p.Key)
-        $rows += @{ K = 'Учётки'; V = $(if ($users.Count) { $users -join ', ' } else { 'нет' }) }
+        $rows += @{ K = 'Учётные записи'; V = $(if ($users.Count) { $users -join ', ' } else { 'нет' }) }
         if ($p.Note) { $rows += New-Text $p.Note $(if ($p.Verified) { 'DimBrush' } else { 'WarnBrush' }) 12 }
         foreach ($e in $p.Errors) { $rows += New-Text "! $e" 'ErrBrush' 12.5 }
         $btns = New-Object System.Windows.Controls.WrapPanel
@@ -4532,7 +4532,7 @@ function New-ProxyProvidersView {
 function Remove-ProxyProviderUi([string]$Key) {
     $p = Get-ProxyProvider $Key
     $override = $p.Source -eq 'override'
-    $msg = if ($override) { 'Ваша правка пропадёт, вернутся поля готового поставщика. Учётки на нём останутся.' } else { 'Поставщик пропадёт из presets\my-proxy-providers.json.' }
+    $msg = if ($override) { 'Ваши изменения будут удалены, вернутся поля готового поставщика. Учётные записи сохранятся.' } else { 'Поставщик будет удалён из presets\my-proxy-providers.json.' }
     $answer = Show-Dialog -Title $(if ($override) { "Вернуть готового «$($p.Title)»?" } else { "Удалить поставщика «$($p.Title)»?" }) -Message $msg -Buttons @($(if ($override) { 'Вернуть' } else { 'Удалить' }), 'Отмена') -Danger
     if ($answer.Index -ne 0) { return }
     try { Remove-ProxyProvider $Key } catch { Set-Status $_.Exception.Message 'warn'; return }
@@ -4586,7 +4586,7 @@ function New-ProxyProviderForm {
     $rows = @()
     $f.Key = New-PxField $st.Key 'Field' 180
     $f.Key.IsEnabled = $st.IsNew
-    $f.Key.ToolTip = $(if ($st.IsNew) { 'По нему учётка ссылается на поставщика: латиница в нижнем регистре, цифры, точка, дефис' } else { 'Ключ не меняется: на него ссылаются учётки' })
+    $f.Key.ToolTip = $(if ($st.IsNew) { 'По этому ключу учётная запись ссылается на поставщика: латиница в нижнем регистре, цифры, точка, дефис' } else { 'Ключ изменить нельзя: на него ссылаются учётные записи' })
     $f.Title = New-PxField ([string]$v['title']) 'Field' 200
     $f.Host = New-PxField ([string]$v['host']) 'Field' 240
     $f.Host.FontFamily = 'Consolas'
@@ -4626,7 +4626,7 @@ function New-ProxyProviderForm {
     $f.Template.FontFamily = 'Consolas'
     $f.TemplateBox = New-Object System.Windows.Controls.StackPanel
     [void]$f.TemplateBox.Children.Add((New-PxRow @(,@('Хвост логина после логина пользователя', $f.Template))))
-    [void]$f.TemplateBox.Children.Add((New-Text 'Подстановки {country} {state} {city} {asn} {isp} {session} {ttl}; [ … ] — необязательная часть, выпадает без значения. Пример: -country-{country}[-city-{city}]-session-{session}' 'DimBrush' 12))
+    [void]$f.TemplateBox.Children.Add((New-Text 'Подстановки {country} {state} {city} {asn} {isp} {session} {ttl}; [ … ] — необязательная часть, опускается без значения. Пример: -country-{country}[-city-{city}]-session-{session}' 'DimBrush' 12))
     $rows += $f.TemplateBox
 
     $f.Ttl = New-PxField $(if ($null -ne $v['ttl']) { [string]$v['ttl'] } else { '' }) 'Field' 70
@@ -4671,7 +4671,7 @@ function New-ProxyProviderForm {
 
     # Проверка поставщика.
     $chk = @()
-    $chk += New-Text 'Один запрос через поставщика с этими логином и паролем (из вставленной строки или своей учётки). Ничего не сохраняется, в журнал IP не пишется.' 'DimBrush' 12
+    $chk += New-Text 'Один запрос через поставщика с этими логином и паролем (из вставленной строки или своей учётной записи). Ничего не сохраняется, в журнал IP не записывается.' 'DimBrush' 12
     $f.Login = New-PxField $(if ($st['Login']) { $st['Login'] } else { '' }) 'Field' 200
     $f.Login.FontFamily = 'Consolas'
     $f.Password = New-Object System.Windows.Controls.PasswordBox
@@ -4681,7 +4681,7 @@ function New-ProxyProviderForm {
     $f.Protocol = New-PxCombo @(@{ Text = 'socks5'; Tag = 'socks5' }, @{ Text = 'http'; Tag = 'http' }) $(if ($st['Protocol']) { $st['Protocol'] } else { 'socks5' }) 110
     $f.Country = New-PxCountry 'ID' $true
     $chk += New-PxRow @(@('Логин', $f.Login), @('Пароль', $f.Password), @('Протокол', $f.Protocol), @('Страна', $f.Country))
-    $f.CheckBtn = New-Button $(if (Test-TaskRunning 'provider-check') { 'Проверяю…' } else { 'Проверить поставщика' }) ([string][char]0xE9D9) { Start-ProviderCheckUi } $null
+    $f.CheckBtn = New-Button $(if (Test-TaskRunning 'provider-check') { 'Проверка…' } else { 'Проверить поставщика' }) ([string][char]0xE9D9) { Start-ProviderCheckUi } $null
     $f.CheckBtn.Margin = '0,10,0,0'; $f.CheckBtn.HorizontalAlignment = 'Left'
     $f.CheckBtn.IsEnabled = -not (Test-TaskRunning 'provider-check')
     $chk += $f.CheckBtn
@@ -4701,7 +4701,7 @@ function New-ProxyProviderForm {
 
     if ($v['template']) { $f.ModeTemplate.IsChecked = $true } else { $f.ModeFields.IsChecked = $true }
     if ($v['sticky'] -eq 'ports') { $f.StickyPorts.IsChecked = $true } else { $f.StickySession.IsChecked = $true }
-    # Живой предпросмотр: любое изменение полей.
+    # Предпросмотр обновляется при любом изменении полей.
     $upd = { if (-not $script:PvLoading) { Invoke-Safe { Update-ProviderPreviewUi } } }
     foreach ($b in @($f.Title, $f.Host, $f.PortSocks, $f.PortHttp, $f.LoginSep, $f.ParamSep, $f.KvSep, $f.Template, $f.Ttl, $f.MaxTtl, $f.TtlSuffix, $f.PortRange, $f.Login) + @($f.Names.Values)) { $b.Add_TextChanged($upd) }
     foreach ($c in $f.ValueJoin, $f.ValueCase) { $c.Add_SelectionChanged($upd) }
@@ -4779,23 +4779,23 @@ function Save-ProviderFormUi {
     $script:ProxyMode = 'providers'
     Show-ProxyPanel
     $users = @(Get-ProxyProviderUsers $key).Count
-    Set-Status ("Поставщик «$($value['title'])» сохранён" + $(if ($users) { " — действует на учётки: $users" } else { ' — теперь его можно выбрать в «Добавить учётку»' })) 'ok'
+    Set-Status ("Поставщик «$($value['title'])» сохранён" + $(if ($users) { " — применяется к учётным записям: $users" } else { ' — теперь его можно выбрать в «Добавить учётную запись»' })) 'ok'
 }
 
 function Start-ProviderCheckUi {
     $f = $script:PvF
     $country = Get-PxCountry $f.Country
     if ($country -and $country -notmatch '^[A-Za-z]{2}$') { $f.CheckResult.Text = "страна «$country»: из списка или код из двух букв"; return }
-    if (-not $f.Login.Text.Trim() -or -not $f.Password.Password) { $f.CheckResult.Text = 'нужны логин и пароль: вставьте строку из кабинета или впишите их'; $f.CheckResult.Foreground = Get-Brush 'WarnBrush'; return }
+    if (-not $f.Login.Text.Trim() -or -not $f.Password.Password) { $f.CheckResult.Text = 'нужны логин и пароль: вставьте строку из кабинета или введите их'; $f.CheckResult.Foreground = Get-Brush 'WarnBrush'; return }
     $req = @{ value = (Get-ProviderFormValue); login = $f.Login.Text.Trim(); password = $f.Password.Password; protocol = (Get-ComboTag $f.Protocol); country = $country }
     if (Start-BackgroundTask 'provider-check' 'provider-check' $req 'Complete-ProviderCheckUi' $null) {
-        $f.CheckBtn.IsEnabled = $false; $f.CheckBtn.Content = 'Проверяю…'
-        $f.CheckResult.Text = 'проверяю…'; $f.CheckResult.Foreground = Get-Brush 'DimBrush'
-        Set-Status 'Проверяю поставщика…'
+        $f.CheckBtn.IsEnabled = $false; $f.CheckBtn.Content = 'Проверка…'
+        $f.CheckResult.Text = 'проверка…'; $f.CheckResult.Foreground = Get-Brush 'DimBrush'
+        Set-Status 'Проверка поставщика…'
     }
 }
 
-# Итог проверки — только в строку итога: форма не перерисовывается, введённое не пропадает.
+# Итог проверки — только в строку итога: форма не перерисовывается, введённые данные сохраняются.
 function Complete-ProviderCheckUi($Result, $Context) {
     $d = if ($Result['ok']) { $Result['data'] } else { @{ Ok = $false; Error = $Result['error'] } }
     $script:PvCheck = $d
@@ -4851,7 +4851,7 @@ function New-ProxyLinesUi([string]$Name) {
     $l = $script:PxL
     $l.Error.Text = ''
     $cc = Get-PxCountry $l.Country
-    if ($cc -and $cc -notmatch '^[A-Za-z]{2}$') { $l.Error.Text = "страна «$cc»: выберите из списка или впишите код из двух букв"; return }
+    if ($cc -and $cc -notmatch '^[A-Za-z]{2}$') { $l.Error.Text = "страна «$cc»: выберите из списка или введите код из двух букв"; return }
     $values = [ordered]@{ country = $cc.ToLowerInvariant(); state = $l.State.Text.Trim(); city = $l.City.Text.Trim(); asn = $l.Asn.Text.Trim() }
     $l['Values'] = @{ country = $cc; state = $values.state; city = $values.city; asn = $values.asn; count = $l.Count.Text.Trim(); format = (Get-ComboTag $l.Format) }
     try {
@@ -4884,7 +4884,7 @@ function Save-ProxyLinesUi([string]$Name) {
     Set-Status "Строки сохранены: $($dlg.FileName)" 'ok'
 }
 
-# ---- пачка личностей ----
+# ---- пакет личностей ----
 
 function New-ProxyBatchCard($a) {
     $b = @{}
@@ -4913,7 +4913,7 @@ function New-ProxyBatchCard($a) {
     $b.Auto.Margin = '0,12,0,0'
     $b.Manual = New-Object System.Windows.Controls.RadioButton
     $b.Manual.GroupName = 'pxbatch'
-    $b.Manual.Content = New-Text 'Вручную: регион, город или ASN — одинаковые для всей пачки'
+    $b.Manual.Content = New-Text 'Вручную: регион, город или ASN — одинаковые для всего пакета'
     $b.Manual.Foreground = Get-Brush 'TextBrush'
     $b.Manual.Margin = '0,6,0,0'
     $b.State = New-PxField $last.State 'Field' 130
@@ -4927,11 +4927,11 @@ function New-ProxyBatchCard($a) {
     $b.Manual.Add_Checked({ $script:PxB.ManualRow.IsEnabled = $true })
 
     $rows = @(
-        (New-Text 'Несколько личностей сразу: у каждой своя метка сеанса и первый IP, camoucore рисует личность под этот IP, привязка запоминается. Журнал разносит IP; если у новой личности провайдер и регион как у другой — предупреждение в отчёте.' 'DimBrush' 12)
+        (New-Text 'Несколько личностей сразу: у каждой своя метка сеанса и первый IP, camoucore создаёт личность под этот IP, привязка запоминается. Журнал разносит IP; если у новой личности провайдер и регион как у другой — предупреждение в отчёте.' 'DimBrush' 12)
         (New-PxRow @(@('Страна', $b.Country), @('Сколько', $b.Count), @('Имя: префикс', $b.Prefix), @('Папка', $b.Folder), @('ОС', $b.Os)))
         $b.Auto, $b.Manual, $b.ManualRow
     )
-    $go = New-Button $(if ($running) { 'Идёт пачка…' } else { 'Создать пачку' }) ([string][char]0xE8F4) { Start-ProxyBatch } $null 'BtnPrimary'
+    $go = New-Button $(if ($running) { 'Создание пакета…' } else { 'Создать пакет' }) ([string][char]0xE8F4) { Start-ProxyBatch } $null 'BtnPrimary'
     $go.IsEnabled = -not $running -and $ready
     $go.Margin = '0,14,8,0'
     $go.HorizontalAlignment = 'Left'
@@ -4945,13 +4945,13 @@ function New-ProxyBatchCard($a) {
     if ($res -and $res.Account -eq $a.Name) {
         $rows += New-ProxyBatchReport $res
     }
-    return New-Card 'Пачка личностей' $rows
+    return New-Card 'Пакет личностей' $rows
 }
 
 function New-ProxyBatchReport($Res) {
     $out = @()
     $r = $Res.Result
-    if (-not $r['ok']) { return @(New-Text ('Пачка не прошла: ' + $r['error']) 'ErrBrush' 12.5) }
+    if (-not $r['ok']) { return @(New-Text ('Пакет не создан: ' + $r['error']) 'ErrBrush' 12.5) }
     $d = $r['data']
     $created = @($d['Created'] | Where-Object { $_ })
     $failed = @($d['Failed'] | Where-Object { $_ })
@@ -4981,7 +4981,7 @@ function Start-ProxyBatch {
     $prefix = $b.Prefix.Text.Trim()
     $folder = $b.Folder.Text
     try {
-        if ($country -notmatch '^[A-Za-z]{2}$') { throw 'страна: выберите из списка или впишите код из двух букв (ID, PH, VN)' }
+        if ($country -notmatch '^[A-Za-z]{2}$') { throw 'страна: выберите из списка или введите код из двух букв (ID, PH, VN)' }
         if (-not [int]::TryParse($b.Count.Text.Trim(), [ref]$count) -or $count -lt 1 -or $count -gt 100) { throw 'сколько: от 1 до 100' }
         if (-not (Test-ProfileName "$prefix-1")) { throw "префикс имени '$prefix': буквы, цифры, точка, «-», «_»" }
         $folder = ConvertTo-FolderName $folder
@@ -4996,8 +4996,8 @@ function Start-ProxyBatch {
     $req = @{ account = $b.Account; country = $country; values = $values; count = $count; prefix = $prefix; folder = $folder; os = (Get-ComboTag $b.Os) }
     if (Start-BackgroundTask 'batch' 'batch' $req 'Complete-ProxyBatch' $b.Account) {
         $script:ProxyBatchResult = $null
-        $script:Ui.NavProxyText.Text = 'Прокси · пачка…'
-        Set-Status "Пачка: $count личностей по учётке «$($b.Account)»…"
+        $script:Ui.NavProxyText.Text = 'Прокси · пакет…'
+        Set-Status "Пакет: $count личностей по учётной записи «$($b.Account)»…"
         Show-ProxyPanel
     }
 }
@@ -5011,18 +5011,18 @@ function Complete-ProxyBatch($Result, $Account) {
         $d = $Result['data']
         $ok = @($d['Created'] | Where-Object { $_ }).Count; $bad = @($d['Failed'] | Where-Object { $_ }).Count
         $flag = @($d['Created'] | Where-Object { $_ -and $_['BrowserOk'] -eq $false }).Count
-        Set-Status ("Пачка готова: создано $ok" + $(if ($flag) { ", у $flag браузер не открыл страницы" }) + $(if ($bad) { ", не вышло $bad" }) +
+        Set-Status ("Пакет готов: создано $ok" + $(if ($flag) { ", у $flag браузер не открыл страницы" }) + $(if ($bad) { ", не создано $bad" }) +
             $(if ($bad -or $flag) { ' — подробности в разделе «Прокси»' } else { '' })) $(if ($bad -or $flag) { 'warn' } else { 'ok' })
-    } else { Set-Status "Пачка не прошла: $($Result['error'])" 'err' }
+    } else { Set-Status "Пакет не создан: $($Result['error'])" 'err' }
 }
 
-# Из «Новой личности» и меню папки: в раздел «Прокси», к пачке. $Folder — папка
-# пачки ($null — папка, выбранная в списке личностей).
+# Из «Новой личности» и меню папки: в раздел «Прокси», к пакету. $Folder — папка
+# пакета ($null — папка, выбранная в списке личностей).
 function Open-ProxyBatch($Folder = $null) {
     $script:ProxyMode = 'view'
     $script:ProxyBatchLast.Folder = if ($null -ne $Folder) { [string]$Folder } else { $script:ActiveFolder }
     if ($script:Ui.NavProxy.IsChecked) { Show-ProxyPanel } else { $script:Ui.NavProxy.IsChecked = $true }
-    if (-not $script:Ui.ProxyAccList.SelectedItem) { Set-Status 'Сначала добавьте учётку прокси: «Добавить учётку»' 'warn'; return }
+    if (-not $script:Ui.ProxyAccList.SelectedItem) { Set-Status 'Сначала добавьте учётную запись прокси: «Добавить учётную запись»' 'warn'; return }
     if ($script:PxBatchCard) { [void]$script:Window.Dispatcher.BeginInvoke([Action]{ try { $script:PxBatchCard.BringIntoView() } catch { } }, [System.Windows.Threading.DispatcherPriority]::Loaded) }
 }
 
@@ -5156,11 +5156,11 @@ try {
 
     # Новая личность через camoucore: режим, прокси, ОС, страна.
     Set-ComboItems $ui.GenCamouOs @(@{ Text = 'Windows'; Tag = 'windows' }, @{ Text = 'macOS'; Tag = 'macos' }, @{ Text = 'Linux'; Tag = 'linux' }) 'windows'
-    $ui.GenCamouOs.ToolTip = 'Личность на другой ОС, чем у машины, отдаёт шум в canvas и рисует текст как хост: лучше та же ОС'
+    $ui.GenCamouOs.ToolTip = 'Если ОС личности отличается от ОС машины, canvas содержит шум, а текст отрисовывается шрифтами машины: лучше выбрать ту же ОС'
     $ui.GenModeCamou.Add_Checked({ if (-not $script:GenLoading) { Invoke-Safe { Set-GenMode 'camou' } } })
     $ui.GenModePreset.Add_Checked({ if (-not $script:GenLoading) { Invoke-Safe { Set-GenMode 'preset' } } })
     $ui.GenProxy.Add_TextChanged({ if ($script:GenMode -eq 'camou') { Invoke-Safe { Update-GenCreateState } } })
-    # Страна — список с вводом, как в пачке: пустая строка сверху — по выходу прокси.
+    # Страна — список с вводом, как в пакете: пустая строка сверху — по выходу прокси.
     [void]$ui.GenCountry.Items.Add('')
     foreach ($k in $PxCountries.Keys) { [void]$ui.GenCountry.Items.Add("$($PxCountries[$k]) ($k)") }
     $ui.GenCountry.AddHandler([System.Windows.Controls.Primitives.TextBoxBase]::TextChangedEvent,
@@ -5197,7 +5197,7 @@ try {
     })
     $script:EngineTimer.Start()
 
-    # Пресеты железа.
+    # Пресеты оборудования.
     Set-ComboItems $ui.PresetOs @($PresetOsKeys | ForEach-Object { @{ Text = $_; Tag = $_ } }) 'windows'
     $ui.PresetOs.Add_SelectionChanged({ if (-not $script:PresetLoading -and -not $script:GenLoading) { Invoke-Safe { Update-PresetList } } })
     $ui.PresetSearch.Add_TextChanged({
@@ -5212,7 +5212,7 @@ try {
         $row = $script:Ui.PresetList.SelectedItem
         if ($row -and $e.OriginalSource -isnot [System.Windows.Controls.Primitives.ScrollBar]) { Invoke-Safe { Open-Generator '' $row.Item.Os $row.Item.Id } }
     })
-    # Галочка «в жребии» в строке: Checked/Unchecked всплывают до списка. При заполнении
+    # Флажок «участвует» в строке: Checked/Unchecked всплывают до списка. При заполнении
     # списка привязка тоже их вызывает — тогда состояние уже совпадает и ничего не делается.
     $poolHandler = [System.Windows.RoutedEventHandler]{
         param($sender, $e)
@@ -5249,7 +5249,7 @@ try {
         }
     })
     # Звезда в строке списка: переключает избранное, не меняя выбор. Строка — начало
-    # перетаскивания в папку; заголовок папки — папка для новой личности и пачки.
+    # перетаскивания в папку; заголовок папки — папка для новой личности и пакета.
     # PreviewMouseDown, а не PreviewMouseLeftButtonDown: отметка Handled у второго
     # не доходит до строки списка, и она всё равно сбрасывает выделение.
     $ui.IdList.Add_PreviewMouseDown({
@@ -5360,7 +5360,7 @@ try {
     $ui.BtnSave.Add_Click({ Invoke-Safe { Save-EditorUi } })
     $ui.BtnRevert.Add_Click({ Invoke-Safe { Undo-Editor } })
     $ui.BtnFormat.Add_Click({ Invoke-Safe { Format-Editor } })
-    # «Настройки»: ввод в поле уходит в текст личности через 0,4 с после последней буквы.
+    # «Настройки»: ввод в поле записывается в текст личности через 0,4 с после последней буквы.
     $script:SetTimer = New-Object System.Windows.Threading.DispatcherTimer
     $script:SetTimer.Interval = [TimeSpan]::FromMilliseconds(400)
     $script:SetTimer.Add_Tick({ Invoke-Safe { Push-SettingsPending } })
@@ -5377,8 +5377,8 @@ try {
             # Задачи — отдельные процессы: без окна они доработают сами, но молча.
             $busy = @($script:Tasks.Values | ForEach-Object { if ($_.Context -is [hashtable] -and $_.Context.Title) { $_.Context.Title } else { $_.Kind } })
             if ($busy.Count) {
-                $answer = Show-Dialog -Title 'Идёт работа' -Buttons @('Остановить и закрыть', 'Пусть доделает', 'Не закрывать') `
-                    -Message ("Сейчас: $($busy -join ', '). Остановить — скачанное не пропадёт, curl потом докачает. «Пусть доделает» — окно закроется, задача доработает в фоне.")
+                $answer = Show-Dialog -Title 'Идёт работа' -Buttons @('Остановить и закрыть', 'Закрыть, работа продолжится', 'Не закрывать') `
+                    -Message ("Сейчас: $($busy -join ', '). «Остановить» — скачанная часть сохранится, curl потом продолжит загрузку. «Закрыть, работа продолжится» — окно закроется, задача завершится в фоне.")
                 if ($answer.Index -eq 0) { foreach ($k in @($script:Tasks.Keys)) { Stop-BackgroundTask $k } }
                 elseif ($answer.Index -ne 1) { $e.Cancel = $true }
             }
@@ -5461,7 +5461,7 @@ try {
     elseif ($Page -eq 'presets') { $ui.NavPresets.IsChecked = $true }
     elseif ($Page -eq 'engine') { $ui.NavEngine.IsChecked = $true }
     elseif ($Page -eq 'proxy') { $ui.NavProxy.IsChecked = $true }
-    # Новая личность: по прокси, если генератор стоит, иначе из пресета.
+    # Новая личность: по прокси, если генератор установлен, иначе из пресета.
     $mode = if ($StartGenMode) { $StartGenMode } elseif (Test-RuntimeReady) { 'camou' } else { 'preset' }
     Set-GenMode $mode
     $problem = Get-EngineProblem
@@ -5477,7 +5477,7 @@ try {
         })
         # Для проверок: при CAMOUFOX_GUI_SHOTS=<папка> окно по файлу-запросу
         # <папка>\shot.req (внутри — имя снимка) сохраняет себя в <папка>\<имя>.png.
-        # Нужно, когда экран не обновляется (виртуалка без монитора).
+        # Нужно, когда экран не обновляется (виртуальная машина без монитора).
         if ($env:CAMOUFOX_GUI_SHOTS) {
             $script:ShotDir = $env:CAMOUFOX_GUI_SHOTS
             $script:ShotPoll = New-Object System.Windows.Threading.DispatcherTimer

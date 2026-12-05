@@ -7,8 +7,8 @@
                               либо путь из engine\current.txt, либо -Exe
       engine-overrides\       наши правки файлов движка (policies.json, camoufox.cfg)
       identities\<имя>.json   личности
-      presets\                пресеты железа для -Generate
-      addons\<папка>\         расширения; ставятся в профиль браузера каждой личности
+      presets\                пресеты оборудования для -Generate
+      addons\<папка>\         расширения; устанавливаются в профиль браузера каждой личности
       %LOCALAPPDATA%\Camoufox\Profiles\<имя>\   профиль браузера: куки, история, пароли, кэш
 
     В тексте ниже «профиль» = личность. Личность — identities\<имя>.json:
@@ -17,7 +17,7 @@
         "config": { "webGl:parameters": { "3379": 16384 } }
       }
 
-    "prefs" необязателен и уходит в CAMOU_PREFS, "config" — это CAMOU_CONFIG.
+    "prefs" необязателен и передаётся в CAMOU_PREFS, "config" — это CAMOU_CONFIG.
 
     Режимы:
       (без ключей)        запуск; без -Profile — интерактивное меню
@@ -26,9 +26,9 @@
       -Info -Profile x    подробности профиля
       -Validate [-Profile x]  статическая проверка одного или всех профилей
       -Validate -Strict       код 1 также при неполноте или замечаниях статической проверки
-      -Generate -Profile x [-From y]  клонировать профиль: личность из y, железо из случайного пресета;
+      -Generate -Profile x [-From y]  клонировать профиль: личность из y, оборудование из случайного пресета;
                           без -From — языки и пояс настоящие с этой машины
-      -Presets [-OS os]   пресеты железа: id, экран, ядра, GPU, участвует ли в жребии
+      -Presets [-OS os]   пресеты оборудования: id, экран, ядра, GPU, участвует ли в случайном выборе
       -Edit -Profile x    открыть профиль в блокноте, затем проверить
       -DryRun             напечатать итоговый конфиг и не запускать
       -Wait               ждать закрытия браузера (код возврата = код браузера)
@@ -36,12 +36,12 @@
       -Last               запустить последний использованный профиль
       -Json               только JSON в stdout; ошибки и предупреждения — в stderr
       -CheckUpdate        есть ли новая версия лаунчера на GitHub
-      -Update             поставить её поверх этой папки (личности, движок, генератор не трогаются)
+      -Update             установить её поверх этой папки (личности, движок, генератор не изменяются)
       -Backup [-BackupPath x.zip]  zip с identities\ и своими пресетами (по умолчанию — в Документы)
       -CheckProxy -Profile x [-ApplyProxy] [-NewIp]  адрес выхода прокси, страна, пояс и что в личности
       -CheckBrowser -Profile x                     открывает ли браузер личности страницы через прокси (без окна)
                           не сходится; -ApplyProxy вписывает пояс, координаты и WebRTC (как в окне).
-                          Прокси через учётку: подбор метки сеанса, ASN, привязка, журнал IP;
+                          Прокси через учётную запись: подбор метки сеанса, ASN, привязка, журнал IP;
                           -NewIp — сразу следующая метка («Сменить IP»); -Repin — перепривязать:
                           снять привязку и дописанное автопривязкой (asn, state) и взять заново,
                           по возможности с провайдером и регионом, которых нет у других личностей
@@ -49,60 +49,60 @@
                           новая личность через camoucore под страну выхода прокси (нужен
                           install-runtime.cmd); без -Proxy — под -Country; -PresetScreen — экран
                           от генератора, а не монитор; -Force — перезаписать.
-                          Через учётку: -Proxy "@dataimpulse country=id city=jakarta asn=7713"
-      -ProxyAccounts      учётки поставщиков прокси (presets\proxy-accounts.json) и их ошибки
-      -New -Profile pref -Proxy "@учётка country=id" -Count 5 [-Folder x]
-                          пачка личностей pref-1..5 (номера — после уже занятых); у каждой своя
+                          Через учётную запись: -Proxy "@dataimpulse country=id city=jakarta asn=7713"
+      -ProxyAccounts      учётные записи поставщиков прокси (presets\proxy-accounts.json) и их ошибки
+      -New -Profile pref -Proxy "@имя_записи country=id" -Count 5 [-Folder x]
+                          пакет личностей pref-1..5 (номера — после уже занятых); у каждой своя
                           метка, первый IP, личность от camoucore и привязка; неудачные — в отчёте
-      -New ... -Folder x  положить новую личность (пачку) в папку; то же для -Generate
+      -New ... -Folder x  поместить новую личность (пакет) в папку; то же для -Generate
       -List [-Folder x]   список; с -Folder — только личности этой папки
       -NewFolder x        создать пустую папку (папка живёт и пустой, пока её не удалят)
-      -RemoveFolder x     удалить папку: её личности уходят в корень списка, сами не удаляются
+      -RemoveFolder x     удалить папку: её личности переносятся в корень списка, сами не удаляются
       -Profile x -Folder y   (без других режимов) переложить личность в папку; -Folder "" — в корень
-      -ProxyLines -Proxy "@учётка country=id" -Count 10 [-LineFormat url|hpup|uphp]
+      -ProxyLines -Proxy "@имя_записи country=id" -Count 10 [-LineFormat url|hpup|uphp]
                           N липких строк протокол://логин:пароль@хост:порт для программ вне
                           лаунчера (hpup — хост:порт:логин:пароль, uphp — логин:пароль@хост:порт)
 
-    Личность с прокси через учётку (@учётка) перед каждым запуском проверяет IP:
+    Личность с прокси через учётную запись (@имя_записи) перед каждым запуском проверяет IP:
     метка сеанса -> адрес выхода -> страна, пояс, ASN, расстояние до привязки и
     журнал IP; не подошло — следующая метка. -NewIp при запуске — начать со следующей,
-    -Repin — перепривязать и запустить. Автопривязка: первый заход — с фильтром личности
-    (обычно только страна), его провайдер и регион дописываются в фильтр, дальше держатся.
+    -Repin — перепривязать и запустить. Автопривязка: первое подключение — с фильтром личности
+    (обычно только страна), его провайдер и регион дописываются в фильтр и дальше сохраняются.
 
     Переключатели личности ("switches" в её JSON, в окне — карточка «Переключатели»):
       realMedia (false) настоящие микрофон и камера вместо подменённых
       noWebRtc  (false) WebRTC выключен даже с прокси
       restoreSession (true) открывать вкладки прошлого сеанса (false — пустая страница)
-      geoAllow  (false) отдавать сайтам координаты личности (granted); выключено — местоположение
+      geoAllow  (false) передавать сайтам координаты личности (granted); выключено — местоположение
                         запрещено и координаты браузеру не передаются
-      canvasNoise (false) оставить заглушку canvas camoucore (случайные пиксели, как Tor/LibreWolf);
+      canvasNoise (false) оставить шум canvas camoucore (случайные пиксели, как Tor/LibreWolf);
                         выключено — пиксели настоящие, как у обычного Firefox
       ublock    (true)  uBlock Origin в профиле
       saveTraffic (false) экономия трафика: без автозапуска медиа и загрузки заранее, видео и
-                        звук больше 50 КБ не грузятся; для повторных заходов, не для регистрации
+                        звук больше 50 КБ не загружаются; для повторных посещений, не для регистрации
 
     Для -Generate:
       -From <имя>         базовый профиль (регион/язык/GPU/таблицы берутся из него);
                           без него — пустая база (первая личность без генератора)
       -OS <windows|macos|linux>  ОС пресета (по умолчанию — ОС базы)
       -Seed <N>           seed жеребьёвки (0 — случайный)
-      -Cores <N[,N]>      жребий только среди пресетов с таким числом ядер
+      -Cores <N[,N]>      случайный выбор только среди пресетов с таким числом ядер
       -Screen <ШxВ[,..]>  ... с таким экраном пресета, например 1920x1080
       -PresetScreen       экран из пресета; по умолчанию экран личности = монитор этой машины
       -Gpu <vendor[,..]>  ... с такой видеокартой: intel, nvidia, amd, apple, software, other
-      -Preset <id>        конкретный пресет вместо жребия (id из -Presets)
+      -Preset <id>        конкретный пресет вместо случайного выбора (id из -Presets)
       -NoGpu              не подменять GPU: WebGL-строки пресета не берутся
       -Force              перезаписать существующий профиль
 
-    Свои пресеты и исключённые из жребия — presets\my-presets.json (правится в окне, раздел «Пресеты»).
+    Свои пресеты и исключённые из случайного выбора — presets\my-presets.json (правится в окне, раздел «Пресеты»).
 
-    Аргументы после параметров уходят браузеру:
+    Аргументы после параметров передаются браузеру:
       .\launch-camoufox.ps1 -Profile work -- -private-window https://example.com
 
     camoufox.cmd в корне проекта без аргументов запускает последнюю личность (-Last);
     меню профилей — .\launch-camoufox.ps1 без аргументов.
 
-    Логика (проверка, генерация, запуск) лежит в camoufox-core.ps1 и общая с окном
+    Логика (проверка, генерация, запуск) находится в camoufox-core.ps1 и общая с окном
     camoufox-gui.ps1 (camoufox-gui.cmd в корне). Здесь — ключи, текстовый вывод и TUI.
 #>
 [CmdletBinding()]
@@ -318,7 +318,7 @@ function Draw-TooSmall($Size) {
 }
 
 # Однострочный ввод внутри фрейма: Enter — коммит, Esc — отмена, Backspace — стереть.
-# $Validate(строка) возвращает $null (ok) или текст ошибки; ошибка рисуется красным inline.
+# $Validate(строка) возвращает $null (ok) или текст ошибки; ошибка выводится красным в той же строке.
 function Read-Inline([int]$X, [int]$Y, [int]$MaxLen, [string]$Prompt, [scriptblock]$Validate, [string]$Default) {
     $theme = $script:TuiTheme
     $buffer = [string]$Default
@@ -686,7 +686,7 @@ function Show-ProfileInfo([string]$Path) {
         $hardware += (Get-CoresText $s.Config['navigator.hardwareConcurrency'])
     }
     if ($s.Config['timezone']) { $hardware += [string]$s.Config['timezone'] }
-    if ($hardware) { Write-Host "Железо   : $($hardware -join ' · ')" }
+    if ($hardware) { Write-Host "Система  : $($hardware -join ' · ')" }
 
     $webgl = @()
     foreach ($prefix in 'webGl', 'webGl2') {
@@ -778,12 +778,12 @@ if (($Proxy -or $Country -or $Locale) -and !$New -and !$ProxyLines) { Fail '-Pro
 $folderMove = $PSBoundParameters.ContainsKey('Folder') -and $Profile -and !$New -and !$List -and !$Generate
 if ($PSBoundParameters.ContainsKey('Folder') -and !$New -and !$List -and !$Generate -and !$folderMove) { Fail '-Folder — с -New, -Generate, -List или с -Profile (переложить личность в папку)' }
 if ($NewFolder -and $RemoveFolder) { Fail '-NewFolder и -RemoveFolder — по одному' }
-if ($Count -and !$New -and !$ProxyLines) { Fail '-Count — только с -New (пачка) и -ProxyLines' }
+if ($Count -and !$New -and !$ProxyLines) { Fail '-Count — только с -New (пакет) и -ProxyLines' }
 if ($NoBrowserCheck -and !$New) { Fail '-NoBrowserCheck — только с -New' }
 
 if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое имя профиля: '$Profile'" }
 
-# Порядок ниже фиксирован; при нескольких режимах честно предупреждаем, какой
+# Порядок ниже фиксирован; при нескольких режимах выводится предупреждение, какой
 # из них выполнится, вместо молчаливого выбора.
 if (($NewIp -or $Repin) -and ($List -or $Presets -or $Validate -or $New -or $Generate -or $Edit -or $Info -or $ProxyAccounts -or $DryRun)) {
     Fail '-NewIp и -Repin — только с -CheckProxy или при запуске личности'
@@ -837,7 +837,7 @@ if ($List) {
 }
 
 if ($ProxyLines) {
-    if (-not $Proxy -or -not $Proxy.Trim().StartsWith('@')) { Fail 'укажите -Proxy "@учётка country=id ..." (учётка из presets\proxy-accounts.json)' }
+    if (-not $Proxy -or -not $Proxy.Trim().StartsWith('@')) { Fail 'укажите -Proxy "@имя_записи country=id ..." (учётная запись из presets\proxy-accounts.json)' }
     try {
         $ref = ConvertFrom-ProxyRefText $Proxy
         $lines = @(Get-ProxyStickyLines $ref.Account $ref.Values $(if ($Count) { $Count } else { 10 }) $LineFormat)
@@ -858,7 +858,7 @@ if ($Presets) {
         $group = @($items | Where-Object { $_.Os -eq $os })
         if (-not $group) { continue }
         $active = @($group | Where-Object { -not $_.Excluded }).Count
-        Write-Host ("{0}: {1} пресетов, в жребии {2}" -f $os, $group.Count, $active) -ForegroundColor Cyan
+        Write-Host ("{0}: {1} пресетов, участвуют в выборе {2}" -f $os, $group.Count, $active) -ForegroundColor Cyan
         foreach ($p in $group) {
             $mark = if ($p.Excluded) { '-' } else { ' ' }
             $source = if ($p.Source -eq 'own') { 'свой' } else { '' }
@@ -867,7 +867,7 @@ if ($Presets) {
             Write-Host $line -ForegroundColor $(if ($p.Excluded) { 'DarkGray' } else { 'Gray' })
         }
     }
-    Write-Host '«-» — исключён из жребия; -Generate -Preset <id> берёт и исключённый.' -ForegroundColor DarkGray
+    Write-Host '«-» — исключён из случайного выбора; -Generate -Preset <id> берёт и исключённый.' -ForegroundColor DarkGray
     return
 }
 
@@ -931,7 +931,7 @@ if ($CheckUpdate -or $Update) {
 
 if ($Backup) {
     try { $r = Backup-Identities $BackupPath } catch { Fail $_.Exception.Message }
-    Write-Host ('Бэкап: {0} ({1} файлов, {2:N0} КБ). Профили браузера в него не входят.' -f $r.Path, $r.Count, ($r.Size / 1KB)) -ForegroundColor Green
+    Write-Host ('Резервная копия: {0} ({1} файлов, {2:N0} КБ). Профили браузера в него не входят.' -f $r.Path, $r.Count, ($r.Size / 1KB)) -ForegroundColor Green
     return
 }
 
@@ -945,7 +945,7 @@ if ($ProxyAccounts) {
         if ($acc.Errors.Count -or @($acc.Accounts.Values | Where-Object { $_.Errors.Count }).Count) { exit 1 }
         return
     }
-    if (-not $acc.Exists) { Fail "нет $($acc.Path): скопируйте examples\proxy-accounts.example.json и впишите логин и пароль" }
+    if (-not $acc.Exists) { Fail "нет $($acc.Path): скопируйте examples\proxy-accounts.example.json и введите логин и пароль" }
     $acc.Errors | ForEach-Object { Write-Host "ОШИБКА: $_" -ForegroundColor Red }
     foreach ($a in $acc.Accounts.Values) {
         Write-Host ("{0}: {1}" -f $a.Name, $(if ($a.Server) { $a.Server } else { '—' })) -ForegroundColor $(if ($a.Errors.Count) { 'Yellow' } else { 'Green' })
@@ -962,10 +962,10 @@ if ($ProxyAccounts) {
 if ($CheckProxy) {
     if (-not $Profile) { Fail 'укажите -Profile <имя> (личность с прокси)' }
     if (-not (Test-Path -LiteralPath (Get-IdentityPath $Profile))) { Fail "личность не найдена: $(Get-IdentityPath $Profile)" }
-    if (-not $Json) { Write-Host "проверяю прокси '$Profile'..." -ForegroundColor DarkGray }
+    if (-not $Json) { Write-Host "проверка прокси '$Profile'..." -ForegroundColor DarkGray }
     $say = { param($t) if (-not $Json) { Write-Host "  $t" -ForegroundColor DarkGray } }
     try { $check = Test-IdentityProxy $Profile -NewIp:$NewIp -Repin:$Repin -Progress $say } catch { Fail $_.Exception.Message }
-    if (($NewIp -or $Repin) -and -not $check.IsRef) { Warn '-NewIp и -Repin действуют только для прокси через учётку: здесь адрес задан жёстко' }
+    if (($NewIp -or $Repin) -and -not $check.IsRef) { Warn '-NewIp и -Repin действуют только для прокси через учётную запись: здесь адрес задан явно' }
     $applied = $false
     if ($ApplyProxy -and $check.Diff.Count) {
         $saved = Set-IdentityFromProxyCheck $Profile $check
@@ -1010,8 +1010,8 @@ if ($CheckProxy) {
         return
     }
     $check.Diff | ForEach-Object { Write-Host "  не сходится: $_" -ForegroundColor Yellow }
-    if ($applied) { Write-Host 'вписано в личность (пояс, координаты, WebRTC; язык не трогается)' -ForegroundColor Green }
-    else { Write-Host 'вписать: добавьте -ApplyProxy' }
+    if ($applied) { Write-Host 'применено к личности (пояс, координаты, WebRTC; язык не изменяется)' -ForegroundColor Green }
+    else { Write-Host 'применить к личности: добавьте -ApplyProxy' }
     return
 }
 
@@ -1033,7 +1033,7 @@ if ($New) {
     if (-not $Proxy -and -not $Country) { Fail 'укажите -Proxy socks5://логин:пароль@host:port и/или -Country XX' }
     $os = if ($OS) { $OS } else { 'windows' }
     $proxyValue = if ($Proxy -and $Proxy.Trim().StartsWith('@')) {
-        # Через учётку: проверка и метка сеанса — внутри New-GeneratedIdentity.
+        # Через учётную запись: проверка и метка сеанса — внутри New-GeneratedIdentity.
         $bad = Test-ProxyInputText $Proxy
         if ($bad) { Fail $bad }
         $Proxy.Trim()
@@ -1045,8 +1045,8 @@ if ($New) {
         $p
     } else { $null }
     if ($Count -gt 1) {
-        # Пачка по учётке: имена Profile-1..N.
-        if ($proxyValue -isnot [string]) { Fail 'пачка (-Count) — только через учётку: -Proxy "@учётка country=id"' }
+        # Пакет по учётной записи: имена Profile-1..N.
+        if ($proxyValue -isnot [string]) { Fail 'пакет (-Count) — только через учётную запись: -Proxy "@имя_записи country=id"' }
         $ref = ConvertFrom-ProxyRefText $proxyValue
         $say = { param($t) if ($Json) { [Console]::Error.WriteLine($t) } else { Write-Host "  $t" -ForegroundColor DarkGray } }
         try { $b = New-IdentityBatch -Account $ref.Account -Values $ref.Values -Count $Count -Prefix $Profile -Folder $Folder -Os $os -SkipBrowserCheck:$NoBrowserCheck -Progress $say }
@@ -1104,7 +1104,7 @@ if ($Generate) {
     }
     if ($result.Errors.Count) { Fail ($result.Errors -join "`n") }
     $result.Warnings | ForEach-Object { Warn $_ }
-    Write-Host "создан профиль '$($result.Name)' (ОС $($result.OsKey), железо из пресета $($result.PresetId)) $(if ($From) { "из '$From'" } else { 'без базы' })"
+    Write-Host "создан профиль '$($result.Name)' (ОС $($result.OsKey), оборудование из пресета $($result.PresetId)) $(if ($From) { "из '$From'" } else { 'без базы' })"
     Show-ProfileInfo (Join-Path $ProfilesDir ($result.Name + '.json'))
     return
 }
@@ -1172,13 +1172,13 @@ $summary.Warnings | ForEach-Object { Warn $_ }
 if ($summary.Errors.Count) {
     Fail ("профиль '{0}': {1}" -f $ProfileName, ($summary.Errors -join "`n"))
 }
-if (($NewIp -or $Repin) -and -not $summary.ProxyRef) { Warn '-NewIp и -Repin действуют только для прокси через учётку (@учётка)' }
+if (($NewIp -or $Repin) -and -not $summary.ProxyRef) { Warn '-NewIp и -Repin действуют только для прокси через учётную запись (@имя_записи)' }
 
-# Прокси через учётку: перед запуском — свой IP этого захода (метка сеанса,
+# Прокси через учётную запись: перед запуском — свой IP этого подключения (метка сеанса,
 # ASN, привязка, журнал). -DryRun сеть не трогает и показывает логин с текущей меткой.
 if ($summary.ProxyRef -and -not $DryRun) {
     if ($summary.BrowserDataDir -and (Test-BrowserProfileInUse $summary.BrowserDataDir)) { Fail "браузер с личностью '$ProfileName' уже открыт" }
-    if (-not $Json) { Write-Host "прокси: подбираю IP для '$ProfileName' ($($summary.ProxyText))..." -ForegroundColor DarkGray }
+    if (-not $Json) { Write-Host "прокси: подбор IP для '$ProfileName' ($($summary.ProxyText))..." -ForegroundColor DarkGray }
     $say = { param($t) if ($Json) { [Console]::Error.WriteLine($t) } else { Write-Host "  $t" -ForegroundColor DarkGray } }
     try { $session = Resolve-IdentityProxySession $ProfileName -NewIp:$NewIp -Repin:$Repin -Progress $say } catch { Fail $_.Exception.Message }
     $session.Warnings | ForEach-Object { Warn $_ }

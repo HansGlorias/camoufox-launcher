@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "name": "Camoufox launcher proxy",
-  "description": "Прокси личности с логином и паролем, экономия трафика. Ставит лаунчер, настраивается в identities\\<имя>.json.",
+  "description": "Прокси личности с логином и паролем, экономия трафика. Устанавливается лаунчером, настраивается в identities\\<имя>.json.",
   "version": "1.1.0",
   "browser_specific_settings": {
     "gecko": { "id": "proxy@camoufox-launcher" }

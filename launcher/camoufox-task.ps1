@@ -10,18 +10,18 @@
     Итог — {"ok": true, "data": ...} или {"ok": false, "error": "..."}.
 
     Виды:
-      proxy-check     {name, newIp, repin}                Test-IdentityProxy (с учёткой — подбор метки сеанса)
+      proxy-check     {name, newIp, repin}                Test-IdentityProxy (с учётной записью — подбор метки сеанса)
       proxy-apply     {name, check}                       Set-IdentityFromProxyCheck
       provider-check  {value, login, password, protocol, country}  Test-ProxyProviderLive (поставщик из формы, до сохранения)
       browser-check   {name}                              Invoke-IdentityBrowserCheck (без окна, Marionette)
-      account-check   {name, country}                     Test-ProxyAccountLive (один заход через учётку)
+      account-check   {name, country}                     Test-ProxyAccountLive (одно подключение через учётную запись)
       batch           {account, country, values, count, prefix, folder, os}  New-IdentityBatch
       generate        {name, os, proxy, country, preset, drawnScreen, folder}  New-GeneratedIdentity (и в папку)
       releases        {}                                  релизы движка на GitHub
       engine          {args: [...]}                       install-engine.ps1 с этими ключами
       runtime         {args: [...]}                       install-runtime.ps1 с этими ключами
       update-check    {}                                  Test-LauncherUpdate (последний релиз лаунчера)
-      self-update     {}                                  Install-LauncherUpdate (поставить его поверх)
+      self-update     {}                                  Install-LauncherUpdate (установить его поверх)
 #>
 [CmdletBinding()]
 param(
@@ -73,20 +73,20 @@ try {
     $data = $null
     switch ($Kind) {
         'proxy-check' {
-            Add-Log "проверяю прокси личности $($req['name'])..."
+            Add-Log "проверка прокси личности $($req['name'])..."
             $data = Test-IdentityProxy $req['name'] -NewIp:([bool]$req['newIp']) -Repin:([bool]$req['repin']) -Progress { param($t) Add-Log $t }
         }
         'account-check' {
-            Add-Log "проверяю учётку $($req['name'])..."
+            Add-Log "проверка учётной записи $($req['name'])..."
             $data = Test-ProxyAccountLive $req['name'] $req['country']
         }
         'batch' {
-            Add-Log "пачка: $($req['count']) личностей по учётке $($req['account'])..."
+            Add-Log "пакет: $($req['count']) личностей по учётной записи $($req['account'])..."
             $data = New-IdentityBatch -Account $req['account'] -Country $req['country'] -Values $req['values'] -Count ([int]$req['count']) `
                 -Prefix $req['prefix'] -Folder $req['folder'] -Os $req['os'] -Progress { param($t) Add-Log $t }
         }
         'provider-check' {
-            Add-Log 'проверяю поставщика...'
+            Add-Log 'проверка поставщика...'
             $data = Test-ProxyProviderLive $req['value'] $req['login'] $req['password'] $req['protocol'] $req['country']
         }
         'browser-check' {
@@ -126,7 +126,7 @@ try {
             $out = $p.StandardOutput.ReadToEnd()
             $p.WaitForExit()
             if ($p.ExitCode -ne 0) { throw (($err.Result -split "`r?`n" | Where-Object { $_ }) -join ' ') }
-            # ConvertFrom-Json в PowerShell 5.1 отдаёт массив одним объектом — разворачиваем.
+            # ConvertFrom-Json в PowerShell 5.1 возвращает массив одним объектом — разворачиваем.
             $data = @((ConvertFrom-Json $out) | ForEach-Object { $_ })
         }
         'engine' {
@@ -140,7 +140,7 @@ try {
             $data = @{ code = 0 }
         }
         'update-check' {
-            Add-Log 'проверяю обновления лаунчера на GitHub...'
+            Add-Log 'проверка обновлений лаунчера на GitHub...'
             $data = Test-LauncherUpdate
         }
         'self-update' {

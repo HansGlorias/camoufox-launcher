@@ -16,7 +16,8 @@ param(
     [string[]]$Only = @(),              # только эти страницы (What)
     [string]$ExtraConfigJson = '',      # ключи config поверх личности, JSON-объект или @файл
     [string]$ExtraPrefsJson = '',       # prefs поверх плана, JSON-объект или @файл
-    [string[]]$DropConfig = @()         # ключи config личности, которые убрать
+    [string[]]$DropConfig = @(),        # ключи config личности, которые убрать
+    [string]$ChromeScript = ''          # JS-файл: выполнить в chrome-контексте после страниц (отладка), итог в chrome.json
 )
 $DropPrefs = @($DropPrefs | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 $DropConfig = @($DropConfig | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
@@ -72,6 +73,7 @@ $launch = $null; $conn = $null
 $report = [ordered]@{ identity = $Name; date = (Get-Date).ToString('yyyy-MM-dd HH:mm'); ip = $(if ($session) { $session.Ip }); headless = [bool]$Headless; pages = [ordered]@{} }
 try {
     $bargs = @('-marionette'); if ($Headless) { $bargs = @('-headless') + $bargs }
+    if ($ChromeScript) { $env:MOZ_REMOTE_ALLOW_SYSTEM_ACCESS = '1' }   # иначе Marionette не пускает в chrome-контекст
     $launch = Start-IdentityBrowser $plan $bargs -NoLast
     $conn = Connect-Marionette $port $launch.Process 90
     $s = $conn.Stream
@@ -110,6 +112,15 @@ try {
         }
         $entry.ms = [int]$t.ElapsedMilliseconds
         $report.pages[$p.What] = $entry
+    }
+    if ($ChromeScript) {
+        # Привилегированный код браузера: prefs, консоль, внутренние службы. Страницам не виден.
+        $body = Get-Content -Raw -Encoding UTF8 $ChromeScript
+        $js = "const done = arguments[arguments.length - 1];`n(async () => {`n$body`n})().then(v => done(JSON.stringify(v)), e => done(JSON.stringify('ERR ' + (e && e.message || e))));"
+        try { $id++; [void](Invoke-MarionetteCommand $s $id 'Marionette:SetContext' @{ value = 'chrome' })
+              $id++; $v = Invoke-MarionetteCommand $s $id 'WebDriver:ExecuteAsyncScript' @{ script = $js; args = @() }
+              [string]$v.value | Set-Content -Encoding UTF8 (Join-Path $OutDir 'chrome.json')
+              $id++; [void](Invoke-MarionetteCommand $s $id 'Marionette:SetContext' @{ value = 'content' }) } catch { "ERR $($_.Exception.Message)" | Set-Content -Encoding UTF8 (Join-Path $OutDir 'chrome.json') }
     }
     try { $id++; [void](Invoke-MarionetteCommand $s $id 'Marionette:Quit' @{ flags = @('eForceQuit') }) } catch { }
 } finally {

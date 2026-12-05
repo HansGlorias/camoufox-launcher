@@ -32,7 +32,7 @@ $pages = @(
     @{ What = 'probe';     Url = 'https://example.com/';                         Wait = 2 }
     @{ What = 'creepjs';   Url = 'https://abrahamjuliot.github.io/creepjs/';     Wait = 35 }
     @{ What = 'browserscan'; Url = 'https://www.browserscan.net/';               Wait = 30 }
-    @{ What = 'pixelscan'; Url = 'https://pixelscan.net/fingerprint-check';      Wait = 35 }
+    @{ What = 'pixelscan'; Url = 'https://pixelscan.net/fingerprint-check';      Wait = 55 }
     @{ What = 'sannysoft'; Url = 'https://bot.sannysoft.com/';                   Wait = 10 }
     @{ What = 'headers';   Url = 'https://httpbin.org/headers';                  Wait = 1 }
     @{ What = 'tls';       Url = 'https://tls.peet.ws/api/all';                  Wait = 2 }

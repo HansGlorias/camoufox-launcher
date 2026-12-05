@@ -20,7 +20,13 @@ const draw = () => { const c = document.createElement('canvas'); c.width = 280; 
 const a = draw().toDataURL(), b = draw().toDataURL();
 const d = draw().getContext('2d').getImageData(0, 0, 280, 60).data;
 let colored = 0; for (let i = 0; i < d.length; i += 4) if (d[i + 3] && (d[i] !== 255 || d[i + 1] !== 255 || d[i + 2] !== 255)) colored++;
-return { hashA: hash(a), hashB: hash(b), sameAcrossDraws: a === b, coloredPixels: colored, len: a.length };
+const shapes = document.createElement('canvas'); shapes.width = 120; shapes.height = 60;
+const s2 = shapes.getContext('2d'); s2.fillStyle = '#f60'; s2.fillRect(10, 5, 50, 20); s2.beginPath(); s2.arc(80, 30, 20, 0, Math.PI * 2); s2.strokeStyle = '#069'; s2.lineWidth = 3; s2.stroke();
+s2.fillStyle = 'rgba(102,204,0,0.5)'; s2.beginPath(); s2.moveTo(5, 55); s2.bezierCurveTo(30, 0, 60, 60, 115, 10); s2.fill();
+const text = document.createElement('canvas'); text.width = 240; text.height = 30;
+const t2 = text.getContext('2d'); t2.font = '16px Arial'; t2.fillStyle = '#069'; t2.textBaseline = 'top'; t2.fillText('Cwm fjordbank glyphs vext quiz', 2, 5);
+return { hashA: hash(a), hashB: hash(b), sameAcrossDraws: a === b, coloredPixels: colored, len: a.length,
+  shapes: hash(shapes.toDataURL()), text: hash(text.toDataURL()), textWidth: t2.measureText('Cwm fjordbank glyphs vext quiz').width };
 //@@ webgl
 const c = document.createElement('canvas'); c.width = 64; c.height = 64;
 const gl = c.getContext('webgl'); if (!gl) return 'no webgl';

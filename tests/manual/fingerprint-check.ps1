@@ -14,8 +14,14 @@ param(
     [hashtable]$ExtraPrefs = @{},       # prefs поверх плана (для вариантов)
     [string[]]$DropPrefs = @(),         # prefs личности, которые убрать
     [string[]]$Only = @(),              # только эти страницы (What)
-    [string]$ExtraConfigJson = ''       # ключи config поверх личности, JSON-объект
+    [string]$ExtraConfigJson = '',      # ключи config поверх личности, JSON-объект или @файл
+    [string]$ExtraPrefsJson = '',       # prefs поверх плана, JSON-объект или @файл
+    [string[]]$DropConfig = @()         # ключи config личности, которые убрать
 )
+$DropPrefs = @($DropPrefs | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+$DropConfig = @($DropConfig | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
+if ($ExtraPrefsJson.StartsWith('@')) { $ExtraPrefsJson = Get-Content -Raw -Encoding UTF8 $ExtraPrefsJson.Substring(1) }
+if ($ExtraPrefsJson) { foreach ($pr in (ConvertFrom-Json $ExtraPrefsJson).PSObject.Properties) { $ExtraPrefs[$pr.Name] = $pr.Value } }
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'launcher\camoufox-core.ps1')
 Initialize-CamoufoxEngine ''
@@ -45,13 +51,17 @@ $plan.Summary.BrowserDataDir = $tmp
 $plan.Summary.BrowserProfileArgs = @('-no-remote', '-profile', $tmp)
 if (-not $plan.UserPrefs) { $plan.UserPrefs = [ordered]@{} }
 $extra = [ordered]@{ 'marionette.port' = $port; 'browser.shell.checkDefaultBrowser' = $false; 'browser.aboutwelcome.enabled' = $false;
-    'datareporting.policy.dataSubmissionEnabled' = $false; 'browser.startup.homepage_override.mstone' = 'ignore'; 'browser.startup.page' = 0 }
+    'datareporting.policy.dataSubmissionEnabled' = $false; 'browser.startup.homepage_override.mstone' = 'ignore'; 'browser.startup.page' = 0
+    # Без «рекомендованных» prefs Marionette: они меняют поведение страницы
+    # (например, геолокация отвечала без разрешения), замер должен быть как у человека.
+    'remote.prefs.recommended' = $false }
 foreach ($k in $ExtraPrefs.Keys) { $extra[$k] = $ExtraPrefs[$k] }
 foreach ($k in $extra.Keys) { $plan.UserPrefs[$k] = $extra[$k]; $plan.Summary.Prefs[$k] = $extra[$k] }
 foreach ($k in $DropPrefs) { $plan.Summary.Prefs.Remove($k); if ($plan.UserPrefs.Contains($k)) { $plan.UserPrefs.Remove($k) } }
-if ($ExtraConfigJson) {
-    $xc = ConvertFrom-Json $ExtraConfigJson
-    foreach ($pr in $xc.PSObject.Properties) { $plan.Summary.Config[$pr.Name] = $pr.Value }
+if ($ExtraConfigJson.StartsWith('@')) { $ExtraConfigJson = Get-Content -Raw -Encoding UTF8 $ExtraConfigJson.Substring(1) }   # @файл: кавычки в -File теряются
+if ($ExtraConfigJson -or $DropConfig) {
+    if ($ExtraConfigJson) { foreach ($pr in (ConvertFrom-Json $ExtraConfigJson).PSObject.Properties) { $plan.Summary.Config[$pr.Name] = $pr.Value } }
+    foreach ($k in $DropConfig) { $plan.Summary.Config.Remove($k) }
     $plan.ConfigJson = $plan.Summary.Config | ConvertTo-Json -Depth 100 -Compress
 }
 $plan.PrefsJson = ConvertTo-AsciiJson ($plan.Summary.Prefs | ConvertTo-Json -Depth 100 -Compress)
@@ -82,6 +92,10 @@ try {
                 $nl = $sec.IndexOf("`n"); $sname = $sec.Substring(0, $nl).Trim(); $body = $sec.Substring($nl + 1)
                 $js = "const done = arguments[arguments.length - 1];`nconst hash = s => { let h = 2166136261 >>> 0; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h.toString(16); };`n(async () => {`n$body`n})().then(v => done(JSON.stringify(v)), e => done(JSON.stringify('ERR ' + (e && e.message || e))));"
                 $st = [Diagnostics.Stopwatch]::StartNew()
+                # Открытый модальный диалог: запомнить текст и закрыть (иначе скрипт его «съест»).
+                try { $id++; $alert = Invoke-MarionetteCommand $s $id 'WebDriver:GetAlertText' @{}
+                      $res["dialog-before-$sname"] = [string]$alert.value; Write-Host "  диалог перед ${sname}: $($alert.value)"
+                      $id++; [void](Invoke-MarionetteCommand $s $id 'WebDriver:DismissAlert' @{}) } catch { }
                 try { $id++; $v = Invoke-MarionetteCommand $s $id 'WebDriver:ExecuteAsyncScript' @{ script = $js; args = @() }
                       $res[$sname] = ConvertFrom-Json ([string]$v.value) } catch { $res[$sname] = 'ERR ' + $_.Exception.Message }
                 Write-Host ("  {0}: {1:0.0} с" -f $sname, $st.Elapsed.TotalSeconds)

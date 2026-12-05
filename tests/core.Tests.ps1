@@ -214,6 +214,24 @@ Describe 'Переключатели личности' {
         $plan.UserPrefs['media.peerconnection.enabled'] | Should Be $false
         $plan.Config.Contains('mediaDevices:enabled') | Should Be $false
     }
+    It 'геолокация: по умолчанию запрет без координат, geoAllow — granted с координатами' {
+        $doc = New-BaseDocument
+        $doc['prefs']['permissions.default.geo'] = 1   # так пишет camoucore
+        $doc['config']['geolocation:latitude'] = 13.6; $doc['config']['geolocation:longitude'] = 123.5
+        $plan = Get-LaunchPlan (New-TestIdentity 'geo-off' $doc)
+        $plan.UserPrefs['permissions.default.geo'] | Should Be 2
+        $plan.Prefs['permissions.default.geo'] | Should Be 2
+        $plan.UserPrefs['geo.prompt.open_system_prefs'] | Should Be $false
+        @($plan.Config.Keys | Where-Object { $_ -like 'geolocation:*' }).Count | Should Be 0
+        $plan.ConfigJson | Should Not Match 'geolocation'
+        # файл личности не меняется
+        (Get-Content (Join-Path $TestDrive 'identities\geo-off.json') -Raw) | Should Match 'geolocation:latitude'
+
+        $doc['switches'] = [ordered]@{ geoAllow = $true }
+        $plan = Get-LaunchPlan (New-TestIdentity 'geo-on' $doc)
+        $plan.UserPrefs['permissions.default.geo'] | Should Be 1
+        $plan.Config['geolocation:latitude'] | Should Be 13.6
+    }
     It 'экономия трафика: prefs в user.js и расширение без прокси; выключил — prefs уходят' {
         $doc = New-BaseDocument
         $doc['switches'] = [ordered]@{ saveTraffic = $true }

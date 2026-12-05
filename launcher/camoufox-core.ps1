@@ -675,6 +675,13 @@ $IdentitySwitches = [ordered]@{
         Default = $true; Title = 'Открывать вкладки прошлого сеанса'
         Hint = 'При запуске браузер восстанавливает вкладки, открытые при прошлом закрытии (browser.startup.page = 3). Выключено — открывается пустая страница.'
     }
+    # Движок отдаёт координаты geolocation:* сразу, мимо разрешения: при запрете
+    # (политика «блокировать новые запросы») сайт видел permissions = denied и
+    # всё равно получал координаты — противоречие видно любой странице.
+    geoAllow = @{
+        Default = $false; Title = 'Отдавать сайтам координаты личности'
+        Hint = 'Выключено: местоположение запрещено, как в Firefox с «Блокировать новые запросы на доступ к местоположению» — сайт видит запрет и получает отказ. Включено: разрешение выдано (granted) и сайт без вопроса получает координаты личности (geolocation:*). Включайте только для сайтов, которым нужна геолокация.'
+    }
     ublock = @{
         Default = $true; Title = 'uBlock Origin'
         Hint = 'Блокировщик рекламы в этой личности. Выключение удаляет uBlock из профиля вместе с его настройками.'
@@ -2675,6 +2682,18 @@ function Get-LaunchPlan([string]$Path, $ProxySession) {
         if ($sw['noWebRtc']) { $plan.UserPrefs['media.peerconnection.enabled'] = $false }
         $plan.UserPrefs['browser.startup.page'] = $(if ($sw['restoreSession']) { 3 } else { 0 })
         if ($sw['saveTraffic']) { foreach ($k in $SaveTrafficPrefs.Keys) { $plan.UserPrefs[$k] = $SaveTrafficPrefs[$k] } }
+        # Геолокация без противоречий: запрет — так запрет (координаты движку не
+        # отдаём, иначе он их выдаёт мимо разрешения), разрешение — так granted.
+        if ($sw['geoAllow']) {
+            $plan.UserPrefs['permissions.default.geo'] = 1
+        } else {
+            $plan.UserPrefs['permissions.default.geo'] = 2
+            foreach ($k in @($summary.Config.Keys)) { if ($k -like 'geolocation:*') { $summary.Config.Remove($k) } }
+        }
+        # Окно «разрешите Camoufox доступ к местоположению в настройках Windows»
+        # (служба местоположения выключена): с названием движка и не нужно —
+        # координаты берутся из личности, а не у Windows.
+        $plan.UserPrefs['geo.prompt.open_system_prefs'] = $false
         # Языки — тоже в блок лаунчера: раньше строка писалась в user.js один раз
         # при создании профиля и после правки языков личности оставалась старой.
         if ($summary.Prefs['intl.accept_languages']) {

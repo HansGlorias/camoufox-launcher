@@ -232,6 +232,24 @@ Describe 'Переключатели личности' {
         $plan.UserPrefs['permissions.default.geo'] | Should Be 1
         $plan.Config['geolocation:latitude'] | Should Be 13.6
     }
+    It 'заглушка canvas camoucore снимается при запуске, canvasNoise её оставляет' {
+        $doc = New-BaseDocument
+        $doc['prefs']['privacy.baselineFingerprintingProtection.overrides'] = '+CanvasImageExtractionPrompt,+CanvasExtractionBeforeUserInputIsBlocked,+CanvasExtractionFromThirdPartiesIsBlocked'
+        $plan = Get-LaunchPlan (New-TestIdentity 'cn-off' $doc)
+        $plan.UserPrefs['privacy.baselineFingerprintingProtection.overrides'] | Should BeExactly ''
+        $plan.PrefsJson | Should Not Match 'CanvasImageExtractionPrompt'
+        # чужие цели overrides не трогаются
+        $doc['prefs']['privacy.baselineFingerprintingProtection.overrides'] = '-JSDateTimeUTC,+CanvasImageExtractionPrompt'
+        (Get-LaunchPlan (New-TestIdentity 'cn-mixed' $doc)).UserPrefs['privacy.baselineFingerprintingProtection.overrides'] | Should BeExactly '-JSDateTimeUTC'
+
+        $doc['switches'] = [ordered]@{ canvasNoise = $true }
+        $plan = Get-LaunchPlan (New-TestIdentity 'cn-on' $doc)
+        $plan.UserPrefs.Contains('privacy.baselineFingerprintingProtection.overrides') | Should Be $false
+        $plan.Prefs['privacy.baselineFingerprintingProtection.overrides'] | Should Match 'CanvasImageExtractionPrompt'
+
+        # у личности без заглушки ключ не появляется
+        (Get-LaunchPlan (New-TestIdentity 'cn-none' (New-BaseDocument))).UserPrefs.Contains('privacy.baselineFingerprintingProtection.overrides') | Should Be $false
+    }
     It 'экономия трафика: prefs в user.js и расширение без прокси; выключил — prefs уходят' {
         $doc = New-BaseDocument
         $doc['switches'] = [ordered]@{ saveTraffic = $true }

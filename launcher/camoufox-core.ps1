@@ -682,6 +682,16 @@ $IdentitySwitches = [ordered]@{
         Default = $false; Title = 'Отдавать сайтам координаты личности'
         Hint = 'Выключено: местоположение запрещено, как в Firefox с «Блокировать новые запросы на доступ к местоположению» — сайт видит запрет и получает отказ. Включено: разрешение выдано (granted) и сайт без вопроса получает координаты личности (geolocation:*). Включайте только для сайтов, которым нужна геолокация.'
     }
+    # camoucore включает заглушку canvas (случайные пиксели при каждом чтении, как
+    # resistFingerprinting), когда личность заявляет не ту видеокарту, на которой
+    # рисует машина (VM, другой ПК). Проверки это ловят сразу: BrowserScan −10%
+    # «canvas подменён», Pixelscan «Masking detected», CreepJS «rgba noise». Без
+    # заглушки canvas как у обычного Firefox: стабилен в сеансе, между запусками
+    # меняется его собственной защитой от отпечатков (проверено на Firefox 161).
+    canvasNoise = @{
+        Default = $false; Title = 'Шум canvas (как Tor Browser / LibreWolf)'
+        Hint = 'Включено: чтение canvas и WebGL отдаёт случайные пиксели, если личность сгенерирована с заглушкой (camoucore ставит её, когда видеокарта личности не та, на которой рисует машина). Сайты видят «Firefox с защитой от отпечатков» — таких мало, проверки отмечают подмену. Выключено: пиксели настоящие, как у обычного Firefox.'
+    }
     ublock = @{
         Default = $true; Title = 'uBlock Origin'
         Hint = 'Блокировщик рекламы в этой личности. Выключение удаляет uBlock из профиля вместе с его настройками.'
@@ -709,6 +719,8 @@ $SaveTrafficPrefs = [ordered]@{
     'browser.places.speculativeConnect.enabled' = $false
 }
 $SaveTrafficLargeMediaKB = 50
+# Цели заглушки canvas camoucore (camoucore/camoufox/host_rendering.py).
+$CanvasPlaceholderTargets = @('+CanvasImageExtractionPrompt', '+CanvasExtractionBeforeUserInputIsBlocked', '+CanvasExtractionFromThirdPartiesIsBlocked')
 # Переключатели, которые убирают расширение из профиля: ключ -> gecko id.
 $SwitchAddonIds = @{ ublock = 'uBlock0@raymondhill.net' }
 
@@ -2689,6 +2701,14 @@ function Get-LaunchPlan([string]$Path, $ProxySession) {
         } else {
             $plan.UserPrefs['permissions.default.geo'] = 2
             foreach ($k in @($summary.Config.Keys)) { if ($k -like 'geolocation:*') { $summary.Config.Remove($k) } }
+        }
+        # Заглушка canvas camoucore: без переключателя canvasNoise убираю её цели из
+        # overrides. Пишу в user.js явно (пусто — значение Firefox по умолчанию):
+        # старое значение могло остаться в prefs.js профиля.
+        $fppKey = 'privacy.baselineFingerprintingProtection.overrides'
+        if (-not $sw['canvasNoise'] -and $summary.Prefs.Contains($fppKey)) {
+            $kept = @(([string]$summary.Prefs[$fppKey] -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ -and $CanvasPlaceholderTargets -notcontains $_ })
+            $plan.UserPrefs[$fppKey] = $kept -join ','
         }
         # Окно «разрешите Camoufox доступ к местоположению в настройках Windows»
         # (служба местоположения выключена): с названием движка и не нужно —

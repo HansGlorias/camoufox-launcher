@@ -677,9 +677,11 @@ function Get-BatchNames([string]$Prefix, [int]$Count) {
 # Пакет личностей по учётной записи: у каждой своя метка, первый IP, личность от
 # camoucore под него и привязка (автопривязка, если фильтр — только страна).
 # Неудачные не останавливают пакет — они в отчёте. Папка — сразу всем.
+# $StopFile: если файл появился, пакет завершается после текущей личности,
+# оставшиеся имена — в Skipped.
 function New-IdentityBatch {
     param([string]$Account, [string]$Country, $Values, [int]$Count, [string]$Prefix, [string]$Folder,
-          [string]$Os = 'windows', [switch]$SkipBrowserCheck, [scriptblock]$Progress)
+          [string]$Os = 'windows', [switch]$SkipBrowserCheck, [scriptblock]$Progress, [string]$StopFile)
     # Замыкания: внутри New-GeneratedIdentity есть свой $Progress, и блок без
     # замыкания нашёл бы его (видимость в PowerShell динамическая) и вызвал сам себя.
     $batchSay = { param($t) if ($Progress) { [void](& $Progress $t) } }.GetNewClosure()
@@ -693,9 +695,14 @@ function New-IdentityBatch {
     [void](ConvertFrom-ProxyRefText $refText)
     if ($Folder) { $Folder = ConvertTo-FolderName $Folder }
     $names = @(Get-BatchNames $Prefix $Count)
-    $created = @(); $failed = @(); $warnings = @()
+    $created = @(); $failed = @(); $warnings = @(); $skipped = @()
     $i = 0
     foreach ($name in $names) {
+        if ($StopFile -and (Test-Path -LiteralPath $StopFile)) {
+            $skipped = @($names[$i..($names.Count - 1)])
+            & $batchSay "остановлено: создание $($skipped.Count) личностей отменено"
+            break
+        }
         $i++
         & $batchSay "[$i/$Count] ${name}: $refText"
         try {
@@ -716,5 +723,5 @@ function New-IdentityBatch {
             & $batchSay "  не создана: $($_.Exception.Message)"
         }
     }
-    return [pscustomobject]@{ Created = $created; Failed = $failed; Warnings = $warnings; Folder = $Folder; Filter = $refText }
+    return [pscustomobject]@{ Created = $created; Failed = $failed; Warnings = $warnings; Skipped = $skipped; Folder = $Folder; Filter = $refText }
 }

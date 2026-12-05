@@ -28,6 +28,7 @@ $FoldersPath = Join-Path $ProfilesDir '.folders'       # папки личнос
 # Удалённые личности: файл и профиль браузера. Z: — общая папка VirtualBox,
 # корзины Windows на ней нет, поэтому своя папка на локальном диске.
 $TrashRoot   = Join-Path $env:LOCALAPPDATA 'Camoufox\Trash'
+$TrashMetaName = 'deleted.json'   # в каталоге удалённой: имя, папка, избранное (для восстановления)
 $LauncherCmd = Join-Path $Root 'camoufox.cmd'           # цель ярлыков, если Camoufox.exe нет
 $GuiCmd      = Join-Path $Root 'camoufox-gui.cmd'
 # Camoufox.exe — запуск окна и личностей без консоли; собирается из исходника
@@ -3326,6 +3327,9 @@ function Remove-Identity([string]$Name) {
         }
     }
     Copy-Item -LiteralPath $path -Destination (Join-Path $trash ($Name + '.json')) -ErrorAction Stop
+    # Для Restore-Identity: папка и избранное до удаления.
+    $meta = [ordered]@{ name = $Name; deleted = (Get-Date).ToString('s'); folder = (Get-IdentityFolder $Name); favorite = [bool](@(Get-Favorites) -ccontains $Name); profile = $profileMoved }
+    try { [IO.File]::WriteAllText((Join-Path $trash $TrashMetaName), (ConvertTo-IdentityText $meta), (New-Object Text.UTF8Encoding($false))) } catch { }
     Remove-Item -LiteralPath $path -Force
 
     Set-Favorite $Name $false
@@ -3333,6 +3337,74 @@ function Remove-Identity([string]$Name) {
     if ((Get-LastProfile) -ceq $Name) { Remove-Item -LiteralPath $LastPath -Force -ErrorAction SilentlyContinue }
     $shortcuts = Remove-IdentityShortcuts $Name
     return [pscustomobject]@{ Trash = $trash; ProfileMoved = $profileMoved; Shortcuts = $shortcuts }
+}
+
+# Удалённые личности в $TrashRoot, новые сверху. Каталог без файла личности пропускается.
+# Удалённые до появления deleted.json: имя и дата — из имени каталога, папка неизвестна.
+function Get-TrashedIdentities {
+    if (-not (Test-Path -LiteralPath $TrashRoot)) { return @() }
+    $items = foreach ($dir in @(Get-ChildItem -LiteralPath $TrashRoot -Directory -ErrorAction SilentlyContinue)) {
+        $meta = $null
+        $metaPath = Join-Path $dir.FullName $TrashMetaName
+        if (Test-Path -LiteralPath $metaPath) { try { $meta = Read-ProfileDocument $metaPath } catch { $meta = $null } }
+        $name = $null; $deleted = $dir.CreationTime
+        if ($dir.Name -match '^(\d{4}-\d{2}-\d{2} \d{6}) (.+)$') {
+            $name = $Matches[2]
+            try { $deleted = [DateTime]::ParseExact($Matches[1], 'yyyy-MM-dd HHmmss', [Globalization.CultureInfo]::InvariantCulture) } catch { }
+        }
+        if ($meta -is [System.Collections.IDictionary] -and $meta['name'] -is [string]) { $name = $meta['name'] }
+        if (-not $name -or -not (Test-Path -LiteralPath (Join-Path $dir.FullName ($name + '.json')))) { continue }
+        [pscustomobject]@{
+            Dir = $dir.FullName; Name = $name; Deleted = $deleted
+            Folder = $(if ($meta -is [System.Collections.IDictionary] -and $meta['folder'] -is [string]) { $meta['folder'] } else { '' })
+            Favorite = ($meta -is [System.Collections.IDictionary] -and $meta['favorite'] -eq $true)
+            HasProfile = (Test-Path -LiteralPath (Join-Path $dir.FullName 'profile'))
+        }
+    }
+    return @($items | Sort-Object Deleted -Descending)
+}
+
+# Возвращает личность из каталога $TrashRoot\<…>: файл в identities\, профиль браузера
+# на место, папку и избранное. $NewName — если имя уже занято. Каталог удалённой затем
+# удаляется. Сначала переносится профиль: не вышло — ничего не меняется.
+function Restore-Identity([string]$TrashDir, [string]$NewName) {
+    $item = @(Get-TrashedIdentities | Where-Object { $_.Dir -eq $TrashDir }) | Select-Object -First 1
+    if (-not $item) { throw "в папке удалённых нет личности: $TrashDir" }
+    $name = if ($NewName) { $NewName } else { $item.Name }
+    if (-not (Test-ProfileName $name)) { throw "недопустимое имя личности: '$name'" }
+    if (Test-Path -LiteralPath (Get-IdentityPath $name)) { throw "личность «$name» уже есть" }
+    $source = Join-Path $item.Dir ($item.Name + '.json')
+    $text = $null   # $null — файл копируется как есть
+    if ($name -cne $item.Name) {
+        # Профиль браузера, привязанный к прежнему имени, переходит к новому.
+        $doc = Read-ProfileDocument $source
+        if ($doc -is [System.Collections.IDictionary] -and $doc['browserProfile'] -is [System.Collections.IDictionary] -and
+            $doc['browserProfile']['directoryName'] -ceq $item.Name) {
+            $doc['browserProfile']['directoryName'] = $name
+            $text = ConvertTo-IdentityText $doc
+        }
+    }
+    $profileRestored = $false
+    if ($item.HasProfile) {
+        $target = Join-Path $BrowserProfilesRoot $name
+        if (Test-Path -LiteralPath $target) { throw "профиль браузера $target уже существует: личность не восстановлена" }
+        [void][IO.Directory]::CreateDirectory($BrowserProfilesRoot)
+        try { Move-Item -LiteralPath (Join-Path $item.Dir 'profile') -Destination $target -ErrorAction Stop }
+        catch { throw "профиль браузера не перенесён, личность не восстановлена: $($_.Exception.Message)" }
+        $profileRestored = $true
+    }
+    [void][IO.Directory]::CreateDirectory($ProfilesDir)
+    try {
+        if ($null -eq $text) { Copy-Item -LiteralPath $source -Destination (Get-IdentityPath $name) -ErrorAction Stop }
+        else { [IO.File]::WriteAllText((Get-IdentityPath $name), $text, (New-Object Text.UTF8Encoding($false))) }
+    } catch {
+        if ($profileRestored) { Move-Item -LiteralPath (Join-Path $BrowserProfilesRoot $name) -Destination (Join-Path $item.Dir 'profile') -ErrorAction SilentlyContinue }
+        throw "файл личности не записан: $($_.Exception.Message)"
+    }
+    if ($item.Folder) { try { Set-IdentityFolder @($name) $item.Folder } catch { } }
+    if ($item.Favorite) { Set-Favorite $name $true }
+    Remove-Item -LiteralPath $item.Dir -Recurse -Force -ErrorAction SilentlyContinue
+    return [pscustomobject]@{ Name = $name; ProfileRestored = $profileRestored; Folder = $item.Folder; Favorite = $item.Favorite }
 }
 
 # Ротируемые прокси через учётные записи поставщиков: шаблон логина, метка сеанса,

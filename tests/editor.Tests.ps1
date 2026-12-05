@@ -199,6 +199,57 @@ Describe 'Связанные поля' {
     }
 }
 
+Describe 'Английский первым' {
+    It 'порядок списка: английский с регионом, en, затем остальные' {
+        (ConvertTo-EnglishFirstLanguages 'pt-BR, pt') -join ',' | Should Be 'en-US,en,pt-BR,pt'
+        (ConvertTo-EnglishFirstLanguages 'id-ID,id,en-US,en') -join ',' | Should Be 'en-US,en,id-ID,id'
+        (ConvertTo-EnglishFirstLanguages 'fil-PH, fil, en-PH, en') -join ',' | Should Be 'en-PH,en,fil-PH,fil'
+        (ConvertTo-EnglishFirstLanguages 'hi-IN,hi;q=0.9,en;q=0.8') -join ',' | Should Be 'en-US,en,hi-IN,hi'
+        (ConvertTo-EnglishFirstLanguages 'en-GB, en') -join ',' | Should Be 'en-GB,en'
+        (ConvertTo-EnglishFirstLanguages '') -join ',' | Should Be 'en-US,en'
+        (ConvertTo-EnglishFirstLanguages 'ru-RU, ru, RU-ru') -join ',' | Should Be 'en-US,en,ru-RU,ru'
+    }
+    It 'личность camoucore: языки, письменность и язык интерфейса согласуются, регион поиска остаётся' {
+        $doc = [ordered]@{
+            prefs = [ordered]@{ 'intl.accept_languages' = 'kk-KZ,kk,ru'; 'intl.locale.requested' = 'kk-Cyrl-KZ'; 'browser.search.region' = 'KZ' }
+            config = [ordered]@{ 'locale:all' = 'kk-KZ, kk, ru'; 'navigator.language' = 'kk-KZ'; 'locale:language' = 'kk'; 'locale:region' = 'KZ'; 'locale:script' = 'Cyrl'; timezone = 'Asia/Almaty' }
+        }
+        $fix = @(Get-IdentityEnglishFirstFix $doc)
+        foreach ($c in $fix) { Set-IdentityDocValue $doc $c.S $c.K $c.Value }
+        $doc['config']['locale:all'] | Should Be 'en-US, en, kk-KZ, kk, ru'
+        $doc['config']['navigator.language'] | Should Be 'en-US'
+        $doc['config']['locale:language'] | Should Be 'en'
+        $doc['config']['locale:region'] | Should Be 'US'
+        $doc['config']['locale:script'] | Should Be 'Latn'
+        $doc['prefs']['intl.accept_languages'] | Should Be 'en-US,en,kk-KZ,kk,ru'
+        $doc['prefs']['intl.locale.requested'] | Should Be 'en-Latn-US'
+        $doc['prefs']['browser.search.region'] | Should Be 'KZ'
+        $doc['config']['timezone'] | Should Be 'Asia/Almaty'
+        @(Test-IdentityFieldRelations $doc).Count | Should Be 0
+        @(Get-IdentityEnglishFirstFix $doc).Count | Should Be 0
+    }
+    It 'без locale:all: список — из кода языка и региона; язык интерфейса без письменности' {
+        $doc = [ordered]@{
+            prefs = [ordered]@{ 'intl.locale.requested' = 'vi-VN' }
+            config = [ordered]@{ 'locale:language' = 'vi'; 'locale:region' = 'VN' }
+        }
+        $fix = @(Get-IdentityEnglishFirstFix $doc)
+        foreach ($c in $fix) { Set-IdentityDocValue $doc $c.S $c.K $c.Value }
+        $doc['config']['locale:all'] | Should Be 'en-US, en, vi-VN'
+        $doc['config']['locale:language'] | Should Be 'en'
+        $doc['config']['locale:region'] | Should Be 'US'
+        $doc['config'].Contains('locale:script') | Should Be $false
+        $doc['prefs']['intl.locale.requested'] | Should Be 'en-US'
+    }
+    It 'уже английский первым и всё согласовано — правок нет' {
+        $doc = [ordered]@{
+            prefs = [ordered]@{ 'intl.accept_languages' = 'en-US,en'; 'intl.locale.requested' = 'en-Latn-US' }
+            config = [ordered]@{ 'locale:all' = 'en-US, en'; 'navigator.language' = 'en-US'; 'locale:language' = 'en'; 'locale:region' = 'US'; 'locale:script' = 'Latn' }
+        }
+        @(Get-IdentityEnglishFirstFix $doc).Count | Should Be 0
+    }
+}
+
 Describe 'Место ошибки в JSON' {
     It 'правильный JSON — ошибки нет' {
         Get-JsonSyntaxError (New-RichText) | Should Be $null

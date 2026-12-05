@@ -337,6 +337,62 @@ function Get-IdentityLanguageFix($Doc) {
     return $changes
 }
 
+# Список языков с английским на первом месте: английские теги с регионом
+# (en-GB, en-IN, если генератор их дал; иначе en-US), затем en, затем остальные
+# языки в прежнем порядке. Местные языки сохраняются: язык не по стране IP —
+# признак VPN, а английский первым при местном вторым встречается часто.
+# Список уже с английским первым не меняется.
+function ConvertTo-EnglishFirstLanguages($Tags) {
+    $seen = @{}
+    $clean = @(@($Tags) | ForEach-Object { ([string]$_ -split ',') } | ForEach-Object { ($_ -replace ';.*$', '').Trim() } |
+        Where-Object { $_ -and -not $seen.ContainsKey($_.ToLowerInvariant()) } | ForEach-Object { $seen[$_.ToLowerInvariant()] = 1; $_ })
+    if (-not $clean.Count) { return @('en-US', 'en') }
+    if ($clean[0] -match '^en(-|$)') { return $clean }
+    $regional = @($clean | Where-Object { $_ -match '^en-' })
+    if (-not $regional.Count) { $regional = @('en-US') }
+    return @($regional) + @('en') + @($clean | Where-Object { $_ -notmatch '^en(-|$)' })
+}
+
+# Английский первым в личности: «Языки страницы» (locale:all) переставляются,
+# по ним согласуются основной язык, коды языка и региона, языки для сайтов и
+# Accept-Language (Get-IdentityLanguageFix). Письменность и язык интерфейса
+# меняются, только если они заданы: camoucore выводит их из основного языка
+# (en-Latn-US), иначе меню браузера останется на местном языке. Регион поиска
+# (browser.search.region) не меняется: настоящий Firefox берёт его по IP, а не по языку.
+# Итог — список правок @{ S; K; Value; Remove } (пустой, если менять нечего).
+function Get-IdentityEnglishFirstFix($Doc) {
+    $all = Get-IdentityDocValue $Doc 'config' 'locale:all'
+    $source = [string]$all.Value
+    if (-not $source) { $source = [string](Get-IdentityDocValue $Doc 'config' 'navigator.language').Value }
+    if (-not $source) {
+        $source = (@([string](Get-IdentityDocValue $Doc 'config' 'locale:language').Value, [string](Get-IdentityDocValue $Doc 'config' 'locale:region').Value) | Where-Object { $_ }) -join '-'
+    }
+    $tags = @(ConvertTo-EnglishFirstLanguages $source)
+    $text = $tags -join ', '
+    $copy = ConvertTo-DeepHashtable $Doc
+    $changes = @()
+    $current = @(($source -split ',') | ForEach-Object { ($_ -replace ';.*$', '').Trim() } | Where-Object { $_ }) -join ', '
+    if (-not $all.Present -or $current -cne $text) {
+        $changes += @{ S = 'config'; K = 'locale:all'; Value = $text; Remove = $false }
+        Set-IdentityDocValue $copy 'config' 'locale:all' $text
+    }
+    $changes += @(Get-IdentityLanguageFix $copy)
+    foreach ($c in $changes) { if ($c['K'] -ne 'locale:all') { Set-IdentityDocValue $copy $c['S'] $c['K'] $c['Value'] } }
+    $first = $tags[0]
+    if ($first -match '^([a-zA-Z]{2,3})(?:-([A-Za-z]{4}))?(?:-([A-Za-z]{2}|\d{3}))?$') {
+        $lang = $Matches[1].ToLowerInvariant(); $region = if ($Matches[3]) { $Matches[3].ToUpperInvariant() } else { '' }
+        $script = if ($Matches[2]) { (Get-Culture).TextInfo.ToTitleCase($Matches[2].ToLowerInvariant()) } else { 'Latn' }
+        $scriptKey = Get-IdentityDocValue $copy 'config' 'locale:script'
+        if ($scriptKey.Present -and [string]$scriptKey.Value -cne $script) { $changes += @{ S = 'config'; K = 'locale:script'; Value = $script; Remove = $false } }
+        $requested = Get-IdentityDocValue $copy 'prefs' 'intl.locale.requested'
+        if ($requested.Present) {
+            $want = (@($lang, $(if ($scriptKey.Present) { $script }), $region) | Where-Object { $_ }) -join '-'
+            if ([string]$requested.Value -cne $want) { $changes += @{ S = 'prefs'; K = 'intl.locale.requested'; Value = $want; Remove = $false } }
+        }
+    }
+    return $changes
+}
+
 # Проверки связанных полей, которых нет в Get-ProfileSummary (или которые он не
 # привязывает к полю). Итог — список @{ Ids = @('config|…'); Text; Tone = warn|err }.
 function Test-IdentityFieldRelations($Doc) {

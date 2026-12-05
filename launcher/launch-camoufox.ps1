@@ -49,6 +49,8 @@
                           новая личность через camoucore под страну выхода прокси (нужен
                           install-runtime.cmd); без -Proxy — под -Country; -PresetScreen — экран
                           от генератора, а не монитор; -Force — перезаписать.
+                          -EnglishFirst — английский первым языком, языки страны — за ним
+                          (en-US, en, pt-BR, pt); то же для пакета (-Count)
                           Через учётную запись: -Proxy "@dataimpulse country=id city=jakarta asn=7713"
       -ProxyAccounts      учётные записи поставщиков прокси (presets\proxy-accounts.json) и их ошибки
       -New -Profile pref -Proxy "@имя_записи country=id" -Count 5 [-Folder x]
@@ -65,6 +67,8 @@
       -Warmup [-WarmupSet common,google,microsoft]  запуск с сайтами для прогрева профиля во
                           вкладках (presets\warmup-sites.json; по умолчанию — сайты страны
                           личности); прогрев записывается в журнал профиля, см. -Info
+      -CheckSites [-CheckSet ip]  запуск с сайтами проверки IP во вкладках (2ip.io, BrowserLeaks;
+                          раздел checks в presets\warmup-sites.json); в журнал прогрева не записывается
       -AddResult <итог> -Profile x -Service Outlook [-Note "текст"]  записать итог регистрации или
                           проверки входа: registered (зарегистрирована), phone (запрошен телефон),
                           captcha (капча), blocked (отказ в регистрации), alive (вход работает),
@@ -72,6 +76,17 @@
                           условия: машина, IP прокси, возраст профиля, прогрев, uBlock, видеокарта
       -Results [-Profile x] [-Service y]  журнал результатов (identities\.results) и сводка по
                           сервисам: попытки, регистрации, телефон, отказы, живые через 7 дней
+      Туннели — локальные прокси поверх ссылок VPN-сервисов (presets\tunnels.json, ядро sing-box:
+      install-runtime.cmd -SingBox). Личности задаётся -Proxy tunnel:имя (в окне — так же):
+      -Tunnels            туннели, их порты 127.0.0.1:N и состояние ядра
+      -AddTunnel "vless://...#Название" [-TunnelName nl]  добавить ссылки (несколько — по строке,
+                          или путь к файлу со ссылками); имя — из названия в ссылке, порт — свободный
+      -RemoveTunnel x     удалить туннель (нельзя, пока на нём есть личности)
+      -RenameTunnel x -TunnelName y  переименовать; личности на нём переписываются на новое имя
+      -CheckTunnel [-TunnelName x]  адрес выхода, страна и ASN каждого туннеля (или одного)
+      -TunnelStart / -TunnelStop  запустить (перезапустить) или остановить ядро туннелей
+      -Subscription имя [-SubscriptionUrl https://...]  добавить подписку VPN-сервиса или обновить
+                          её туннели: те же названия сохраняют имя и порт, новые добавляются
 
     Личность с прокси через учётную запись (@имя_записи) перед каждым запуском проверяет IP:
     метка сеанса -> адрес выхода -> страна, пояс, ASN, расстояние до привязки и
@@ -156,6 +171,7 @@ param(
     [string]$Proxy,
     [string]$Country,
     [string]$Locale,
+    [switch]$EnglishFirst,
     [switch]$NewIp,
     [switch]$Repin,
     [switch]$ProxyAccounts,
@@ -167,10 +183,22 @@ param(
     [ValidateSet('url', 'hpup', 'uphp')][string]$LineFormat = 'url',
     [switch]$Warmup,
     [string[]]$WarmupSet,
+    [switch]$CheckSites,
+    [string[]]$CheckSet,
     [ValidateSet('registered', 'phone', 'captcha', 'blocked', 'alive', 'suspended')][string]$AddResult,
     [string]$Service,
     [string]$Note,
     [switch]$Results,
+    [switch]$Tunnels,
+    [string]$AddTunnel,
+    [string]$TunnelName,
+    [string]$RemoveTunnel,
+    [string]$RenameTunnel,
+    [switch]$CheckTunnel,
+    [switch]$TunnelStart,
+    [switch]$TunnelStop,
+    [string]$Subscription,
+    [string]$SubscriptionUrl,
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$BrowserArgs
 )
 
@@ -797,6 +825,7 @@ if (-not $Exe) { $engineProblem = Get-EngineProblem; if ($engineProblem) { Warn 
 if ($Strict -and (!$Validate -or $List)) { Fail 'используйте -Strict только с -Validate' }
 if ($ApplyProxy -and !$CheckProxy) { Fail 'используйте -ApplyProxy только с -CheckProxy' }
 if (($Proxy -or $Country -or $Locale) -and !$New -and !$ProxyLines) { Fail '-Proxy, -Country и -Locale — только для -New' }
+if ($EnglishFirst -and !$New) { Fail '-EnglishFirst — только для -New' }
 # -Profile x -Folder y без других режимов — переложить личность в папку.
 $folderMove = $PSBoundParameters.ContainsKey('Folder') -and $Profile -and !$New -and !$List -and !$Generate
 if ($PSBoundParameters.ContainsKey('Folder') -and !$New -and !$List -and !$Generate -and !$folderMove) { Fail '-Folder — с -New, -Generate, -List или с -Profile (переложить личность в папку)' }
@@ -811,7 +840,8 @@ if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое
 if (($NewIp -or $Repin) -and ($List -or $Presets -or $Validate -or $New -or $Generate -or $Edit -or $Info -or $ProxyAccounts -or $DryRun)) {
     Fail '-NewIp и -Repin — только с -CheckProxy или при запуске личности'
 }
-$modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'AddResult', 'Results','CheckProxy', 'CheckBrowser', 'New', 'Generate', 'Edit', 'Info', 'Menu'
+$modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'AddResult', 'Results',
+    'Tunnels', 'AddTunnel', 'RemoveTunnel', 'RenameTunnel', 'CheckTunnel', 'TunnelStart', 'TunnelStop', 'Subscription', 'CheckProxy', 'CheckBrowser', 'New', 'Generate', 'Edit', 'Info', 'Menu'
 $given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
 if ($given.Count -gt 1) {
     Warn ("указано несколько режимов (" + ($given -join ', ') + "): выполняется " + $given[0])
@@ -1020,6 +1050,91 @@ if ($ProxyAccounts) {
     return
 }
 
+function Write-TunnelList {
+    $all = Read-Tunnels
+    $all.Errors | ForEach-Object { Write-Host "ОШИБКА: $_" -ForegroundColor Red }
+    if (-not $all.Tunnels.Count) { Write-Host "туннелей нет ($($all.Path)): -AddTunnel `"vless://...`"" }
+    foreach ($t in $all.Tunnels.Values) {
+        $color = if ($t.Errors.Count) { 'Yellow' } elseif ($t.Missing) { 'DarkYellow' } else { 'Green' }
+        Write-Host ('{0,-16} {1}:{2,-6} {3,-22} {4}:{5}  {6}' -f $t.Name, $TunnelHost, $t.Port, $t.Kind, $t.Server, $t.ServerPort, $t.Title) -ForegroundColor $color
+        if ($t.Subscription) { Write-Host "  подписка $($t.Subscription)$(if ($t.Missing) { ' · в подписке больше нет, оставлен для личностей' })" -ForegroundColor DarkGray }
+        $t.Errors | ForEach-Object { Write-Host "  ! $_" -ForegroundColor Yellow }
+    }
+    foreach ($s in $all.Subscriptions.Values) { Write-Host "подписка $($s.Name): обновлена $($s.Updated)" -ForegroundColor DarkGray }
+    $st = Get-TunnelCoreState
+    $core = if (-not $st.Installed) { 'sing-box не установлен: install-runtime.cmd -SingBox' } elseif ($st.Running) { "работает (PID $($st.Pid), с $($st.Started))" } else { 'остановлено: запустится само при проверке или запуске личности' }
+    Write-Host "ядро: $core" -ForegroundColor DarkGray
+}
+
+if ($Tunnels -or $AddTunnel -or $RemoveTunnel -or $RenameTunnel -or $CheckTunnel -or $TunnelStart -or $TunnelStop -or $Subscription) {
+    try {
+        if ($AddTunnel) {
+            $text = if ((Test-Path -LiteralPath $AddTunnel -PathType Leaf)) { [IO.File]::ReadAllText((Resolve-Path -LiteralPath $AddTunnel).Path, [Text.Encoding]::UTF8) } else { $AddTunnel }
+            $r = Add-Tunnels $text $TunnelName
+            if ($Json) { $r | ConvertTo-Json -Depth 4; return }
+            foreach ($a in $r.Added) { Write-Host ("добавлен {0}: {1}:{2} -> {3} {4} {5}" -f $a.Name, $TunnelHost, $a.Port, $a.Kind, $a.Server, $a.Title) -ForegroundColor Green }
+            foreach ($s in $r.Skipped) { Write-Host "уже есть: $($s.Name)" -ForegroundColor DarkGray }
+            foreach ($f in $r.Failed) { Write-Host "не добавлен $($f.Link): $($f.Error)" -ForegroundColor Red }
+            if ($r.Added.Count) { Write-Host 'личности: -Proxy tunnel:имя (в окне — поле прокси)' -ForegroundColor DarkGray }
+            if ($r.Failed.Count) { exit 1 }
+            return
+        }
+        if ($RemoveTunnel) { Remove-Tunnel $RemoveTunnel; Write-Host "туннель «$RemoveTunnel» удалён" -ForegroundColor Green; return }
+        if ($RenameTunnel) {
+            if (-not $TunnelName) { Fail 'укажите новое имя: -TunnelName' }
+            $users = @(Rename-Tunnel $RenameTunnel $TunnelName)
+            Write-Host ("туннель «{0}» переименован в «{1}»{2}" -f $RenameTunnel, $TunnelName, $(if ($users.Count) { ", личности переписаны: $($users -join ', ')" } else { '' })) -ForegroundColor Green
+            return
+        }
+        if ($Subscription) {
+            $r = Update-TunnelSubscription $Subscription $SubscriptionUrl
+            if ($Json) { $r | ConvertTo-Json -Depth 4; return }
+            foreach ($a in $r.Added) { Write-Host ("добавлен {0}: {1}:{2} -> {3} {4}" -f $a.Name, $TunnelHost, $a.Port, $a.Kind, $a.Title) -ForegroundColor Green }
+            if ($r.Updated.Count) { Write-Host "обновлены: $($r.Updated -join ', ')" }
+            if ($r.Removed.Count) { Write-Host "удалены (нет в подписке): $($r.Removed -join ', ')" }
+            if ($r.Kept.Count) { Write-Host "нет в подписке, оставлены для личностей: $($r.Kept -join ', ')" -ForegroundColor Yellow }
+            foreach ($f in $r.Failed) { Write-Host "не добавлен $($f.Link): $($f.Error)" -ForegroundColor Red }
+            Write-Host "подписка «$Subscription»: туннелей $(@((Read-Tunnels).Tunnels.Values | Where-Object { $_.Subscription -eq $Subscription -and -not $_.Missing }).Count)" -ForegroundColor DarkGray
+            return
+        }
+        if ($TunnelStop) { $was = Stop-TunnelCore; Write-Host $(if ($was) { 'ядро туннелей остановлено' } else { 'ядро туннелей не работало' }) -ForegroundColor Green; return }
+        if ($TunnelStart) {
+            $r = Start-TunnelCore -Force
+            Write-Host ("ядро туннелей {0}: PID {1}, порты {2}" -f $(if ($r.Restarted) { 'перезапущено' } else { 'запущено' }), $r.State.Pid, (@($r.State.Ports) -join ', ')) -ForegroundColor Green
+            return
+        }
+        if ($CheckTunnel) {
+            $names = if ($TunnelName) { @($TunnelName) } else { @((Read-Tunnels).Tunnels.Keys) }
+            if (-not $names.Count) { Fail 'туннелей нет: -AddTunnel "vless://..."' }
+            $out = @(); $bad = 0
+            foreach ($n in $names) {
+                if (-not $Json) { Write-Host "проверка $n..." -ForegroundColor DarkGray }
+                $c = Test-TunnelLive $n
+                if (-not $c.Ok) { $bad++ }
+                $out += $c
+                if ($Json) { continue }
+                if ($c.Ok) {
+                    Write-Host ("{0}: {1} ({2} мс)" -f $n, $c.Text, $c.Ms) -ForegroundColor Green
+                    if ($c.Info.Hosting) { Write-Host '  адрес дата-центра: для регистраций хуже домашнего (резидентного) прокси' -ForegroundColor Yellow }
+                } else { Write-Host "${n}: $($c.Error)" -ForegroundColor Red }
+            }
+            if ($Json) { $out | ConvertTo-Json -Depth 5 }
+            if ($bad) { exit 1 }
+            return
+        }
+        if ($Json) {
+            $all = Read-Tunnels
+            [pscustomobject]@{
+                Path = $all.Path; Errors = @($all.Errors); Core = (Get-TunnelCoreState)
+                Tunnels = @($all.Tunnels.Values | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Port = $_.Port; Kind = $_.Kind; Server = $_.Server; ServerPort = $_.ServerPort; Title = $_.Title; Subscription = $_.Subscription; Missing = $_.Missing; Errors = @($_.Errors) } })
+            } | ConvertTo-Json -Depth 5
+            return
+        }
+        Write-TunnelList
+    } catch { Fail $_.Exception.Message }
+    return
+}
+
 if ($CheckProxy) {
     if (-not $Profile) { Fail 'укажите -Profile <имя> (личность с прокси)' }
     if (-not (Test-Path -LiteralPath (Get-IdentityPath $Profile))) { Fail "личность не найдена: $(Get-IdentityPath $Profile)" }
@@ -1098,6 +1213,11 @@ if ($New) {
         $bad = Test-ProxyInputText $Proxy
         if ($bad) { Fail $bad }
         $Proxy.Trim()
+    } elseif ($Proxy -and (Test-TunnelRefValue $Proxy)) {
+        # Через туннель: в личность записывается имя, порт берётся при каждом запуске.
+        $bad = Test-ProxyInputText $Proxy
+        if ($bad) { Fail $bad }
+        [ordered]@{ tunnel = (Get-TunnelRefName $Proxy) }
     } elseif ($Proxy) {
         # Как в окне: логин и пароль — отдельными полями, не в адресе.
         try { $spec = ConvertTo-ProxySpec $Proxy.Trim() } catch { Fail $_.Exception.Message }
@@ -1110,7 +1230,7 @@ if ($New) {
         if ($proxyValue -isnot [string]) { Fail 'пакет (-Count) — только через учётную запись: -Proxy "@имя_записи country=id"' }
         $ref = ConvertFrom-ProxyRefText $proxyValue
         $say = { param($t) if ($Json) { [Console]::Error.WriteLine($t) } else { Write-Host "  $t" -ForegroundColor DarkGray } }
-        try { $b = New-IdentityBatch -Account $ref.Account -Values $ref.Values -Count $Count -Prefix $Profile -Folder $Folder -Os $os -SkipBrowserCheck:$NoBrowserCheck -Progress $say }
+        try { $b = New-IdentityBatch -Account $ref.Account -Values $ref.Values -Count $Count -Prefix $Profile -Folder $Folder -Os $os -EnglishFirst:$EnglishFirst -SkipBrowserCheck:$NoBrowserCheck -Progress $say }
         catch { Fail $_.Exception.Message }
         if ($Json) { $b | ConvertTo-Json -Depth 5; if ($b.Failed.Count) { exit 1 }; return }
         foreach ($c in $b.Created) {
@@ -1125,7 +1245,7 @@ if ($New) {
     }
     try {
         $r = New-GeneratedIdentity -Name $Profile -Os $os -Proxy $proxyValue -Country $Country -Locale $Locale `
-            -DrawnScreen:$PresetScreen -Force:$Force -SkipBrowserCheck:$NoBrowserCheck -Progress { param($t) if (-not $Json) { Write-Host "  $t" -ForegroundColor DarkGray } }
+            -DrawnScreen:$PresetScreen -EnglishFirst:$EnglishFirst -Force:$Force -SkipBrowserCheck:$NoBrowserCheck -Progress { param($t) if (-not $Json) { Write-Host "  $t" -ForegroundColor DarkGray } }
     } catch { Fail $_.Exception.Message }
     if ($r.Saved -and $Folder) { Set-IdentityFolder @($r.Name) $Folder }
     if ($Json) {
@@ -1280,14 +1400,16 @@ if ($DryRun) {
 }
 
 $warmupPlan = $null
-if ($Warmup -or $WarmupSet) {
-    $sets = @($WarmupSet | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
-    if (-not $sets.Count) { $sets = @('common') }
-    $warmupPlan = Get-WarmupPlan $summary $sets
-    if (@($warmupPlan.Errors | Where-Object { $_ -like 'набора прогрева*' }).Count) { Fail ($warmupPlan.Errors -join "`n") }
+$isCheckSites = [bool]($CheckSites -or $CheckSet)
+if (($Warmup -or $WarmupSet) -and $isCheckSites) { Fail '-Warmup и -CheckSites вместе не используются: запустите их по очереди' }
+if ($Warmup -or $WarmupSet -or $isCheckSites) {
+    $sets = @(@(if ($isCheckSites) { $CheckSet } else { $WarmupSet }) | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $warmupPlan = Get-WarmupPlan $summary $sets -Check:$isCheckSites
+    $what = if ($isCheckSites) { 'сайты проверки' } else { 'прогрев' }
+    if ($warmupPlan.Missing.Count) { Fail ($warmupPlan.Errors -join "`n") }
     $warmupPlan.Errors | ForEach-Object { Warn $_ }
-    if (-not $warmupPlan.Urls.Count) { Fail 'прогрев: в выбранных наборах нет адресов' }
-    if (-not $warmupPlan.CountryListed) {
+    if (-not $warmupPlan.Urls.Count) { Fail "${what}: в выбранных наборах нет адресов" }
+    if (-not $isCheckSites -and -not $warmupPlan.CountryListed) {
         Warn $(if ($warmupPlan.Country) { "прогрев: сайтов страны $($warmupPlan.Country) нет в списке, используются общие" } else { 'прогрев: страна личности не определена, используются общие сайты' })
     }
     $BrowserArgs = @($BrowserArgs | Where-Object { $_ }) + $warmupPlan.Urls
@@ -1296,8 +1418,10 @@ if ($Warmup -or $WarmupSet) {
 try { $launch = Start-IdentityBrowser $plan $BrowserArgs } catch { Fail $_.Exception.Message }
 $process = $launch.Process
 if ($warmupPlan) {
-    try { Add-WarmupLogEntry $summary $warmupPlan } catch { Warn "журнал прогрева не записан: $($_.Exception.Message)" }
-    if (-not $Json) { Write-Host ("прогрев: $($warmupPlan.Titles -join ', ') · вкладок $($warmupPlan.Urls.Count)") }
+    if (-not $warmupPlan.Check) {
+        try { Add-WarmupLogEntry $summary $warmupPlan } catch { Warn "журнал прогрева не записан: $($_.Exception.Message)" }
+    }
+    if (-not $Json) { Write-Host ("${what}: $($warmupPlan.Titles -join ', ') · вкладок $($warmupPlan.Urls.Count)") }
 }
 
 if ($Json) {

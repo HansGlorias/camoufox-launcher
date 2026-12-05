@@ -30,3 +30,6 @@ __pycache__/
 /presets/my-proxy-providers.json.bak
 # Свои наборы сайтов прогрева (готовые — presets\warmup-sites.json в git)
 /presets/my-warmup-sites.json
+# Туннели: ссылки VPN-сервисов (vless:// и др.) с ключами доступа
+/presets/tunnels.json
+/presets/tunnels.json.bak

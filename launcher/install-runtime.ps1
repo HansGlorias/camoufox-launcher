@@ -12,6 +12,9 @@
                                      она больше не обновляется посреди проверки прокси
       install-runtime.cmd -UpdateAsn    только база ASN (DB-IP ASN Lite, ~5 МБ): провайдер
                                      по IP для привязки ротируемых прокси
+      install-runtime.cmd -SingBox   только ядро туннелей sing-box (~33 МБ, версия и SHA256
+                                     закреплены ниже): локальные прокси поверх ссылок vless://,
+                                     vmess://, trojan://, ss://, hysteria2://, tuic:// (tunnels.ps1)
 
     runtime\ находится рядом с лаунчером (на Z:, общей папке VirtualBox), поэтому
     виртуальная машина и хост используют одну копию и загружают всё один раз. В git не хранится.
@@ -24,6 +27,7 @@
                                   проверке прокси, обновляется -UpdateGeoip
       runtime\data\asn\           база ASN (DB-IP ASN Lite, CC BY 4.0, обновляется раз в
                                   месяц): -UpdateAsn или -UpdateGeoip
+      runtime\sing-box\           ядро туннелей sing-box (SagerNet, GPL-3.0) — только по -SingBox
       runtime\runtime.json        что и когда поставлено
 
     Модель fpgen (scrapfly) устанавливает сам camoucore при первом запуске генератора,
@@ -35,6 +39,7 @@ param(
     [switch]$Force,
     [switch]$UpdateGeoip,
     [switch]$UpdateAsn,
+    [switch]$SingBox,
     [string]$PythonVersion = '3.14.10',
     [string]$CamoucoreVersion = '0.6.3'
 )
@@ -192,6 +197,49 @@ function Update-AsnDatabase {
     Say ('База ASN: {0} ({1:N1} МБ) <- {2}' -f $AsnDb, ((Get-Item $AsnDb).Length / 1MB), $got) 'Green'
 }
 
+# ---- ядро туннелей sing-box -----------------------------------------------
+#
+# Релиз SagerNet/sing-box на GitHub, архив windows-amd64. Версия и SHA256 закреплены
+# (SHA256 — из сведений о файле релиза GitHub): другой архив не устанавливается.
+$SingBoxVersion = '1.14.7'
+$SingBoxSha256  = '61b1041bf371c8c275fca15987419110a1a4f4fae3221d89b40c6b4b84cb9924'
+$SingBoxDir     = Join-Path $RuntimeDir 'sing-box'
+
+function Get-FileSha256Hex([string]$Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash.ToLowerInvariant() }
+
+function Install-SingBox {
+    $name = "sing-box-$SingBoxVersion-windows-amd64"
+    $zip = Join-Path $CacheDir "$name.zip"
+    [void][IO.Directory]::CreateDirectory($CacheDir)
+    if ((Test-Path $zip) -and (Get-FileSha256Hex $zip) -ne $SingBoxSha256) {
+        Say 'Архив sing-box в кэше не совпадает с закреплённым SHA256 — загрузка заново' 'Yellow'
+        Remove-Item $zip -Force
+    }
+    if (-not (Test-Path $zip)) {
+        $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+        $url = "https://github.com/SagerNet/sing-box/releases/download/v$SingBoxVersion/$name.zip"
+        Say "Загрузка sing-box $SingBoxVersion (~33 МБ) с GitHub..."
+        & $curl -L --fail --retry 3 -o "$zip.part" $url
+        if ($LASTEXITCODE -ne 0) { throw "curl: код $LASTEXITCODE" }
+        if ((Get-FileSha256Hex "$zip.part") -ne $SingBoxSha256) { Remove-Item "$zip.part" -Force; throw 'SHA256 архива sing-box не совпал с закреплённым — архив удалён' }
+        Move-Item "$zip.part" $zip -Force
+        Say 'SHA256 совпал' 'Green'
+    }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $tmp = Join-Path $RuntimeDir '.sing-box-unpack'
+    if (Test-Path $tmp) { Remove-Item $tmp -Recurse -Force }
+    [IO.Compression.ZipFile]::ExtractToDirectory($zip, $tmp)
+    $exe = Get-ChildItem $tmp -Recurse -Filter 'sing-box.exe' | Select-Object -First 1
+    if (-not $exe) { Remove-Item $tmp -Recurse -Force; throw 'в архиве нет sing-box.exe' }
+    # Работающее ядро держит exe: замена — после его остановки.
+    $running = @(Get-Process sing-box -ErrorAction SilentlyContinue | Where-Object { try { $_.Path -like "$SingBoxDir\*" } catch { $false } })
+    if ($running.Count) { Remove-Item $tmp -Recurse -Force; throw 'ядро туннелей запущено из runtime\sing-box: остановите его (окно туннелей → «Остановить» или camoufox.cmd -TunnelStop) и повторите' }
+    if (Test-Path $SingBoxDir) { Remove-Item $SingBoxDir -Recurse -Force }
+    Move-Item $exe.Directory.FullName $SingBoxDir
+    Remove-Item $tmp -Recurse -Force -ErrorAction SilentlyContinue
+    Say "sing-box $SingBoxVersion -> $SingBoxDir" 'Green'
+}
+
 # ---- режимы ------------------------------------------------------------
 
 try {
@@ -202,8 +250,14 @@ try {
         $mmdb = @(Get-ChildItem (Join-Path $RuntimeDir 'data\geoip\mmdb') -Filter '*.mmdb' -File -ErrorAction SilentlyContinue)
         Say "GeoIP:     $(if ($mmdb.Count) { 'скачана {0:yyyy-MM-dd}' -f ($mmdb | Sort-Object LastWriteTime | Select-Object -Last 1).LastWriteTime } else { 'нет (скачается при первой проверке прокси)' })"
         Say "ASN:       $(if (Test-Path $AsnDb) { 'скачана {0:yyyy-MM-dd}' -f (Get-Item $AsnDb).LastWriteTime } else { 'нет (install-runtime.cmd -UpdateAsn)' })"
+        Say "sing-box:  $(if (Test-Path (Join-Path $SingBoxDir 'sing-box.exe')) { "есть ($SingBoxDir)" } else { 'нет (install-runtime.cmd -SingBox: нужен только для туннелей)' })"
         if (Test-Path $StampFile) { Say (Get-Content $StampFile -Raw -Encoding UTF8) 'DarkGray' }
         exit $(if ($state.Python -and $state.Camoucore) { 0 } else { 1 })
+    }
+    if ($SingBox) {
+        [void][IO.Directory]::CreateDirectory($RuntimeDir)
+        Install-SingBox
+        exit 0
     }
     if ($UpdateAsn -and -not $UpdateGeoip) {
         Update-AsnDatabase

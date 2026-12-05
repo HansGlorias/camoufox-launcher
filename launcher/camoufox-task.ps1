@@ -15,9 +15,11 @@
       provider-check  {value, login, password, protocol, country}  Test-ProxyProviderLive (поставщик из формы, до сохранения)
       browser-check   {name}                              Invoke-IdentityBrowserCheck (без окна, Marionette)
       account-check   {name, country}                     Test-ProxyAccountLive (одно подключение через учётную запись)
-      batch           {account, country, values, count, prefix, folder, os}  New-IdentityBatch
+      batch           {account, country, values, count, prefix, folder, os, englishFirst}  New-IdentityBatch
                       (файл <задача>.stop рядом с запросом — завершить после текущей личности)
-      generate        {name, os, proxy, country, preset, drawnScreen, folder}  New-GeneratedIdentity (и в папку)
+      generate        {name, os, proxy, country, preset, drawnScreen, englishFirst, folder}  New-GeneratedIdentity (и в папку)
+      tunnel-check    {name}                              Test-TunnelLive (пусто — все туннели), итог — список
+      tunnel-subscription {name, url}                     Update-TunnelSubscription (загрузка подписки VPN-сервиса)
       releases        {}                                  релизы движка на GitHub
       engine          {args: [...]}                       install-engine.ps1 с этими ключами
       runtime         {args: [...]}                       install-runtime.ps1 с этими ключами
@@ -84,7 +86,7 @@ try {
         'batch' {
             Add-Log "пакет: $($req['count']) личностей по учётной записи $($req['account'])..."
             $data = New-IdentityBatch -Account $req['account'] -Country $req['country'] -Values $req['values'] -Count ([int]$req['count']) `
-                -Prefix $req['prefix'] -Folder $req['folder'] -Os $req['os'] -Progress { param($t) Add-Log $t } `
+                -Prefix $req['prefix'] -Folder $req['folder'] -Os $req['os'] -EnglishFirst:([bool]$req['englishFirst']) -Progress { param($t) Add-Log $t } `
                 -StopFile ($Request -replace '\.req\.json$', '.stop')
         }
         'provider-check' {
@@ -106,7 +108,7 @@ try {
         }
         'generate' {
             $r = New-GeneratedIdentity -Name $req['name'] -Os $req['os'] -Proxy $req['proxy'] -Country $req['country'] `
-                -Preset:([bool]$req['preset']) -DrawnScreen:([bool]$req['drawnScreen']) -Progress { param($t) Add-Log $t }
+                -Preset:([bool]$req['preset']) -DrawnScreen:([bool]$req['drawnScreen']) -EnglishFirst:([bool]$req['englishFirst']) -Progress { param($t) Add-Log $t }
             if ($r.Saved -and $req['folder']) { Set-IdentityFolder @($r.Name) $req['folder'] }
             $data = [ordered]@{
                 name = $r.Name; saved = $r.Saved; ip = $(if ($r.Ip) { [string]$r.Ip } else { $null })
@@ -115,6 +117,19 @@ try {
                 os = $r.Summary.OS; screen = $r.Summary.Screen; gpu = $r.Summary.GPU; langs = $r.Summary.LangList; tz = $r.Summary.TimeZone
                 browserOk = $r.BrowserOk; browserError = $r.BrowserError
             }
+        }
+        'tunnel-check' {
+            $names = if ($req['name']) { @($req['name']) } else { @((Read-Tunnels).Tunnels.Keys) }
+            $list = @()
+            foreach ($n in $names) {
+                Add-Log "проверка туннеля $n..."
+                $list += Test-TunnelLive $n
+            }
+            $data = $list
+        }
+        'tunnel-subscription' {
+            Add-Log "загрузка подписки $($req['name'])..."
+            $data = Update-TunnelSubscription $req['name'] $req['url']
         }
         'releases' {
             $psi = New-Object Diagnostics.ProcessStartInfo

@@ -848,6 +848,8 @@ function Get-IdentityProxyJournal([string]$Name, [string]$SessionId, [int]$Count
 
 # curl через прокси. Логин — во временном конфиге, не в командной строке.
 function Invoke-ProxyCurl($Proxy, [string]$Url, [int]$TimeoutSec = 20) {
+    # Прокси туннеля: сначала ядро sing-box (tunnels.ps1).
+    Confirm-TunnelReady $Proxy
     $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
     # write-out: код ответа прокси на CONNECT и код ответа — с --fail curl
     # пишет про 407 лишь «HTTP response code said error» без номера.

@@ -180,6 +180,8 @@ function Merge-Profile([System.Collections.IDictionary]$Document) {
 
 function ConvertTo-ProxySpec($Value) {
     if ($null -eq $Value) { return $null }
+    # Туннель (tunnels.ps1): 'tunnel:nl' или {tunnel: 'nl'} -> socks5://127.0.0.1:порт туннеля.
+    if (Test-TunnelRefValue $Value) { return Get-TunnelProxySpec (Get-TunnelRefName $Value) }
     $user = $null; $pass = $null
     if ($Value -is [string]) { $server = $Value }
     elseif ($Value -is [System.Collections.IDictionary]) {
@@ -460,6 +462,7 @@ function Test-IdentityProxy([string]$Name, [switch]$NewIp, [switch]$Repin, [scri
             Warnings = @($s.Warnings); Attempts = @($s.Attempts | ForEach-Object { '{0}: {1}{2}' -f $_.Label, $(if ($_.Ip) { "$($_.Ip) " } else { '' }), $(if ($_.Problems.Count) { '— ' + ($_.Problems -join '; ') } else { '— подходит' }) })
         }
     }
+    if ($summary.Tunnel -and -not $summary.Proxy) { throw "туннель личности '$Name': $($summary.ProxyRefError)" }
     if (-not $summary.Proxy) { throw "у личности '$Name' нет прокси (поле proxy)" }
     $exit = Get-ProxyExitIp $summary.Proxy
     $geo = $null; $geoError = $null
@@ -515,7 +518,7 @@ function Set-IdentityFromProxyCheck([string]$Name, $Check) {
 # по адресу выхода. $Country — создать личность под страну без прокси или вместо неё.
 function New-GeneratedIdentity {
     param([string]$Name, [string]$Os = 'windows', $Proxy, [string]$Country, [string]$Locale,
-          [switch]$Preset, [switch]$DrawnScreen, [switch]$Force, [switch]$SkipBrowserCheck, [scriptblock]$Progress)
+          [switch]$Preset, [switch]$DrawnScreen, [switch]$EnglishFirst, [switch]$Force, [switch]$SkipBrowserCheck, [scriptblock]$Progress)
     if (-not (Test-ProfileName $Name)) { throw "недопустимое имя: '$Name'" }
     $path = Get-IdentityPath $Name
     if ((Test-Path -LiteralPath $path) -and -not $Force) { throw "личность '$Name' уже есть" }
@@ -580,6 +583,7 @@ function New-GeneratedIdentity {
 
     $doc = [ordered]@{}
     if ($ref) { $doc['proxy'] = ConvertFrom-ProxyRef $ref; if ($pin) { $doc['proxyPin'] = ConvertFrom-ProxyPin $pin } }
+    elseif ($Proxy -and (Test-TunnelRefValue $Proxy)) { $doc['proxy'] = [ordered]@{ tunnel = (Get-TunnelRefName $Proxy) } }
     elseif ($Proxy) { $doc['proxy'] = $Proxy }
     $doc['generated'] = [ordered]@{
         by = 'camoucore ' + (Get-RuntimeCamoucoreVersion); source = $gen['info']['source']
@@ -591,6 +595,13 @@ function New-GeneratedIdentity {
     if ($exit -and -not $ref) { $doc['proxyCheck'] = [ordered]@{ ip = $exit.Ip; country = $geo['country']; checked = (Get-Date).ToString('yyyy-MM-dd HH:mm') } }
     $doc['prefs'] = $prefs
     $doc['config'] = $config
+    # Английский первым: языки страны выхода остаются за ним (Get-IdentityEnglishFirstFix).
+    if ($EnglishFirst) {
+        foreach ($c in @(Get-IdentityEnglishFirstFix $doc)) { Set-IdentityDocValue $doc $c['S'] $c['K'] $c['Value'] }
+        $doc['generated']['englishFirst'] = $true
+        if ($doc['config']['locale:all']) { $doc['generated']['locale'] = $gen['info']['locale'] = [string]$doc['config']['locale:all'] }
+        & $say "английский первым: $($doc['config']['locale:all'])"
+    }
     $saved = Save-IdentityText $Name (ConvertTo-IdentityText $doc)
     # Проверка браузером: curl-проверка прошла, но открывает ли страницы сам
     # браузер личности. Не открыл — личность с замечанием (browserCheck).
@@ -667,6 +678,13 @@ function Set-IdentityProxy([string]$Name, [string]$Text) {
         }
         $new = [ordered]@{ proxy = (ConvertFrom-ProxyRef $ref) }
         if ($keepPin -and $doc.Contains('proxyPin')) { $new['proxyPin'] = $doc['proxyPin'] }
+        foreach ($k in $doc.Keys) { if ($k -notin 'proxy', 'proxyCheck', 'proxyPin') { $new[$k] = $doc[$k] } }
+        $doc = $new
+    } elseif (Test-TunnelRefValue $Text) {
+        # Через туннель: адрес и порт берутся из presets\tunnels.json при каждом запуске.
+        $tunnel = Get-TunnelRefName $Text
+        [void](Get-Tunnel $tunnel)
+        $new = [ordered]@{ proxy = [ordered]@{ tunnel = $tunnel } }
         foreach ($k in $doc.Keys) { if ($k -notin 'proxy', 'proxyCheck', 'proxyPin') { $new[$k] = $doc[$k] } }
         $doc = $new
     } elseif ($Text.Trim()) {
@@ -841,6 +859,7 @@ function Backup-Identities([string]$ZipPath) {
     }
     if (Test-Path -LiteralPath $MyPresetsFile) { $files += @{ Path = $MyPresetsFile; Entry = 'presets/my-presets.json' } }
     if (Test-Path -LiteralPath $ProxyAccountsFile) { $files += @{ Path = $ProxyAccountsFile; Entry = 'presets/proxy-accounts.json' } }
+    if (Test-Path -LiteralPath $TunnelsFile) { $files += @{ Path = $TunnelsFile; Entry = 'presets/tunnels.json' } }
     $ownWarmup = Join-Path $DataDir 'my-warmup-sites.json'
     if (Test-Path -LiteralPath $ownWarmup) { $files += @{ Path = $ownWarmup; Entry = 'presets/my-warmup-sites.json' } }
     if (-not $files.Count) { throw 'нечего сохранять: в identities\ нет файлов' }
@@ -870,7 +889,7 @@ $LauncherStateDir = Join-Path $env:LOCALAPPDATA 'Camoufox'
 $LauncherSettingsPath = Join-Path $LauncherStateDir 'settings.json'
 $UpdateStatePath  = Join-Path $LauncherStateDir 'update-check.json'
 # Что обновление не трогает (пути от корня, через \; * — всё внутри).
-$UpdateKeep = @('identities\*', 'presets\my-presets.json', 'presets\proxy-accounts.json', 'engine\*', 'runtime\*', 'addons\*')
+$UpdateKeep = @('identities\*', 'presets\my-presets.json', 'presets\proxy-accounts.json', 'presets\tunnels.json', 'engine\*', 'runtime\*', 'addons\*')
 
 # Версия этой копии: version.txt из релиза; в git-клоне — git describe; иначе $null.
 function Get-LauncherVersion {
@@ -1390,7 +1409,8 @@ function Get-ProfileSummary([string]$Path) {
         Proxy    = $null
         ProxyText = 'нет'
         ProxyRef = $null          # прокси через учётную запись (proxy-session.ps1)
-        ProxyRefError = $null     # учётная запись не найдена или шаблон не собирается
+        ProxyRefError = $null     # учётная запись (туннель) не найдена или шаблон не собирается
+        Tunnel   = $null          # прокси через туннель: имя из presets\tunnels.json (tunnels.ps1)
         ProxyPin = $null
         ProxyCheck = $null
         BrowserCheck = $null      # проверка браузером (Test-IdentityBrowser): ok, date, ip, error
@@ -1432,6 +1452,13 @@ function Get-ProfileSummary([string]$Path) {
                 $summary.ProxyRef = ConvertTo-ProxyRef $document['proxy']
                 $summary.ProxyText = Format-ProxyRefText $summary.ProxyRef
                 try { $summary.Proxy = Get-ProxyRefSpec $summary.ProxyRef (Get-ProxyAccount $summary.ProxyRef.Account) $summary.ProxyRef.N }
+                catch { $summary.ProxyRefError = $_.Exception.Message }
+            } elseif (Test-TunnelRefValue $document['proxy']) {
+                # Туннель удалён или его ссылка сломана — предупреждение, как у учётной записи;
+                # запуск без прокси такой личности запрещён (Start-IdentityBrowser).
+                $summary.Tunnel = Get-TunnelRefName $document['proxy']
+                $summary.ProxyText = "tunnel:$($summary.Tunnel)"
+                try { $summary.Proxy = Get-TunnelProxySpec $summary.Tunnel }
                 catch { $summary.ProxyRefError = $_.Exception.Message }
             } else {
                 $summary.Proxy = ConvertTo-ProxySpec $document['proxy']
@@ -1530,7 +1557,7 @@ function Get-ProfileSummary([string]$Path) {
         if ($summary.Proxy -and -not $summary.ProxyRef -and -not $config['webrtc:ipv4'] -and -not $config['webrtc:ipv6']) {
             $problems.Warnings = @($problems.Warnings) + 'прокси есть, а webrtc:ipv4 нет: WebRTC покажет не адрес выхода прокси. «Проверить прокси» → «Применить к личности» задаст его'
         }
-        if (($summary.Proxy -or $summary.ProxyRef) -and -not $summary.BrowserDataDir) {
+        if (($summary.Proxy -or $summary.ProxyRef -or $summary.Tunnel) -and -not $summary.BrowserDataDir) {
             $problems.Errors = @($problems.Errors) + 'прокси работает только с browserProfile.mode = isolated (своя папка профиля)'
         }
         if ($summary.ProxyRefError) { $problems.Warnings = @($problems.Warnings) + "прокси: $($summary.ProxyRefError)" }
@@ -2808,6 +2835,12 @@ function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs, [switch]$NoLast) {
     if ($summary.ProxyRef -and -not $Plan.ProxySession) {
         throw "личность '$($Plan.Name)' с прокси через учётную запись запускается только после проверки IP (Resolve-IdentityProxySession)"
     }
+    # Туннель: без него браузер пошёл бы напрямую; ядро sing-box запускается здесь,
+    # если ещё не работает или список туннелей изменился.
+    if ($summary.Tunnel) {
+        if (-not $summary.Proxy) { throw "туннель личности '$($Plan.Name)': $($summary.ProxyRefError)" }
+        Confirm-TunnelReady $summary.Proxy
+    }
     # Браузеру — рабочий адрес шлюза, тот же, через который прошла проверка
     # (Get-ProxyGatewayHost): сам Firefox из нескольких адресов берёт один.
     if ($summary.Proxy -and $Plan.UserPrefs) {
@@ -3429,3 +3462,5 @@ function Restore-Identity([string]$TrashDir, [string]$NewName) {
 . (Join-Path $PSScriptRoot 'warmup.ps1')
 # Журнал результатов: итоги регистраций и проверок входа с условиями на момент записи.
 . (Join-Path $PSScriptRoot 'results.ps1')
+# Туннели: локальные прокси поверх ссылок VPN-сервисов (vless, vmess, trojan, ss, hysteria2, tuic) через sing-box.
+. (Join-Path $PSScriptRoot 'tunnels.ps1')

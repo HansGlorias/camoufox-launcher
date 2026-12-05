@@ -681,7 +681,7 @@ function Get-BatchNames([string]$Prefix, [int]$Count) {
 # оставшиеся имена — в Skipped.
 function New-IdentityBatch {
     param([string]$Account, [string]$Country, $Values, [int]$Count, [string]$Prefix, [string]$Folder,
-          [string]$Os = 'windows', [switch]$SkipBrowserCheck, [scriptblock]$Progress, [string]$StopFile)
+          [string]$Os = 'windows', [switch]$EnglishFirst, [switch]$SkipBrowserCheck, [scriptblock]$Progress, [string]$StopFile)
     # Замыкания: внутри New-GeneratedIdentity есть свой $Progress, и блок без
     # замыкания нашёл бы его (видимость в PowerShell динамическая) и вызвал сам себя.
     $batchSay = { param($t) if ($Progress) { [void](& $Progress $t) } }.GetNewClosure()
@@ -706,7 +706,7 @@ function New-IdentityBatch {
         $i++
         & $batchSay "[$i/$Count] ${name}: $refText"
         try {
-            $r = New-GeneratedIdentity -Name $name -Os $Os -Proxy $refText -SkipBrowserCheck:$SkipBrowserCheck -Progress $inner
+            $r = New-GeneratedIdentity -Name $name -Os $Os -Proxy $refText -EnglishFirst:$EnglishFirst -SkipBrowserCheck:$SkipBrowserCheck -Progress $inner
             if (-not $r.Saved) { throw ('не записано: ' + ($r.Summary.Errors -join '; ')) }
             if ($Folder) { Set-IdentityFolder @($name) $Folder }
             $pin = $null

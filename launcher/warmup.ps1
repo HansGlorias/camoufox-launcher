@@ -14,7 +14,9 @@
     наборы — сайты страны личности и экосистемы Google, Microsoft и Anthropic (Claude).
 
     Наборы — presets\warmup-sites.json (в git), свои — presets\my-warmup-sites.json
-    (вне git; тот же ключ набора или страны заменяет готовый). Журнал прогревов
+    (вне git; тот же ключ набора или страны заменяет готовый). Там же раздел checks —
+    сайты проверки IP (2ip.io, BrowserLeaks): запуск с ними устроен так же, но в
+    журнал прогревов не записывается. Журнал прогревов
     хранится в профиле браузера (camoufox-warmup.json): он относится к cookies
     профиля, а не к файлу личности, и удаляется вместе с профилем.
     Подключается точкой в конце camoufox-core.ps1.
@@ -26,42 +28,51 @@ $WarmupFile = if ($env:CAMOUFOX_WARMUP_SITES) { $env:CAMOUFOX_WARMUP_SITES } els
 $WarmupLogName = 'camoufox-warmup.json'
 $WarmupLogMax = 50
 $WarmupDefaultCountry = '*'
+$WarmupDefaultCheck = 'ip'
 
 function Test-WarmupUrl([string]$Url) {
     return $Url -match '^https?://[A-Za-z0-9.-]+(:\d+)?(/\S*)?$'
 }
 
-# Наборы и страны: готовые, поверх — свои. Итог: Sets (ключ -> набор), Countries
-# (код -> Google, Sites), Errors (ошибки файлов и полей).
+# Раздел наборов файла (sets или checks) — в $Target; ошибки — в $Res.Errors.
+function Add-WarmupSetSection($Section, [string]$SectionName, [string]$Leaf, $Target, $Res) {
+    if ($null -eq $Section) { return }
+    if ($Section -isnot [System.Collections.IDictionary]) { throw "${SectionName}: нужен объект { ""ключ"": { ""title"", ""urls"" } }" }
+    $what = if ($SectionName -eq 'checks') { 'набор проверки' } else { 'набор' }
+    foreach ($k in @($Section.Keys)) {
+        if ($k.StartsWith('_')) { continue }
+        $v = $Section[$k]
+        if ($k -notmatch '^[a-z0-9][a-z0-9_-]*$') { $Res.Errors += "${Leaf}: $what '$k' — латиница в нижнем регистре, цифры, дефис"; continue }
+        if ($v -isnot [System.Collections.IDictionary]) { $Res.Errors += "${Leaf}: $what '$k' — нужен объект"; continue }
+        $urls = @($v['urls'] | Where-Object { $_ } | ForEach-Object { [string]$_ })
+        $bad = @($urls | Where-Object { $_ -ne '{country}' -and -not (Test-WarmupUrl ($_ -replace '\{google\}', 'www.google.com')) })
+        if (-not $urls.Count) { $Res.Errors += "${Leaf}: $what '$k' без адресов (urls)"; continue }
+        if ($bad.Count) { $Res.Errors += "${Leaf}: $what '$k', неверные адреса: $($bad -join ', ')"; continue }
+        $pick = 0
+        if ($null -ne $v['pick']) {
+            if ((Test-Number $v['pick']) -and [int]$v['pick'] -ge 1) { $pick = [int]$v['pick'] }
+            else { $Res.Errors += "${Leaf}: $what '$k', pick — целое число от 1" }
+        }
+        $Target[$k] = [pscustomobject]@{
+            Key = $k; Title = $(if ([string]$v['title']) { [string]$v['title'] } else { $k }); Hint = [string]$v['hint']
+            Pick = $pick; Urls = $urls
+        }
+    }
+}
+
+# Наборы и страны: готовые, поверх — свои. Итог: Sets (ключ -> набор прогрева),
+# Checks (ключ -> набор сайтов проверки), Countries (код -> Google, Sites), Errors
+# (ошибки файлов и полей).
 function Read-WarmupSites {
-    $res = [pscustomobject]@{ Sets = [ordered]@{}; Countries = [ordered]@{}; Errors = @() }
+    $res = [pscustomobject]@{ Sets = [ordered]@{}; Checks = [ordered]@{}; Countries = [ordered]@{}; Errors = @() }
     foreach ($path in @($WarmupBuiltinFile, $WarmupFile)) {
         if (-not (Test-Path -LiteralPath $path)) { continue }
         $leaf = Split-Path $path -Leaf
         try {
             $doc = Read-ProfileDocument $path
-            if ($doc -isnot [System.Collections.IDictionary]) { throw 'нужен объект { "sets": { ... }, "countries": { ... } }' }
-            $sets = $doc['sets']
-            if ($null -ne $sets -and $sets -isnot [System.Collections.IDictionary]) { throw 'sets: нужен объект { "ключ": { "title", "urls" } }' }
-            foreach ($k in @(if ($sets) { $sets.Keys })) {
-                if ($k.StartsWith('_')) { continue }
-                $v = $sets[$k]
-                if ($k -notmatch '^[a-z0-9][a-z0-9_-]*$') { $res.Errors += "${leaf}: набор '$k' — латиница в нижнем регистре, цифры, дефис"; continue }
-                if ($v -isnot [System.Collections.IDictionary]) { $res.Errors += "${leaf}: набор '$k' — нужен объект"; continue }
-                $urls = @($v['urls'] | Where-Object { $_ } | ForEach-Object { [string]$_ })
-                $bad = @($urls | Where-Object { $_ -ne '{country}' -and -not (Test-WarmupUrl ($_ -replace '\{google\}', 'www.google.com')) })
-                if (-not $urls.Count) { $res.Errors += "${leaf}: в наборе '$k' нет адресов (urls)"; continue }
-                if ($bad.Count) { $res.Errors += "${leaf}: в наборе '$k' неверные адреса: $($bad -join ', ')"; continue }
-                $pick = 0
-                if ($null -ne $v['pick']) {
-                    if ((Test-Number $v['pick']) -and [int]$v['pick'] -ge 1) { $pick = [int]$v['pick'] }
-                    else { $res.Errors += "${leaf}: набор '$k', pick — целое число от 1" }
-                }
-                $res.Sets[$k] = [pscustomobject]@{
-                    Key = $k; Title = $(if ([string]$v['title']) { [string]$v['title'] } else { $k }); Hint = [string]$v['hint']
-                    Pick = $pick; Urls = $urls
-                }
-            }
+            if ($doc -isnot [System.Collections.IDictionary]) { throw 'нужен объект { "sets": { ... }, "checks": { ... }, "countries": { ... } }' }
+            Add-WarmupSetSection $doc['sets'] 'sets' $leaf $res.Sets $res
+            Add-WarmupSetSection $doc['checks'] 'checks' $leaf $res.Checks $res
             $countries = $doc['countries']
             if ($null -ne $countries -and $countries -isnot [System.Collections.IDictionary]) { throw 'countries: нужен объект { "ID": { "google", "sites" } }' }
             foreach ($k in @(if ($countries) { $countries.Keys })) {
@@ -102,27 +113,32 @@ function Get-IdentityCountry($Summary) {
 }
 
 # Адреса для прогрева. Sets — ключи наборов по порядку; повторы адресов
-# убираются. Итог: Country, CountryListed (есть ли сайты этой страны), Sets, Titles,
-# Urls, Errors. Случайный выбор (pick) каждый раз свой: прогревы разных личностей и
-# разных дней не совпадают.
-function Get-WarmupPlan($Summary, [string[]]$Sets = @('common')) {
+# убираются. -Check — наборы сайтов проверки (раздел checks, по умолчанию ip).
+# Итог: Check, Country, CountryListed (есть ли сайты этой страны), Sets, Titles, Urls,
+# Missing (неизвестные ключи), Errors. Случайный выбор (pick) каждый раз свой:
+# прогревы разных личностей и разных дней не совпадают.
+function Get-WarmupPlan($Summary, [string[]]$Sets, [switch]$Check) {
+    if (-not @($Sets | Where-Object { $_ }).Count) { $Sets = if ($Check) { @($WarmupDefaultCheck) } else { @('common') } }
     $data = Read-WarmupSites
+    $source = if ($Check) { $data.Checks } else { $data.Sets }
+    $kind = if ($Check) { 'набора проверки' } else { 'набора прогрева' }
     $country = Get-IdentityCountry $Summary
     $entry = if ($country -and $data.Countries.Contains($country)) { $data.Countries[$country] } else { $data.Countries[$WarmupDefaultCountry] }
     $fallback = $data.Countries[$WarmupDefaultCountry]
     $google = if ($entry -and $entry.Google) { $entry.Google } elseif ($fallback -and $fallback.Google) { $fallback.Google } else { 'www.google.com' }
     $countrySites = if ($entry -and $entry.Sites.Count) { $entry.Sites } elseif ($fallback) { $fallback.Sites } else { @() }
     $plan = [pscustomobject]@{
-        Country = $country; CountryListed = [bool]($country -and $data.Countries.Contains($country))
-        Sets = @(); Titles = @(); Urls = @(); Errors = @($data.Errors)
+        Check = [bool]$Check; Country = $country; CountryListed = [bool]($country -and $data.Countries.Contains($country))
+        Sets = @(); Titles = @(); Urls = @(); Missing = @(); Errors = @($data.Errors)
     }
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($key in @($Sets | Where-Object { $_ } | ForEach-Object { $_.Trim().ToLowerInvariant() } | Select-Object -Unique)) {
-        if (-not $data.Sets.Contains($key)) {
-            $plan.Errors += "набора прогрева '$key' нет (есть: $(@($data.Sets.Keys) -join ', '))"
+        if (-not $source.Contains($key)) {
+            $plan.Missing += $key
+            $plan.Errors += "$kind '$key' нет (есть: $(if ($source.Count) { @($source.Keys) -join ', ' } else { 'ни одного' }))"
             continue
         }
-        $set = $data.Sets[$key]
+        $set = $source[$key]
         $urls = @(foreach ($u in $set.Urls) {
             if ($u -eq '{country}') { $countrySites } else { $u -replace '\{google\}', $google }
         })
@@ -150,7 +166,9 @@ function Read-WarmupLog($Summary) {
     } catch { return @() }
 }
 
+# Запуск с сайтами проверки (Plan.Check) прогревом не считается и не записывается.
 function Add-WarmupLogEntry($Summary, $Plan) {
+    if ($Plan.PSObject.Properties['Check'] -and $Plan.Check) { return }
     $path = Get-WarmupLogPath $Summary
     if (-not $path) { return }
     $entries = New-Object System.Collections.ArrayList

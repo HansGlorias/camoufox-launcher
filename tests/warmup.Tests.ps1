@@ -1,7 +1,8 @@
 ﻿#Requires -Version 5.1
 <#
     Тесты прогрева профиля (launcher\warmup.ps1) на Pester 3.4: страна личности,
-    выбор адресов по наборам, свои наборы поверх готовых, журнал в профиле браузера.
+    выбор адресов по наборам, свои наборы поверх готовых, сайты проверки IP,
+    журнал в профиле браузера.
     Браузер не запускается; файлы — в TestDrive:.
 #>
 
@@ -80,6 +81,44 @@ Describe 'Прогрев профиля' {
             $data.Sets.Contains('bad') | Should Be $false
             ($data.Errors -join ' ') | Should Match 'неверные адреса'
         } finally { Remove-Item -LiteralPath $WarmupFile -Force }
+    }
+
+    It 'сайты проверки IP: набор ip по умолчанию, 2ip.io и BrowserLeaks' {
+        $data = Read-WarmupSites
+        @($data.Checks.Keys) -contains 'ip' | Should Be $true
+        @($data.Sets.Keys) -contains 'ip' | Should Be $false
+        $plan = Get-WarmupPlan (New-TestSummary @{}) -Check
+        $plan.Check | Should Be $true
+        $plan.Errors.Count | Should Be 0
+        $plan.Sets -join ',' | Should Be 'ip'
+        $plan.Urls -contains 'https://2ip.io/' | Should Be $true
+        $plan.Urls -contains 'https://browserleaks.com/ip' | Should Be $true
+    }
+
+    It 'неизвестный набор проверки — ошибка и Missing' {
+        $plan = Get-WarmupPlan (New-TestSummary @{}) @('nope') -Check
+        $plan.Urls.Count | Should Be 0
+        $plan.Missing -join ',' | Should Be 'nope'
+        ($plan.Errors -join ' ') | Should Match "набора проверки 'nope' нет \(есть: ip"
+    }
+
+    It 'свой файл: набор проверки заменяет готовый' {
+        $own = '{ "checks": { "ip": { "title": "Свой IP", "urls": ["https://example.org/ip"] } } }'
+        [IO.File]::WriteAllText($WarmupFile, $own, (New-Object System.Text.UTF8Encoding($false)))
+        try {
+            $plan = Get-WarmupPlan (New-TestSummary @{}) @('ip') -Check
+            $plan.Errors.Count | Should Be 0
+            $plan.Urls -join ' ' | Should Be 'https://example.org/ip'
+            $plan.Titles[0] | Should Be 'Свой IP'
+        } finally { Remove-Item -LiteralPath $WarmupFile -Force }
+    }
+
+    It 'запуск с сайтами проверки в журнал прогрева не пишется' {
+        $dir = Join-Path $TestDrive 'profile-check'
+        $s = New-TestSummary @{ BrowserDataDir = $dir }
+        Add-WarmupLogEntry $s (Get-WarmupPlan $s -Check)
+        (Get-WarmupState $s).Count | Should Be 0
+        Test-Path -LiteralPath (Join-Path $dir 'camoufox-warmup.json') | Should Be $false
     }
 
     It 'журнал в профиле браузера: запись и сводка' {

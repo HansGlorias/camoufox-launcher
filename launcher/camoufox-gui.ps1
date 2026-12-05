@@ -1097,6 +1097,10 @@ function Add-SettingsGroup([string]$Id, [string]$Title, $Rows, $Actions, [string
         $b.ToolTip = 'Основной язык, коды языка и региона, языки для сайтов и Accept-Language — по первому полю «Языки страницы»'
         $b.Margin = '6,0,0,0'
         [void]$actionsPanel.Children.Add($b)
+        $b = New-Button 'Английский первым' ([string][char]0xE774) { Invoke-SettingsEnglishFirst } $null 'BtnGhost'
+        $b.ToolTip = 'Английский — в начало «Языков страницы» (en-US, en; en-GB или en-IN, если он уже в списке), остальные языки — за ним. Основной язык, регион, языки для сайтов, Accept-Language и язык интерфейса согласуются по новому списку'
+        $b.Margin = '6,0,0,0'
+        [void]$actionsPanel.Children.Add($b)
     }
     if ($Id -eq 'screen' -and (Get-DisplayScreen)) {
         $b = New-Button 'Экран по монитору' ([string][char]0xE7F4) { Invoke-SettingsScreenFix } $null 'BtnGhost'
@@ -1109,7 +1113,7 @@ function Add-SettingsGroup([string]$Id, [string]$Title, $Rows, $Actions, [string
 function Add-SettingsProxyGroup {
     $s = $script:Current
     if (-not $s) { return }
-    $text = if ($s.ProxyRef) { "через учётную запись: $($s.ProxyText)" } elseif ($s.Proxy) { $s.ProxyText } else { 'нет: браузер подключается напрямую (или через VPN машины)' }
+    $text = if ($s.ProxyRef) { "через учётную запись: $($s.ProxyText)" } elseif ($s.Tunnel) { "через туннель: $($s.ProxyText)" } elseif ($s.Proxy) { $s.ProxyText } else { 'нет: браузер подключается напрямую (или через VPN машины)' }
     $row = @{ Border = (New-Object System.Windows.Controls.Border); Field = @{ L = 'Прокси'; K = 'proxy'; H = '' }; Hay = "прокси proxy $text"; Group = 'proxy' }
     $row.Border.Padding = '8,4,8,4'
     $sp = New-Object System.Windows.Controls.StackPanel
@@ -1593,6 +1597,19 @@ function Invoke-SettingsLanguageFix {
     Set-Status ("Языки согласованы по списку: " + (($fix | ForEach-Object { $_['K'] }) -join ', ') + ' — не сохранено') 'warn'
 }
 
+# Кнопка группы «Язык и регион»: английский первым (Get-IdentityEnglishFirstFix).
+function Invoke-SettingsEnglishFirst {
+    Push-SettingsPending
+    $st = $script:Set
+    $fix = @(Get-IdentityEnglishFirstFix $st.Doc)
+    if (-not $fix.Count) { Set-Status 'Английский уже первый, языки согласованы' 'ok'; return }
+    Invoke-SettingsApply $fix
+    foreach ($c in $fix) { $id = "$($c['S'])|$($c['K'])"; if ($st.Rows.Contains($id)) { Set-SettingsEditorValue $st.Rows[$id] } }
+    Update-SettingsFilter
+    $all = [string](Get-IdentityDocValue $st.Doc 'config' 'locale:all').Value
+    Set-Status "Английский первым: $all; изменены $(($fix | ForEach-Object { $_['K'] }) -join ', ') — не сохранено" 'warn'
+}
+
 # Кнопка группы «Экран и окно».
 function Invoke-SettingsScreenFix {
     Push-SettingsPending
@@ -1628,7 +1645,8 @@ function Save-EditorUi {
 
 # ---- действия ---------------------------------------------------------
 
-function Start-CurrentIdentity([string[]]$WarmupSets) {
+# $WarmupSets — наборы прогрева, с -Check — наборы сайтов проверки IP.
+function Start-CurrentIdentity([string[]]$WarmupSets, [switch]$Check) {
     $s = $script:Current
     if (-not $s) { return }
     $name = $s.Name
@@ -1646,11 +1664,14 @@ function Start-CurrentIdentity([string[]]$WarmupSets) {
     # Прогрев: адреса выбираются сейчас и ждут запуска (после проверки прокси тоже).
     # Обычный запуск снимает план, оставшийся от неудачного прогрева.
     $script:PendingWarmup.Remove($name)
-    if ($WarmupSets) {
-        $warm = Get-WarmupPlan $plan.Summary $WarmupSets
-        if (-not $warm.Urls.Count) { Set-Status "«$name» не запущена: в наборе прогрева нет адресов" 'err'; return }
+    if ($WarmupSets -or $Check) {
+        $warm = Get-WarmupPlan $plan.Summary $WarmupSets -Check:$Check
+        if (-not $warm.Urls.Count) {
+            $why = if ($warm.Missing.Count) { $warm.Errors[-1] } elseif ($Check) { 'в наборе проверки нет адресов' } else { 'в наборе прогрева нет адресов' }
+            Set-Status "«$name» не запущена: $why" 'err'; return
+        }
         # Замечания прогрева — в строку состояния при запуске (проверка прокси очищает WarnLog).
-        if (-not $warm.CountryListed) {
+        if (-not $Check -and -not $warm.CountryListed) {
             $warm.Errors += $(if ($warm.Country) { "сайтов страны $($warm.Country) нет в списке прогрева, открыты общие" } else { 'страна личности не определена, открыты общие сайты' })
         }
         $script:PendingWarmup[$name] = $warm
@@ -1693,7 +1714,9 @@ function Start-PlannedIdentity($Plan) {
         $tone = 'warn'
     }
     if ($Plan.ProxySession) { $message += " · IP $($Plan.ProxySession.Ip), сеанс $($Plan.ProxySession.Label)" }
-    if ($warm) {
+    if ($warm -and $warm.Check) {
+        $message += " · сайты проверки: $($warm.Titles -join ', '), вкладок $($warm.Urls.Count)"
+    } elseif ($warm) {
         try { Add-WarmupLogEntry $Plan.Summary $warm } catch { [void]$script:WarnLog.Add("журнал прогрева не записан: $($_.Exception.Message)") }
         $message += " · прогрев: $($warm.Titles -join ', '), вкладок $($warm.Urls.Count)"
     }
@@ -1861,7 +1884,7 @@ function Open-WarmupSitesFile {
     if (-not (Test-Path -LiteralPath $WarmupFile)) {
         $sample = @'
 {
-  "_comment": "Свои наборы прогрева и страны. Тот же ключ заменяет готовый из presets\\warmup-sites.json. pick — сколько адресов выбрать случайно, {country} — сайты страны личности, {google} — домен Google страны.",
+  "_comment": "Свои наборы прогрева и страны. Тот же ключ заменяет готовый из presets\\warmup-sites.json. pick — сколько адресов выбрать случайно, {country} — сайты страны личности, {google} — домен Google страны. Свои сайты проверки IP — раздел checks того же вида (кнопка «Сайты проверки IP»).",
   "sets": {
     "mine": {
       "title": "Свой набор",
@@ -1876,6 +1899,27 @@ function Open-WarmupSitesFile {
         [IO.File]::WriteAllText($WarmupFile, $sample, (New-Object System.Text.UTF8Encoding($false)))
     }
     Start-Process notepad.exe -ArgumentList ('"' + $WarmupFile + '"')
+}
+
+# Кнопка «Сайты проверки IP»: запуск с набором проверки (раздел checks);
+# наборов несколько (свои в presets\my-warmup-sites.json) — меню.
+function Start-CheckSites($Target) {
+    $s = $script:Current
+    if (-not $s) { return }
+    $data = Read-WarmupSites
+    if ($data.Checks.Count -le 1) { Start-CurrentIdentity -Check; return }
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('MenuDark')
+    foreach ($key in $data.Checks.Keys) {
+        $set = $data.Checks[$key]
+        $item = New-MenuItem $set.Title 0xE909 { param($k) Start-CurrentIdentity @($k) -Check } -Argument $key
+        $item.ToolTip = $(if ($set.Hint) { $set.Hint } else { @($set.Urls) -join ', ' })
+        [void]$menu.Items.Add($item)
+    }
+    foreach ($e in $data.Errors) { Set-Status "Сайты прогрева: $e" 'warn' }
+    $menu.PlacementTarget = $Target
+    $menu.Placement = 'Bottom'
+    $menu.IsOpen = $true
 }
 
 # Карточка «Прогрев» в обзоре: журнал профиля и как прогревать.
@@ -3627,9 +3671,20 @@ function New-ProxyCard($s) {
                 $afterButtons += $t
             }
         }
-    } elseif ($s.Proxy) {
+    } elseif ($s.Proxy -or $s.Tunnel) {
         $rows += @{ K = 'Адрес'; V = $s.ProxyText; Mono = $true }
-        $rows += @{ K = 'Логин'; V = $(if ($s.Proxy.Username) { 'есть, передаёт расширение лаунчера' } else { 'без логина' }) }
+        if ($s.Tunnel) {
+            # Туннель: локальный порт ядра sing-box поверх ссылки VPN-сервиса.
+            $tun = (Read-Tunnels).Tunnels[$s.Tunnel]
+            if ($tun -and -not $tun.Errors.Count) {
+                $rows += @{ K = 'Туннель'; V = ('{0} · {1}:{2} · локальный порт {3}{4}' -f $tun.Kind, $tun.Server, $tun.ServerPort, $tun.Port, $(if ($tun.Title) { " · $($tun.Title)" })) }
+                $others = @(Get-TunnelUsers $s.Tunnel | Where-Object { $_ -ne $name })
+                if ($others.Count) { $rows += New-Text "На этом туннеле также $(Format-IdentityNameList $others): IP выхода общий, сайты могут связать эти личности" 'WarnBrush' 12.5; $tone = 'warn' }
+            }
+            if ($s.ProxyRefError) { $rows += New-Text $s.ProxyRefError 'ErrBrush' 12.5; $tone = 'err' }
+        } else {
+            $rows += @{ K = 'Логин'; V = $(if ($s.Proxy.Username) { 'есть, передаёт расширение лаунчера' } else { 'без логина' }) }
+        }
         $check = $s.ProxyCheck
         if ($check) { $rows += @{ K = 'Проверен'; V = ('{0} · выход {1}{2}' -f $check['checked'], $check['ip'], $(if ($check['country']) { ", $($check['country'])" } else { '' })) } }
         else { $rows += @{ K = 'Проверен'; V = 'ещё нет' } }
@@ -3638,13 +3693,19 @@ function New-ProxyCard($s) {
         if (-not $webrtc) { $tone = 'warn' }
         $running = Test-TaskRunning "proxy:$name"
         $btn = New-Button $(if ($running) { 'Проверка…' } else { 'Проверить прокси' }) ([string][char]0xE9D9) { param($n) Start-ProxyCheck $n } $name 'BtnPrimary'
-        $btn.IsEnabled = -not $running
+        $btn.IsEnabled = -not $running -and [bool]$s.Proxy
         $btn.ToolTip = 'Адрес выхода через прокси, страна, пояс и координаты по базе GeoIP'
         $btn.Margin = '0,0,8,0'
         [void]$buttons.Children.Add($btn)
         $edit = New-Button 'Изменить…' ([string][char]0xE70F) { param($n) Edit-IdentityProxy $n } $name
         $edit.Margin = '0,0,8,0'
         [void]$buttons.Children.Add($edit)
+        if ($s.Tunnel) {
+            $tunBtn = New-Button 'Туннели' ([string][char]0xE71B) { Open-ProxyTunnelsPage } $null 'BtnGhost'
+            $tunBtn.ToolTip = 'Туннели в разделе «Прокси»: ссылки VPN-сервиса, ядро sing-box, проверка'
+            $tunBtn.Margin = '0,0,8,0'
+            [void]$buttons.Children.Add($tunBtn)
+        }
         [void]$buttons.Children.Add((New-Button 'Убрать' ([string][char]0xE711) { param($n) Remove-IdentityProxyUi $n } $name 'BtnGhost'))
     } else {
         $rows += 'Нет: браузер подключается напрямую (или через VPN машины). WebRTC выключен.'
@@ -3671,6 +3732,18 @@ function New-ProxyCard($s) {
         $bBtn.Margin = '0,0,8,6'
         $buttons.Children.Insert([math]::Min(1, $buttons.Children.Count), $bBtn)
     }
+    # Сайты проверки IP: запуск личности в её профиле с 2ip.io и BrowserLeaks во вкладках.
+    $sitesBtn = New-Button 'Сайты проверки IP' ([string][char]0xE909) { param($b) Start-CheckSites $b } $null
+    $sitesBtn.Tag.Argument = $sitesBtn
+    $sitesBtn.Margin = '0,0,8,6'
+    if ($script:Running[$name]) {
+        $sitesBtn.IsEnabled = $false
+        $sitesBtn.ToolTip = 'Браузер с этой личностью уже открыт: откройте адреса в нём (2ip.io, browserleaks.com/ip, browserleaks.com/webrtc)'
+    } else {
+        $sitesBtn.IsEnabled = -not $s.Errors.Count -and -not $running
+        $sitesBtn.ToolTip = 'Запустить личность, как кнопка «Запустить», с сайтами проверки IP во вкладках: адрес выхода, страна, провайдер и WebRTC так, как их видят сайты. В журнал прогрева не записывается.'
+    }
+    $buttons.Children.Insert([math]::Min($(if ($s.ProxyRef -or $s.Proxy) { 2 } else { 1 }), $buttons.Children.Count), $sitesBtn)
     $rows += $buttons
     $rows += $afterButtons
 
@@ -3818,6 +3891,7 @@ function Edit-IdentityProxy([string]$Name) {
     $s = Get-ProfileSummary (Get-IdentityPath $Name)
     $current = ''
     if ($s.ProxyRef) { $current = Format-ProxyRefText $s.ProxyRef }
+    elseif ($s.Tunnel) { $current = "tunnel:$($s.Tunnel)" }
     elseif ($s.Proxy) {
         $current = '{0}://' -f $s.Proxy.Scheme
         if ($s.Proxy.Username) { $current += [uri]::EscapeDataString($s.Proxy.Username) + ':' + [uri]::EscapeDataString($s.Proxy.Password) + '@' }
@@ -3826,9 +3900,12 @@ function Edit-IdentityProxy([string]$Name) {
     $accounts = Read-ProxyAccounts
     $have = @($accounts.Accounts.Keys)
     $accText = if ($have.Count) { "Учётные записи: $($have -join ', ') (раздел «Прокси»)." } else { 'Учётных записей пока нет: добавляются в разделе «Прокси» → «Добавить учётную запись».' }
+    $tunnels = @((Read-Tunnels).Tunnels.Keys)
+    $tunText = if ($tunnels.Count) { "Туннели: $($tunnels -join ', ')." } else { 'Туннелей пока нет: добавляются в разделе «Прокси» → «Туннели…».' }
     $answer = Show-Dialog -Title "Прокси «$Name»" -WithInput -InputText $current -Buttons @('Сохранить', 'Отмена') `
         -Message ("Постоянный прокси: socks5://логин:пароль@хост:порт или http://… Без логина — socks5://хост:порт.`n" +
-                  "Ротируемый через учётную запись поставщика: @имя_записи и фильтр, например @dataimpulse country=id city=jakarta asn=7713. Тогда IP подбирается перед каждым запуском, а страна, провайдер и район закреплены привязкой. $accText") `
+                  "Ротируемый через учётную запись поставщика: @имя_записи и фильтр, например @dataimpulse country=id city=jakarta asn=7713. Тогда IP подбирается перед каждым запуском, а страна, провайдер и район закреплены привязкой. $accText`n" +
+                  "Через туннель VPN-сервиса (ссылка vless:// и др.): tunnel:имя, например tunnel:nl. $tunText") `
         -Validate { param($text) if (-not $text.Trim()) { return '' }; return (Test-ProxyInputText $text) }
     if ($answer.Index -ne 0) { return }
     $saved = Set-IdentityProxy $Name $answer.Text
@@ -4180,6 +4257,7 @@ function Start-CamouGenerate {
         proxy = $(if ($proxy) { $proxy } else { $null })
         country = (Get-PxCountry $ui.GenCountry).ToUpper(); preset = $false
         drawnScreen = -not $ui.GenRealScreen.IsChecked
+        englishFirst = [bool]$ui.GenEnglishFirst.IsChecked
         folder = (Get-GenFolder).Folder
     }
     $script:CamouLast = $null
@@ -4232,6 +4310,12 @@ function Start-AsnUpdate {
 }
 
 function Complete-RuntimeInstall($Result, $Context) {
+    if ($Context -and $Context['singbox']) {
+        if ($Result['ok']) { Set-Status 'sing-box установлен: туннели готовы к работе' 'ok' }
+        else { Set-Status "sing-box не установлен: $($Result['error'])" 'err' }
+        Update-TunnelsView
+        return
+    }
     if ($Context -and $Context['asn']) {
         if ($Result['ok']) { Set-Status 'База ASN обновлена' 'ok' }
         else { Set-Status "База ASN не обновлена: $($Result['error'])" 'err' }
@@ -4640,6 +4724,7 @@ function Show-ProxyPanel {
     if ($script:ProxyMode -eq 'form') { [void]$panel.Children.Add((New-ProxyFormCard)); return }
     if ($script:ProxyMode -eq 'providers') { foreach ($c in @(New-ProxyProvidersView)) { [void]$panel.Children.Add($c) }; return }
     if ($script:ProxyMode -eq 'pform') { foreach ($c in @(New-ProxyProviderForm)) { [void]$panel.Children.Add($c) }; return }
+    if ($script:ProxyMode -eq 'tunnels') { foreach ($c in @(New-ProxyTunnelsView)) { [void]$panel.Children.Add($c) }; return }
     $all = Read-ProxyAccounts
     foreach ($e in $all.Errors) { [void]$panel.Children.Add((New-Card 'Файл учёток' @(New-Text $e 'ErrBrush' 12.5) 'err')) }
     $item = $script:Ui.ProxyAccList.SelectedItem
@@ -4864,6 +4949,349 @@ function Save-ProxyFormUi {
     Update-ProxyAccountList $name
     $users = @(Get-ProxyAccountUsers $name).Count
     Set-Status ("Учётная запись «$name» сохранена" + $(if ($users) { " — применяется к личностям: $users" } else { ' — проверьте её кнопкой «Проверить учётную запись»' })) 'ok'
+}
+
+# ---- туннели ----
+#
+# Локальные прокси поверх ссылок VPN-сервиса (tunnels.ps1): ядро sing-box, список
+# туннелей с портами, добавление ссылок и подписки, проверка выхода.
+
+$script:TunnelChecks = @{}      # итог «Проверить» в этом окне: имя -> @{ Ok; Text; Error; Ms; Info }
+$script:TnF = @{}               # поля добавления: ссылки, имя, подписка
+$script:TnDraft = @{ Links = ''; Name = ''; SubName = 'vpn'; SubUrl = '' }   # текст полей между перерисовками
+
+function Open-ProxyTunnels {
+    $script:ProxyMode = 'tunnels'
+    Show-ProxyPanel
+}
+
+# Из карточки личности: раздел «Прокси», вид туннелей.
+function Open-ProxyTunnelsPage {
+    $script:ProxyMode = 'tunnels'
+    if ($script:Ui.NavProxy.IsChecked) { Show-ProxyPanel } else { $script:Ui.NavProxy.IsChecked = $true }
+}
+
+function Save-TunnelDraft {
+    $f = $script:TnF
+    if ($f.Links) { $script:TnDraft.Links = $f.Links.Text; $script:TnDraft.Name = $f.Name.Text; $script:TnDraft.SubName = $f.SubName.Text; $script:TnDraft.SubUrl = $f.SubUrl.Text }
+}
+
+function Update-TunnelsView {
+    if ($script:Ui.PageProxy.Visibility -eq 'Visible' -and $script:ProxyMode -eq 'tunnels') { Save-TunnelDraft; Show-ProxyPanel }
+}
+
+function New-ProxyTunnelsView {
+    $out = @()
+    $head = New-Text 'Туннели' 'TextBrush' 20 -Bold
+    $head.Margin = '0,0,0,6'
+    $out += $head
+    $intro = New-Text ('Туннель — локальный прокси поверх ссылки VPN-сервиса (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://). ' +
+        'Ядро sing-box открывает для каждого туннеля свой порт на 127.0.0.1 и связывает его со своим сервером, поэтому личности на разных туннелях выходят в интернет с разных адресов. ' +
+        'Личности туннель задаётся в карточке «Прокси» («Задать прокси…» или «Изменить…»): tunnel:имя. Ядро запускается само перед проверкой прокси и запуском браузера.') 'DimBrush' 12.5
+    $intro.Margin = '0,0,0,10'
+    $out += $intro
+    $bar = New-Object System.Windows.Controls.WrapPanel
+    $bar.Margin = '0,0,0,12'
+    $back = New-Button 'К учётным записям' ([string][char]0xE72B) { $script:ProxyMode = 'view'; Show-ProxyPanel } $null 'BtnGhost'
+    $back.Margin = '0,0,8,6'
+    [void]$bar.Children.Add($back)
+    $all = Read-Tunnels
+    if ($all.Tunnels.Count) {
+        $checkAll = New-Button 'Проверить все' ([string][char]0xE9D9) { Start-TunnelCheckUi '' } $null
+        $checkAll.Margin = '0,0,8,6'
+        $checkAll.IsEnabled = -not (Test-TaskRunning 'tunnel-check')
+        $checkAll.ToolTip = 'Адрес выхода, страна и провайдер каждого туннеля'
+        [void]$bar.Children.Add($checkAll)
+    }
+    $out += $bar
+    $out += New-TunnelCoreCard
+    $out += New-TunnelAddCard
+    foreach ($e in $all.Errors) { $out += New-Card 'Файл туннелей' @(New-Text $e 'ErrBrush' 12.5) 'err' }
+    foreach ($s in $all.Subscriptions.Values) { $out += New-TunnelSubscriptionCard $s }
+    $users = Get-TunnelUsersMap
+    foreach ($t in $all.Tunnels.Values) { $out += New-TunnelCard $t @($users[$t.Name]) }
+    return $out
+}
+
+function New-TunnelCoreCard {
+    $st = Get-TunnelCoreState
+    $rows = @()
+    $bar = New-Object System.Windows.Controls.WrapPanel
+    $bar.Margin = '0,8,0,0'
+    if (-not $st.Installed) {
+        $installing = Test-TaskRunning 'runtime'
+        $rows += 'sing-box не установлен. Загрузка ~33 МБ с GitHub (SagerNet/sing-box 1.14.7), SHA256 архива сверяется с закреплённым. Хранится в runtime\sing-box\, общий для VM и хоста.'
+        if ($installing) { $rows += New-Text ('Установка… ' + (Get-TaskLastLine 'runtime')) 'DimBrush' 12 }
+        $b = New-Button $(if ($installing) { 'Установка…' } else { 'Установить sing-box' }) ([string][char]0xE896) { Start-SingBoxInstall } $null 'BtnPrimary'
+        $b.IsEnabled = -not $installing
+        [void]$bar.Children.Add($b)
+        $rows += $bar
+        return New-Card 'Ядро sing-box' $rows 'warn'
+    }
+    $rows += @{ K = 'Состояние'; V = $(if ($st.Running) { "работает · PID $($st.Pid) · запущено $($st.Started) · порты $(@($st.Ports) -join ', ')" } else { 'остановлено: запустится само при проверке прокси или запуске личности' }) }
+    $rows += @{ K = 'Журнал'; V = (Join-Path $TunnelStateDir 'sing-box.log'); Mono = $true }
+    $tail = @(Get-SingBoxLogTail 3)
+    if ($tail.Count) {
+        $t = New-Text ($tail -join "`n") 'DimBrush' 11.5 -Mono
+        $t.Margin = '0,4,0,0'
+        $rows += $t
+    }
+    $start = New-Button $(if ($st.Running) { 'Перезапустить' } else { 'Запустить' }) ([string][char]0xE768) { Start-TunnelCoreUi } $null
+    $start.Margin = '0,0,8,6'
+    $start.ToolTip = 'Перезапуск прерывает соединения открытых браузеров на этих туннелях: браузер переподключается сам'
+    [void]$bar.Children.Add($start)
+    $stop = New-Button 'Остановить' ([string][char]0xE71A) { Stop-TunnelCoreUi } $null 'BtnGhost'
+    $stop.Margin = '0,0,8,6'
+    $stop.IsEnabled = $st.Running
+    $stop.ToolTip = 'Остановить ядро: браузеры на туннелях потеряют сеть до следующего запуска'
+    [void]$bar.Children.Add($stop)
+    $folder = New-Button 'Папка ядра' ([string][char]0xE8B7) {
+        [void][IO.Directory]::CreateDirectory($TunnelStateDir)
+        Start-Process explorer.exe -ArgumentList ('"' + $TunnelStateDir + '"')
+    } $null 'BtnGhost'
+    $folder.Margin = '0,0,8,6'
+    $folder.ToolTip = 'config.json, sing-box.log и state.json ядра этой машины'
+    [void]$bar.Children.Add($folder)
+    $rows += $bar
+    return New-Card 'Ядро sing-box' $rows
+}
+
+function New-TunnelAddCard {
+    $f = @{}
+    $script:TnF = $f
+    $rows = @()
+    $f.Links = New-PxField $script:TnDraft.Links 'Field'
+    $f.Links.AcceptsReturn = $true
+    $f.Links.TextWrapping = 'Wrap'
+    $f.Links.VerticalScrollBarVisibility = 'Auto'
+    $f.Links.Height = 92
+    $f.Links.VerticalContentAlignment = 'Top'
+    $f.Links.FontFamily = 'Consolas'
+    $f.Links.FontSize = 12
+    [System.Windows.Automation.AutomationProperties]::SetName($f.Links, 'Ссылки VPN-сервиса')
+    $rows += New-PxLabel 'Ссылки VPN-сервиса — по одной на строку (или содержимое подписки в base64)'
+    $rows += $f.Links
+    $f.Name = New-PxField $script:TnDraft.Name 'Field' 160
+    $f.Name.ToolTip = 'Только для одной ссылки. Пусто — имя из названия в ссылке (флаг 🇳🇱 → nl)'
+    $add = New-Button 'Добавить' ([string][char]0xE710) { Add-TunnelsUi } $null 'BtnPrimary'
+    $add.VerticalAlignment = 'Bottom'
+    $row = New-PxRow @(,@('Имя туннеля (необязательно)', $f.Name))
+    [void]$row.Children.Add($add)
+    $rows += $row
+    $f.SubName = New-PxField $script:TnDraft.SubName 'Field' 120
+    $f.SubUrl = New-PxField $script:TnDraft.SubUrl 'Field' 420
+    $f.SubUrl.FontFamily = 'Consolas'
+    $running = Test-TaskRunning 'tunnel-sub'
+    $sub = New-Button $(if ($running) { 'Загрузка…' } else { 'Добавить подписку' }) ([string][char]0xE896) { Start-TunnelSubscriptionUi '' } $null
+    $sub.VerticalAlignment = 'Bottom'
+    $sub.IsEnabled = -not $running
+    $sub.ToolTip = 'Загрузить список серверов по адресу подписки: каждый сервер — свой туннель. Повторная загрузка обновляет ссылки, имена и порты сохраняются'
+    $srow = New-PxRow @(@('Имя подписки', $f.SubName), @('Адрес подписки (https://…)', $f.SubUrl))
+    [void]$srow.Children.Add($sub)
+    $rows += $srow
+    $hint = New-Text 'Имя туннеля — латиница, цифры, точка, дефис. Порт — следующий свободный от 10801. Ссылки хранятся в presets\tunnels.json: в git не попадают, входят в резервную копию.' 'DimBrush' 12
+    $hint.Margin = '0,8,0,0'
+    $rows += $hint
+    $f.Error = New-Text '' 'ErrBrush' 12.5
+    $f.Error.Margin = '0,6,0,0'
+    $rows += $f.Error
+    return New-Card 'Добавить туннели' $rows
+}
+
+function New-TunnelSubscriptionCard($s) {
+    $rows = @()
+    $rows += @{ K = 'Адрес'; V = $s.Url; Mono = $true }
+    $count = @((Read-Tunnels).Tunnels.Values | Where-Object { $_.Subscription -eq $s.Name }).Count
+    $rows += @{ K = 'Туннели'; V = "$count · обновлена $($s.Updated)" }
+    $bar = New-Object System.Windows.Controls.WrapPanel
+    $bar.Margin = '0,8,0,0'
+    $running = Test-TaskRunning 'tunnel-sub'
+    $upd = New-Button $(if ($running) { 'Загрузка…' } else { 'Обновить' }) ([string][char]0xE72C) { param($n) Start-TunnelSubscriptionUi $n } $s.Name
+    $upd.IsEnabled = -not $running
+    $upd.Margin = '0,0,8,6'
+    [void]$bar.Children.Add($upd)
+    $del = New-Button 'Удалить подписку' ([string][char]0xE74D) { param($n) Remove-TunnelSubscriptionUi $n } $s.Name 'BtnGhost'
+    $del.Margin = '0,0,8,6'
+    [void]$bar.Children.Add($del)
+    $rows += $bar
+    return New-Card "Подписка «$($s.Name)»" $rows
+}
+
+function New-TunnelCard($t, $Users) {
+    $rows = @()
+    $tone = ''
+    $users = @($Users | Where-Object { $_ })
+    $rows += @{ K = 'Для личности'; V = "tunnel:$($t.Name)"; Mono = $true }
+    if ($t.Port) { $rows += @{ K = 'Для программ'; V = "socks5://${TunnelHost}:$($t.Port) · http://${TunnelHost}:$($t.Port)"; Mono = $true } }
+    if ($t.Protocol) { $rows += @{ K = 'Сервер'; V = "$($t.Kind) · $($t.Server):$($t.ServerPort)" } }
+    if ($t.Title) { $rows += @{ K = 'Название'; V = $t.Title } }
+    if ($t.Subscription) { $rows += @{ K = 'Подписка'; V = $t.Subscription } }
+    if ($t.Missing) { $rows += New-Text 'В подписке этого сервера больше нет: туннель оставлен, потому что на нём есть личности. Смените им прокси.' 'WarnBrush' 12.5; $tone = 'warn' }
+    $rows += @{ K = 'Личности'; V = $(if ($users.Count) { "$($users.Count): $(Format-IdentityNameList $users)" } else { 'пока ни одной' }) }
+    if ($users.Count -gt 1) { $rows += New-Text 'У личностей на одном туннеле один IP выхода: сайты могут связать их между собой.' 'WarnBrush' 12.5; if (-not $tone) { $tone = 'warn' } }
+    foreach ($e in $t.Errors) { $rows += New-Text "! $e" 'ErrBrush' 12.5; $tone = 'err' }
+    $running = (Test-TaskRunning "tunnel:$($t.Name)") -or (Test-TaskRunning 'tunnel-check')
+    $r = $script:TunnelChecks[$t.Name]
+    if ($running) { $rows += New-Text 'Проверка…' 'DimBrush' 12.5 }
+    elseif ($r) {
+        if ($r['Ok']) {
+            $rows += New-Text ('Работает: {0} · {1} мс' -f $r['Text'], $r['Ms']) 'OkBrush' 12.5
+            if ($r['Info'] -and $r['Info']['Hosting']) { $rows += New-Text 'Адрес дата-центра (ip-api): для регистраций хуже домашнего (резидентного) прокси.' 'WarnBrush' 12.5 }
+        } else { $rows += New-Text ('Не работает: ' + $r['Error']) 'ErrBrush' 12.5; if ($tone -ne 'err') { $tone = 'warn' } }
+    }
+    $bar = New-Object System.Windows.Controls.WrapPanel
+    $bar.Margin = '0,8,0,0'
+    $check = New-Button $(if ($running) { 'Проверка…' } else { 'Проверить' }) ([string][char]0xE9D9) { param($n) Start-TunnelCheckUi $n } $t.Name 'BtnPrimary'
+    $check.IsEnabled = -not $running -and -not $t.Errors.Count
+    $check.ToolTip = 'Через туннель: адрес выхода, страна, провайдер (ASN), признак дата-центра'
+    $check.Margin = '0,0,8,6'
+    [void]$bar.Children.Add($check)
+    $copy = New-Button 'Копировать адрес' ([string][char]0xE8C8) { param($p) [System.Windows.Clipboard]::SetText("socks5://${TunnelHost}:$p"); Set-Status "Скопировано: socks5://${TunnelHost}:$p" 'ok' } $t.Port
+    $copy.IsEnabled = [bool]$t.Port
+    $copy.Margin = '0,0,8,6'
+    [void]$bar.Children.Add($copy)
+    $ren = New-Button 'Переименовать…' ([string][char]0xE8AC) { param($n) Rename-TunnelUi $n } $t.Name
+    $ren.Margin = '0,0,8,6'
+    [void]$bar.Children.Add($ren)
+    $del = New-Button 'Удалить' ([string][char]0xE74D) { param($n) Remove-TunnelUi $n } $t.Name 'BtnGhost'
+    $del.Margin = '0,0,8,6'
+    [void]$bar.Children.Add($del)
+    $rows += $bar
+    return New-Card $t.Name $rows $tone
+}
+
+function Add-TunnelsUi {
+    $f = $script:TnF
+    $f.Error.Text = ''
+    try { $r = Add-Tunnels $f.Links.Text $f.Name.Text.Trim() } catch { $f.Error.Text = $_.Exception.Message; return }
+    $failed = @($r.Failed | ForEach-Object { "$($_.Link): $($_.Error)" })
+    $script:TnDraft.Links = $(if ($failed.Count) { (@($r.Failed | ForEach-Object { $_.Link }) -join "`r`n") } else { '' })
+    $script:TnDraft.Name = ''
+    Show-ProxyPanel
+    if ($failed.Count) { $script:TnF.Error.Text = 'Не добавлены: ' + ($failed -join '; ') }
+    $msg = if ($r.Added.Count) { "Добавлены туннели: $(@($r.Added | ForEach-Object { "$($_.Name) (порт $($_.Port))" }) -join ', ')" } else { 'Новых туннелей нет' }
+    if ($r.Skipped.Count) { $msg += "; уже были: $(@($r.Skipped | ForEach-Object { $_.Name }) -join ', ')" }
+    Set-Status $msg $(if ($failed.Count) { 'warn' } elseif ($r.Added.Count) { 'ok' } else { '' })
+}
+
+function Start-TunnelSubscriptionUi([string]$Name) {
+    $url = $null
+    if (-not $Name) {
+        $f = $script:TnF
+        $Name = $f.SubName.Text.Trim()
+        $url = $f.SubUrl.Text.Trim()
+        $f.Error.Text = ''
+        if (-not (Test-TunnelName $Name)) { $f.Error.Text = 'Имя подписки: латиница, цифры, точка, дефис'; return }
+        if ($url -notmatch '^https?://') { $f.Error.Text = 'Адрес подписки: https://… (ссылка из личного кабинета VPN-сервиса)'; return }
+        Save-TunnelDraft
+    }
+    if (Start-BackgroundTask 'tunnel-sub' 'tunnel-subscription' @{ name = $Name; url = $url } 'Complete-TunnelSubscription' $Name) {
+        Set-Status "Загрузка подписки «$Name»…"
+        Update-TunnelsView
+    }
+}
+
+function Complete-TunnelSubscription($Result, $Name) {
+    if ($Result['ok']) {
+        $d = $Result['data']
+        $parts = @()
+        if (@($d['Added']).Count) { $parts += "добавлены $(@($d['Added'] | ForEach-Object { $_['Name'] }) -join ', ')" }
+        if (@($d['Updated']).Count) { $parts += "обновлены $(@($d['Updated']) -join ', ')" }
+        if (@($d['Removed']).Count) { $parts += "удалены $(@($d['Removed']) -join ', ')" }
+        if (@($d['Kept']).Count) { $parts += "нет в подписке, оставлены для личностей: $(@($d['Kept']) -join ', ')" }
+        if (@($d['Failed']).Count) { $parts += "не разобраны: $(@($d['Failed'] | ForEach-Object { $_['Error'] }) -join '; ')" }
+        if ($script:TnDraft.SubUrl) { $script:TnDraft.SubUrl = '' }
+        Set-Status ("Подписка «$Name»: " + $(if ($parts.Count) { $parts -join '; ' } else { 'без изменений' })) $(if (@($d['Failed']).Count -or @($d['Kept']).Count) { 'warn' } else { 'ok' })
+    } else { Set-Status "Подписка «$Name» не загружена: $($Result['error'])" 'err' }
+    $script:TnDraft.Links = $(if ($script:TnF.Links) { $script:TnF.Links.Text } else { $script:TnDraft.Links })
+    if ($script:Ui.PageProxy.Visibility -eq 'Visible' -and $script:ProxyMode -eq 'tunnels') { Show-ProxyPanel }
+}
+
+function Remove-TunnelSubscriptionUi([string]$Name) {
+    $count = @((Read-Tunnels).Tunnels.Values | Where-Object { $_.Subscription -eq $Name }).Count
+    $answer = Show-Dialog -Title "Удалить подписку «$Name»?" -Buttons @('Удалить', 'Отмена') -Danger `
+        -Message "Её туннели ($count) будут удалены. Туннели, на которых есть личности, останутся как отдельные, без подписки."
+    if ($answer.Index -ne 0) { return }
+    $kept = @(Remove-TunnelSubscription $Name)
+    Update-TunnelsView
+    Set-Status ("Подписка «$Name» удалена" + $(if ($kept.Count) { "; оставлены туннели с личностями: $($kept -join ', ')" } else { '' })) 'ok'
+}
+
+function Start-TunnelCheckUi([string]$Name) {
+    $key = if ($Name) { "tunnel:$Name" } else { 'tunnel-check' }
+    if ($Name) { $script:TunnelChecks.Remove($Name) } else { $script:TunnelChecks.Clear() }
+    if (Start-BackgroundTask $key 'tunnel-check' @{ name = $Name } 'Complete-TunnelCheck' $Name) {
+        Set-Status $(if ($Name) { "Проверка туннеля «$Name»…" } else { 'Проверка всех туннелей…' })
+        Update-TunnelsView
+    }
+}
+
+function Complete-TunnelCheck($Result, $Name) {
+    if (-not $Result['ok']) {
+        if ($Name) { $script:TunnelChecks[$Name] = @{ Ok = $false; Error = $Result['error'] } }
+        Set-Status "Проверка туннелей: $($Result['error'])" 'err'
+    } else {
+        $list = @($Result['data'])
+        foreach ($c in $list) { $script:TunnelChecks[[string]$c['Name']] = $c }
+        $bad = @($list | Where-Object { -not $_['Ok'] })
+        if ($Name -and $list.Count -eq 1) {
+            $c = $list[0]
+            if ($c['Ok']) { Set-Status "Туннель «$Name» работает: $($c['Text'])" 'ok' } else { Set-Status "Туннель «$Name»: $($c['Error'])" 'err' }
+        } else {
+            Set-Status ("Проверено туннелей: $($list.Count), работают: $($list.Count - $bad.Count)" + $(if ($bad.Count) { "; не работают: $(@($bad | ForEach-Object { $_['Name'] }) -join ', ')" } else { '' })) $(if ($bad.Count) { 'warn' } else { 'ok' })
+        }
+    }
+    Update-TunnelsView
+}
+
+function Rename-TunnelUi([string]$Name) {
+    $answer = Show-Dialog -Title "Переименовать туннель «$Name»" -WithInput -InputText $Name -Buttons @('Переименовать', 'Отмена') `
+        -Message 'Новое имя: латиница, цифры, точка, дефис. Личности на этом туннеле будут переписаны на новое имя.' `
+        -Validate { param($text) $n = $text.Trim(); if (-not (Test-TunnelName $n)) { return 'латиница, цифры, точка, дефис, _ (до 40 знаков)' }; return $null }
+    if ($answer.Index -ne 0) { return }
+    $new = $answer.Text.Trim()
+    try { $users = @(Rename-Tunnel $Name $new) } catch { Set-Status "Не переименован: $($_.Exception.Message)" 'err'; return }
+    if ($script:TunnelChecks.Contains($Name)) { $script:TunnelChecks[$new] = $script:TunnelChecks[$Name]; $script:TunnelChecks.Remove($Name) }
+    if ($users.Count) { Import-Summaries }
+    Update-TunnelsView
+    Set-Status ("Туннель «$Name» переименован в «$new»" + $(if ($users.Count) { "; личности переписаны: $($users.Count)" } else { '' })) 'ok'
+}
+
+function Remove-TunnelUi([string]$Name) {
+    $users = @(Get-TunnelUsers $Name)
+    if ($users.Count) { Set-Status "Туннель «$Name» используют личности: $(Format-IdentityNameList $users). Сначала смените им прокси" 'warn'; return }
+    $answer = Show-Dialog -Title "Удалить туннель «$Name»?" -Message 'Ссылка будет удалена из presets\tunnels.json (прежний файл — tunnels.json.bak). Личности этот туннель не используют.' -Buttons @('Удалить', 'Отмена') -Danger
+    if ($answer.Index -ne 0) { return }
+    Remove-Tunnel $Name
+    $script:TunnelChecks.Remove($Name)
+    Update-TunnelsView
+    Set-Status "Туннель «$Name» удалён" 'ok'
+}
+
+function Start-TunnelCoreUi {
+    $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
+    try {
+        $r = Start-TunnelCore -Force
+        Set-Status ("Ядро туннелей {0}: PID {1}, порты {2}" -f $(if ($r.Restarted) { 'перезапущено' } else { 'запущено' }), $r.State.Pid, (@($r.State.Ports) -join ', ')) 'ok'
+    } catch { Set-Status "Ядро туннелей не запущено: $($_.Exception.Message)" 'err' }
+    finally { $script:Window.ClearValue([System.Windows.FrameworkElement]::CursorProperty) }
+    Update-TunnelsView
+}
+
+function Stop-TunnelCoreUi {
+    $answer = Show-Dialog -Title 'Остановить ядро туннелей?' -Buttons @('Остановить', 'Отмена') `
+        -Message 'Открытые браузеры на туннелях потеряют сеть: соединения через прокси не будут проходить (напрямую браузер не пойдёт). Ядро снова запустится при проверке прокси или запуске личности.'
+    if ($answer.Index -ne 0) { return }
+    $was = Stop-TunnelCore
+    Update-TunnelsView
+    Set-Status $(if ($was) { 'Ядро туннелей остановлено' } else { 'Ядро туннелей не работало' }) 'ok'
+}
+
+function Start-SingBoxInstall {
+    if (Start-BackgroundTask 'runtime' 'runtime' @{ args = @('-SingBox') } 'Complete-RuntimeInstall' @{ singbox = $true }) {
+        Set-Status 'Загрузка sing-box (~33 МБ)…'
+        Update-TunnelsView
+    }
 }
 
 # ---- поставщики ----
@@ -5331,11 +5759,17 @@ function New-ProxyBatchCard($a) {
     $b.ManualRow.IsEnabled = -not $last.Auto
     $b.Auto.Add_Checked({ $script:PxB.ManualRow.IsEnabled = $false })
     $b.Manual.Add_Checked({ $script:PxB.ManualRow.IsEnabled = $true })
+    $b.English = New-Object System.Windows.Controls.CheckBox
+    $b.English.Content = New-Text 'английский — первый язык, языки страны — за ним'
+    $b.English.Foreground = Get-Brush 'TextBrush'
+    $b.English.Margin = '0,12,0,0'
+    $b.English.IsChecked = [bool](Get-LauncherSetting 'englishFirst' $false)
+    $b.English.ToolTip = 'Как флажок в разделе «Новая личность»: en-US, en, затем языки страны (id-ID, id). Сайты открываются на английском, местный язык в списке сохраняется.'
 
     $rows = @(
         (New-Text 'Несколько личностей сразу: у каждой своя метка сеанса и первый IP, camoucore создаёт личность под этот IP, привязка запоминается. Журнал разносит IP; если у новой личности провайдер и регион как у другой — предупреждение в отчёте.' 'DimBrush' 12)
         (New-PxRow @(@('Страна', $b.Country), @('Сколько', $b.Count), @('Имя: префикс', $b.Prefix), @('Папка', $b.Folder), @('ОС', $b.Os)))
-        $b.Auto, $b.Manual, $b.ManualRow
+        $b.Auto, $b.Manual, $b.ManualRow, $b.English
     )
     $go = New-Button $(if ($running) { 'Создание пакета…' } else { 'Создать пакет' }) ([string][char]0xE8F4) { Start-ProxyBatch } $null 'BtnPrimary'
     $go.IsEnabled = -not $running -and $ready
@@ -5410,7 +5844,10 @@ function Start-ProxyBatch {
     }
     $script:ProxyBatchLast = @{ Country = $country.ToUpperInvariant(); Auto = [bool]$b.Auto.IsChecked; Count = [string]$count; Prefix = $prefix; Folder = $folder
         Os = (Get-ComboTag $b.Os); State = $b.State.Text.Trim(); City = $b.City.Text.Trim(); Asn = $b.Asn.Text.Trim() }
-    $req = @{ account = $b.Account; country = $country; values = $values; count = $count; prefix = $prefix; folder = $folder; os = (Get-ComboTag $b.Os) }
+    $english = [bool]$b.English.IsChecked
+    Set-LauncherSetting 'englishFirst' $english
+    if ($script:Ui.GenEnglishFirst) { $script:Ui.GenEnglishFirst.IsChecked = $english }
+    $req = @{ account = $b.Account; country = $country; values = $values; count = $count; prefix = $prefix; folder = $folder; os = (Get-ComboTag $b.Os); englishFirst = $english }
     if (Start-BackgroundTask 'batch' 'batch' $req 'Complete-ProxyBatch' $b.Account) {
         $script:ProxyBatchResult = $null
         $script:Ui.NavProxyText.Text = 'Прокси · пакет…'
@@ -5574,6 +6011,9 @@ try {
         $ui.GenRealScreenText.Text = 'экран как у этой машины: монитор не определился'
     }
     $ui.GenScreen.IsEnabled = -not $ui.GenRealScreen.IsChecked
+    # Английский первым — настройка этой машины (settings.json), общая с пакетом личностей.
+    $ui.GenEnglishFirst.IsChecked = [bool](Get-LauncherSetting 'englishFirst' $false)
+    $ui.GenEnglishFirst.Add_Click({ Invoke-Safe { Set-LauncherSetting 'englishFirst' ([bool]$script:Ui.GenEnglishFirst.IsChecked) } })
     $ui.GenRealScreen.Add_Click({ Invoke-Safe {
         $script:Ui.GenScreen.IsEnabled = -not $script:Ui.GenRealScreen.IsChecked
         if ($script:GenMode -ne 'camou') { Update-GenPresets; Request-GenPreview }
@@ -5604,6 +6044,7 @@ try {
     $ui.NavProxy.Add_Checked({ Invoke-Safe { Show-Page 'proxy' } })
     $ui.BtnProxyAdd.Add_Click({ Invoke-Safe { Open-ProxyForm '' } })
     $ui.BtnProxyProviders.Add_Click({ Invoke-Safe { Open-ProxyProviders } })
+    $ui.BtnProxyTunnels.Add_Click({ Invoke-Safe { Open-ProxyTunnels } })
     $ui.ProxyAccList.Add_SelectionChanged({
         if ($script:ProxyListLoading) { return }
         Invoke-Safe { $script:ProxyMode = 'view'; Show-ProxyPanel }

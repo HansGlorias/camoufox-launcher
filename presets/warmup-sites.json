@@ -1,5 +1,5 @@
 {
-  "_comment": "Сайты для прогрева профиля: кнопка «Прогрев» в окне и ключ -Warmup. Наборы (sets): title — название в меню, urls — адреса, pick — сколько адресов выбрать случайно (без pick открываются все). В адресах {country} — список sites страны личности, {google} — домен Google страны. Свои наборы и страны — presets\\my-warmup-sites.json того же вида: тот же ключ заменяет готовый.",
+  "_comment": "Сайты для прогрева профиля: кнопка «Прогрев» в окне и ключ -Warmup. Наборы (sets): title — название в меню, urls — адреса, pick — сколько адресов выбрать случайно (без pick открываются все). В адресах {country} — список sites страны личности, {google} — домен Google страны. checks — наборы сайтов проверки IP того же вида: кнопка «Сайты проверки IP» в карточке «Прокси» и ключ -CheckSites, в журнал прогревов не записываются. Свои наборы и страны — presets\\my-warmup-sites.json того же вида: тот же ключ заменяет готовый.",
   "sets": {
     "common": {
       "title": "Сайты страны",
@@ -21,6 +21,13 @@
       "title": "Claude и Anthropic",
       "hint": "Cookies Claude и Anthropic как основного сайта: регистрация и вход в Claude, консоль разработчика",
       "urls": ["https://claude.ai/", "https://www.claude.com/", "https://www.anthropic.com/", "https://platform.claude.com/"]
+    }
+  },
+  "checks": {
+    "ip": {
+      "title": "Проверка IP",
+      "hint": "Адрес выхода, страна, провайдер и адреса WebRTC так, как их видят сайты: 2ip.io, BrowserLeaks",
+      "urls": ["https://2ip.io/", "https://browserleaks.com/ip", "https://browserleaks.com/webrtc"]
     }
   },
   "countries": {

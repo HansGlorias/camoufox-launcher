@@ -30,9 +30,12 @@ if (P) {
   browser.proxy.onError.addListener((e) => console.error("proxy:", e.message));
 
   // Вкладки, открытые при старте до загрузки расширения, ушли в прокси без
-  // логина и показали ошибку — загружаем их ещё раз, уже с ним.
-  browser.tabs.query({ active: true }).then((tabs) => {
+  // логина и показали ошибку — загружаем их ещё раз, уже с ним. Это активная
+  // вкладка и адреса из командной строки (прогрев); вкладки прошлого сеанса,
+  // которые Firefox ещё не загружал (discarded), не трогаются.
+  browser.tabs.query({}).then((tabs) => {
     for (const t of tabs) {
+      if (t.discarded && !t.active) continue;
       if (t.url && /^(https?:|about:neterror)/.test(t.url)) browser.tabs.reload(t.id);
     }
   });

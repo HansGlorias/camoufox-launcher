@@ -787,6 +787,13 @@
                     <Button x:Name="BtnMore" Style="{StaticResource BtnGhost}" Padding="9,6" Margin="0,0,8,0" VerticalAlignment="Center" ToolTip="Действия: переименовать, ярлык, удалить">
                       <TextBlock FontFamily="{StaticResource IconFont}" FontSize="15" Text="&#xE712;"/>
                     </Button>
+                    <Button x:Name="BtnWarmup" Style="{StaticResource BtnGhost}" Padding="10,6" Margin="0,0,8,0" VerticalAlignment="Center"
+                            ToolTip="Прогрев профиля: запуск с набором обычных сайтов во вкладках (сайты страны, Google, Microsoft)">
+                      <StackPanel Orientation="Horizontal">
+                        <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE774;" FontSize="12" Margin="0,2,7,0"/>
+                        <TextBlock Text="Прогрев"/>
+                      </StackPanel>
+                    </Button>
                     <Button x:Name="BtnLaunch" Style="{StaticResource BtnPrimary}" ToolTip="Запустить браузер с этой личностью (Enter)">
                       <StackPanel Orientation="Horizontal">
                         <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE768;" FontSize="12" Margin="0,2,8,0"/>

@@ -1,0 +1,75 @@
+{
+  "_comment": "Сайты для прогрева профиля: кнопка «Прогрев» в окне и ключ -Warmup. Наборы (sets): title — название в меню, urls — адреса, pick — сколько адресов выбрать случайно (без pick открываются все). В адресах {country} — список sites страны личности, {google} — домен Google страны. Свои наборы и страны — presets\\my-warmup-sites.json того же вида: тот же ключ заменяет готовый.",
+  "sets": {
+    "common": {
+      "title": "Сайты страны",
+      "hint": "Новости, магазины, погода страны личности и Википедия",
+      "pick": 4,
+      "urls": ["{country}", "https://www.wikipedia.org/"]
+    },
+    "google": {
+      "title": "Google и YouTube",
+      "hint": "Cookies Google как основного сайта: вход через Google, YouTube, reCAPTCHA",
+      "urls": ["https://{google}/", "https://www.youtube.com/", "https://news.google.com/"]
+    },
+    "microsoft": {
+      "title": "Microsoft и Bing",
+      "hint": "Cookies Microsoft как основного сайта: регистрация и вход в учётную запись Microsoft",
+      "urls": ["https://www.bing.com/", "https://www.msn.com/", "https://www.microsoft.com/", "https://outlook.live.com/"]
+    }
+  },
+  "countries": {
+    "*": {
+      "google": "www.google.com",
+      "sites": ["https://www.bbc.com/", "https://www.amazon.com/", "https://weather.com/", "https://www.imdb.com/", "https://www.booking.com/"]
+    },
+    "ID": {
+      "google": "www.google.co.id",
+      "sites": ["https://www.detik.com/", "https://www.kompas.com/", "https://www.tokopedia.com/", "https://shopee.co.id/", "https://www.cnnindonesia.com/", "https://www.liputan6.com/", "https://www.bmkg.go.id/"]
+    },
+    "PH": {
+      "google": "www.google.com.ph",
+      "sites": ["https://www.inquirer.net/", "https://www.gmanetwork.com/", "https://www.rappler.com/", "https://shopee.ph/", "https://www.lazada.com.ph/", "https://www.philstar.com/", "https://news.abs-cbn.com/"]
+    },
+    "KZ": {
+      "google": "www.google.kz",
+      "sites": ["https://tengrinews.kz/", "https://www.nur.kz/", "https://kaspi.kz/", "https://www.olx.kz/", "https://krisha.kz/", "https://www.zakon.kz/"]
+    },
+    "RU": {
+      "google": "www.google.ru",
+      "sites": ["https://ya.ru/", "https://ria.ru/", "https://www.avito.ru/", "https://www.ozon.ru/", "https://www.gismeteo.ru/", "https://mail.ru/"]
+    },
+    "US": {
+      "google": "www.google.com",
+      "sites": ["https://www.cnn.com/", "https://www.nytimes.com/", "https://www.amazon.com/", "https://weather.com/", "https://www.espn.com/", "https://www.ebay.com/"]
+    },
+    "GB": {
+      "google": "www.google.co.uk",
+      "sites": ["https://www.bbc.co.uk/", "https://www.theguardian.com/", "https://www.amazon.co.uk/", "https://www.rightmove.co.uk/", "https://www.metoffice.gov.uk/", "https://www.ebay.co.uk/"]
+    },
+    "DE": {
+      "google": "www.google.de",
+      "sites": ["https://www.spiegel.de/", "https://www.tagesschau.de/", "https://www.amazon.de/", "https://www.ebay.de/", "https://www.wetter.com/", "https://www.chefkoch.de/"]
+    },
+    "VN": {
+      "google": "www.google.com.vn",
+      "sites": ["https://vnexpress.net/", "https://dantri.com.vn/", "https://tuoitre.vn/", "https://shopee.vn/", "https://thanhnien.vn/", "https://www.thegioididong.com/"]
+    },
+    "TH": {
+      "google": "www.google.co.th",
+      "sites": ["https://www.sanook.com/", "https://www.thairath.co.th/", "https://pantip.com/", "https://shopee.co.th/", "https://www.lazada.co.th/", "https://www.tmd.go.th/"]
+    },
+    "MY": {
+      "google": "www.google.com.my",
+      "sites": ["https://www.thestar.com.my/", "https://www.malaysiakini.com/", "https://www.mudah.my/", "https://shopee.com.my/", "https://www.lazada.com.my/", "https://www.nst.com.my/"]
+    },
+    "IN": {
+      "google": "www.google.co.in",
+      "sites": ["https://timesofindia.indiatimes.com/", "https://www.ndtv.com/", "https://www.flipkart.com/", "https://www.amazon.in/", "https://www.hindustantimes.com/", "https://www.cricbuzz.com/"]
+    },
+    "BR": {
+      "google": "www.google.com.br",
+      "sites": ["https://g1.globo.com/", "https://www.uol.com.br/", "https://www.mercadolivre.com.br/", "https://www.terra.com.br/", "https://www.climatempo.com.br/", "https://www.americanas.com.br/"]
+    }
+  }
+}

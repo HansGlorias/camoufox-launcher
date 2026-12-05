@@ -82,3 +82,19 @@ return await new Promise(res => {
 });
 //@@ storage
 const e = await navigator.storage.estimate(); return { quotaGB: +(e.quota / 1e9).toFixed(1) };
+//@@ privatemode
+// Признаки, по которым страницы отличают приватный режим и профиль без хранилища.
+const r = {}, t = async (k, f) => { try { r[k] = await f(); } catch (x) { r[k] = 'ERR ' + (x && (x.name || x.message) || x); } };
+await t('cookieEnabled', () => navigator.cookieEnabled);
+await t('cookie', () => { document.cookie = 'pm_probe=1; max-age=60; SameSite=Lax'; return document.cookie.includes('pm_probe=1'); });
+await t('localStorage', () => { localStorage.setItem('pm', '1'); const ok = localStorage.getItem('pm') === '1'; localStorage.removeItem('pm'); return ok; });
+await t('sessionStorage', () => { sessionStorage.setItem('pm', '1'); return sessionStorage.getItem('pm') === '1'; });
+await t('indexedDB', () => new Promise((ok, no) => { const q = indexedDB.open('pm_probe', 1); q.onsuccess = () => { q.result.close(); indexedDB.deleteDatabase('pm_probe'); ok(true); }; q.onerror = () => no(q.error); }));
+await t('caches', async () => { const c = await caches.open('pm_probe'); await caches.delete('pm_probe'); return !!c; });
+await t('serviceWorker', () => 'serviceWorker' in navigator ? typeof navigator.serviceWorker.register : 'нет в navigator');
+await t('swRegistrations', async () => (await navigator.serviceWorker.getRegistrations()).length);
+await t('persisted', () => navigator.storage.persisted());
+await t('storageDirectory', async () => typeof (await navigator.storage.getDirectory()));
+await t('quotaBytes', async () => (await navigator.storage.estimate()).quota);
+await t('historyLength', () => history.length);
+return r;

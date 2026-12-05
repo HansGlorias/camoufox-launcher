@@ -62,6 +62,9 @@
       -ProxyLines -Proxy "@имя_записи country=id" -Count 10 [-LineFormat url|hpup|uphp]
                           N липких строк протокол://логин:пароль@хост:порт для программ вне
                           лаунчера (hpup — хост:порт:логин:пароль, uphp — логин:пароль@хост:порт)
+      -Warmup [-WarmupSet common,google,microsoft]  запуск с сайтами для прогрева профиля во
+                          вкладках (presets\warmup-sites.json; по умолчанию — сайты страны
+                          личности); прогрев записывается в журнал профиля, см. -Info
 
     Личность с прокси через учётную запись (@имя_записи) перед каждым запуском проверяет IP:
     метка сеанса -> адрес выхода -> страна, пояс, ASN, расстояние до привязки и
@@ -155,6 +158,8 @@ param(
     [int]$Count = 0,
     [switch]$ProxyLines,
     [ValidateSet('url', 'hpup', 'uphp')][string]$LineFormat = 'url',
+    [switch]$Warmup,
+    [string[]]$WarmupSet,
     [Parameter(Position = 0, ValueFromRemainingArguments = $true)][string[]]$BrowserArgs
 )
 
@@ -677,6 +682,7 @@ function Show-ProfileInfo([string]$Path) {
             Write-Host ('Автопривязка: ' + (@($s.ProxyRef.Learned | ForEach-Object { "$_=$($s.ProxyRef.Values[$_])" }) -join ' ') + ' (снять и взять заново: -CheckProxy -Repin)')
         }
     }
+    if ($s.BrowserDataDir) { Write-Host ('Прогрев  : ' + (Get-WarmupState $s).Text) }
 
     $renderer = [string]$s.Config['webGl:renderer']
     $vendor   = [string]$s.Config['webGl:vendor']
@@ -1221,8 +1227,26 @@ if ($DryRun) {
     return
 }
 
+$warmupPlan = $null
+if ($Warmup -or $WarmupSet) {
+    $sets = @($WarmupSet | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    if (-not $sets.Count) { $sets = @('common') }
+    $warmupPlan = Get-WarmupPlan $summary $sets
+    if (@($warmupPlan.Errors | Where-Object { $_ -like 'набора прогрева*' }).Count) { Fail ($warmupPlan.Errors -join "`n") }
+    $warmupPlan.Errors | ForEach-Object { Warn $_ }
+    if (-not $warmupPlan.Urls.Count) { Fail 'прогрев: в выбранных наборах нет адресов' }
+    if (-not $warmupPlan.CountryListed) {
+        Warn $(if ($warmupPlan.Country) { "прогрев: сайтов страны $($warmupPlan.Country) нет в списке, используются общие" } else { 'прогрев: страна личности не определена, используются общие сайты' })
+    }
+    $BrowserArgs = @($BrowserArgs | Where-Object { $_ }) + $warmupPlan.Urls
+}
+
 try { $launch = Start-IdentityBrowser $plan $BrowserArgs } catch { Fail $_.Exception.Message }
 $process = $launch.Process
+if ($warmupPlan) {
+    try { Add-WarmupLogEntry $summary $warmupPlan } catch { Warn "журнал прогрева не записан: $($_.Exception.Message)" }
+    if (-not $Json) { Write-Host ("прогрев: $($warmupPlan.Titles -join ', ') · вкладок $($warmupPlan.Urls.Count)") }
+}
 
 if ($Json) {
     [pscustomobject]@{ Profile = $ProfileName; Pid = $process.Id; Exe = $launch.Exe } |

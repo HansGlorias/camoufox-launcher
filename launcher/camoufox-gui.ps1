@@ -63,6 +63,7 @@ function Fail([string]$Message) { throw $Message }
 $script:Summaries  = @()
 $script:Running    = @{}
 $script:Starting   = @{}      # имя -> процесс, пока профиль браузера не занял parent.lock
+$script:PendingWarmup = @{}   # имя -> план прогрева (Get-WarmupPlan) до запуска, в том числе после проверки прокси
 $script:Current    = $null
 $script:Rendered   = @{}
 $script:Updating   = $false
@@ -467,6 +468,7 @@ function Show-Selected {
         $ui.BtnLaunchText.Text = 'Запустить'
         $ui.BtnLaunch.ToolTip = 'Запустить браузер с этой личностью (Enter, двойной клик)'
     }
+    $ui.BtnWarmup.IsEnabled = $ui.BtnLaunch.IsEnabled
 
     $ui.TabCheck.Header = if ($s.Errors.Count) { "Проверка · $($s.Errors.Count) ош." }
                           elseif ($s.WarnCount -or $s.Missing.Count) { "Проверка · $($s.WarnCount + $s.Missing.Count)" }
@@ -533,6 +535,7 @@ function Show-Overview($s) {
     $script:ProxyCardEl = New-ProxyCard $s
     $cards += $script:ProxyCardEl
     $cards += New-SwitchesCard $s
+    $cards += New-WarmupCard $s
 
     $system = @()
     if ($s.OS -eq 'хост') {
@@ -1577,7 +1580,7 @@ function Save-EditorUi {
 
 # ---- действия ---------------------------------------------------------
 
-function Start-CurrentIdentity {
+function Start-CurrentIdentity([string[]]$WarmupSets) {
     $s = $script:Current
     if (-not $s) { return }
     $name = $s.Name
@@ -1591,6 +1594,18 @@ function Start-CurrentIdentity {
         Set-Status ("'$name' не запущена: " + $plan.Summary.Errors[0]) 'err'
         $script:Ui.Tabs.SelectedIndex = 2
         return
+    }
+    # Прогрев: адреса выбираются сейчас и ждут запуска (после проверки прокси тоже).
+    # Обычный запуск снимает план, оставшийся от неудачного прогрева.
+    $script:PendingWarmup.Remove($name)
+    if ($WarmupSets) {
+        $warm = Get-WarmupPlan $plan.Summary $WarmupSets
+        if (-not $warm.Urls.Count) { Set-Status "«$name» не запущена: в наборе прогрева нет адресов" 'err'; return }
+        # Замечания прогрева — в строку состояния при запуске (проверка прокси очищает WarnLog).
+        if (-not $warm.CountryListed) {
+            $warm.Errors += $(if ($warm.Country) { "сайтов страны $($warm.Country) нет в списке прогрева, открыты общие" } else { 'страна личности не определена, открыты общие сайты' })
+        }
+        $script:PendingWarmup[$name] = $warm
     }
     # Прокси через учётную запись: сначала IP этого подключения (метка сеанса, ASN, привязка,
     # журнал) — в фоне, это секунды на попытку; запуск — по готовности.
@@ -1609,9 +1624,13 @@ function Start-CurrentIdentity {
 # Запуск по готовому плану (после проверки прокси — тоже сюда).
 function Start-PlannedIdentity($Plan) {
     $name = $Plan.Name
+    $warm = $script:PendingWarmup[$name]
+    $script:PendingWarmup.Remove($name)
+    $urls = if ($warm) { @($warm.Urls) } else { @() }
+    if ($warm) { foreach ($e in $warm.Errors) { [void]$script:WarnLog.Add($e) } }
     $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
     try {
-        $launch = Start-IdentityBrowser $Plan @()
+        $launch = Start-IdentityBrowser $Plan $urls
     } catch {
         Set-Status ("'$name' не запущена: " + $_.Exception.Message) 'err'
         [void][System.Windows.MessageBox]::Show($_.Exception.Message, "Camoufox: $name", 'OK', 'Error')
@@ -1626,6 +1645,10 @@ function Start-PlannedIdentity($Plan) {
         $tone = 'warn'
     }
     if ($Plan.ProxySession) { $message += " · IP $($Plan.ProxySession.Ip), сеанс $($Plan.ProxySession.Label)" }
+    if ($warm) {
+        try { Add-WarmupLogEntry $Plan.Summary $warm } catch { [void]$script:WarnLog.Add("журнал прогрева не записан: $($_.Exception.Message)") }
+        $message += " · прогрев: $($warm.Titles -join ', '), вкладок $($warm.Urls.Count)"
+    }
     if ($script:WarnLog.Count) {
         $message += " · предупреждения: " + ($script:WarnLog -join '; ')
         $tone = 'warn'
@@ -1757,6 +1780,70 @@ function New-MenuSeparator {
 
 # Имена выбранных в списке личностей (выделение Ctrl/Shift).
 function Get-SelectedNames { return @($script:Ui.IdList.SelectedItems | Where-Object { -not $_.IsPlaceholder } | ForEach-Object { $_.Name }) }
+
+# Меню кнопки «Прогрев»: наборы сайтов (presets\warmup-sites.json и свои).
+function Show-WarmupMenu($Target) {
+    $s = $script:Current
+    if (-not $s) { return }
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('MenuDark')
+    $data = Read-WarmupSites
+    $country = Get-IdentityCountry $s
+    $listed = $country -and $data.Countries.Contains($country)
+    foreach ($key in $data.Sets.Keys) {
+        $set = $data.Sets[$key]
+        $header = $set.Title
+        if ($key -eq 'common' -or @($set.Urls) -contains '{country}') { $header += $(if ($listed) { " ($country)" } else { ' (общие)' }) }
+        $item = New-MenuItem $header 0xE774 { param($k) Start-CurrentIdentity @($k) } -Argument $key
+        $item.ToolTip = $(if ($set.Hint) { $set.Hint } else { $set.Title })
+        [void]$menu.Items.Add($item)
+    }
+    [void]$menu.Items.Add((New-MenuSeparator))
+    $own = New-MenuItem 'Свои сайты прогрева…' 0xE70F { Open-WarmupSitesFile }
+    $own.ToolTip = 'presets\my-warmup-sites.json: свои наборы и страны, тот же ключ заменяет готовый'
+    [void]$menu.Items.Add($own)
+    foreach ($e in $data.Errors) { Set-Status "Сайты прогрева: $e" 'warn' }
+    $menu.PlacementTarget = $Target
+    $menu.Placement = 'Bottom'
+    $menu.IsOpen = $true
+}
+
+# Свой файл наборов: при первом открытии создаётся с примером.
+function Open-WarmupSitesFile {
+    if (-not (Test-Path -LiteralPath $WarmupFile)) {
+        $sample = @'
+{
+  "_comment": "Свои наборы прогрева и страны. Тот же ключ заменяет готовый из presets\\warmup-sites.json. pick — сколько адресов выбрать случайно, {country} — сайты страны личности, {google} — домен Google страны.",
+  "sets": {
+    "mine": {
+      "title": "Свой набор",
+      "hint": "Пример: замените адреса",
+      "pick": 3,
+      "urls": ["https://www.wikipedia.org/", "https://www.bbc.com/", "https://www.booking.com/", "https://www.imdb.com/"]
+    }
+  },
+  "countries": {}
+}
+'@
+        [IO.File]::WriteAllText($WarmupFile, $sample, (New-Object System.Text.UTF8Encoding($false)))
+    }
+    Start-Process notepad.exe -ArgumentList ('"' + $WarmupFile + '"')
+}
+
+# Карточка «Прогрев» в обзоре: журнал профиля и как прогревать.
+function New-WarmupCard($s) {
+    $rows = @()
+    if (-not $s.BrowserDataDir) {
+        $rows += 'Журнал прогрева ведётся только для собственного профиля личности.'
+        return New-Card 'Прогрев' $rows
+    }
+    $state = Get-WarmupState $s
+    $rows += @{ K = 'Прогрев'; V = $state.Text }
+    $country = Get-IdentityCountry $s
+    $rows += @{ K = 'Страна сайтов'; V = $(if ($country) { $country } else { 'не определена: общие сайты' }) }
+    $rows += New-Text 'Кнопка «Прогрев» запускает личность с набором сайтов во вкладках. Просмотрите и прокрутите страницы, ответьте на запрос cookies, как обычный посетитель. Лучше несколько коротких сеансов за 1–3 дня до регистрации, а не непосредственно перед ней.' 'DimBrush' 12.5
+    return New-Card 'Прогрев' $rows
+}
 
 function Show-ActionsMenu($Target, [switch]$AtMouse) {
     $s = $script:Current
@@ -5339,6 +5426,7 @@ try {
     $ui.BtnNewFolder.Add_Click({ Invoke-Safe { [void](New-FolderUi @()) } })
     $ui.BtnFavorite.Add_Click({ Invoke-Safe { if ($script:Current) { Switch-Favorite $script:Current.Name } } })
     $ui.BtnMore.Add_Click({ Invoke-Safe { Show-ActionsMenu $script:Ui.BtnMore } })
+    $ui.BtnWarmup.Add_Click({ Invoke-Safe { Show-WarmupMenu $script:Ui.BtnWarmup } })
     $ui.OnlyFavorites.Add_Click({ Invoke-Safe { Update-List } })
 
     # Редактор JSON: проверка через 0,6 с после последней правки.

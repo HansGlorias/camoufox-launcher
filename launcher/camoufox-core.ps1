@@ -840,6 +840,8 @@ function Backup-Identities([string]$ZipPath) {
     }
     if (Test-Path -LiteralPath $MyPresetsFile) { $files += @{ Path = $MyPresetsFile; Entry = 'presets/my-presets.json' } }
     if (Test-Path -LiteralPath $ProxyAccountsFile) { $files += @{ Path = $ProxyAccountsFile; Entry = 'presets/proxy-accounts.json' } }
+    $ownWarmup = Join-Path $DataDir 'my-warmup-sites.json'
+    if (Test-Path -LiteralPath $ownWarmup) { $files += @{ Path = $ownWarmup; Entry = 'presets/my-warmup-sites.json' } }
     if (-not $files.Count) { throw 'нечего сохранять: в identities\ нет файлов' }
     [void][IO.Directory]::CreateDirectory((Split-Path $ZipPath))
     $tmp = "$ZipPath.tmp"
@@ -3344,3 +3346,5 @@ function Remove-Identity([string]$Name) {
 . (Join-Path $PSScriptRoot 'identity-fields.ps1')
 # Проверка браузером: открывает ли личность страницы через прокси (headless + Marionette).
 . (Join-Path $PSScriptRoot 'browser-check.ps1')
+# Прогрев профиля: запуск личности с набором сайтов страны, Google или Microsoft.
+. (Join-Path $PSScriptRoot 'warmup.ps1')

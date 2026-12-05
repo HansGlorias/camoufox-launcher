@@ -171,7 +171,8 @@ $script:ProxyAccountsKey = ''
 # Учётки и настройки из presets\proxy-accounts.json. Ошибки файла — в Errors,
 # ошибки отдельной учётки — в её Errors (остальные учётки работают).
 function Read-ProxyAccounts {
-    $key = $ProxyAccountsFile + '|' + (Get-FileStamp $ProxyAccountsFile)
+    # Учётки зависят и от файлов поставщиков (proxy-providers.ps1).
+    $key = $ProxyAccountsFile + '|' + (Get-FileStamp $ProxyAccountsFile) + '|' + $(if (Get-Command Get-ProxyProvidersStamp -ErrorAction SilentlyContinue) { Get-ProxyProvidersStamp })
     if ($script:ProxyAccountsCache -and $script:ProxyAccountsKey -eq $key) { return $script:ProxyAccountsCache }
     $res = [pscustomobject]@{
         Path = $ProxyAccountsFile; Exists = $false; Accounts = [ordered]@{}
@@ -210,6 +211,8 @@ function ConvertTo-ProxyAccount([string]$Name, $Value) {
         Name = $Name; Server = $null; Username = ''; Password = ''; Ttl = $null; Note = $null; Errors = @(); Host = $null
         PortFrom = $null; PortTo = $null; HoldMinutes = 120   # липкость портом: socks5://шлюз:{port}, ports "10000-10099"
         StateJoin = ''   # чем склеивать слова региона в токен state: '' — westjava, '_' — west_java
+        ValueCase = 'lower'   # регистр токена региона: lower или asis
+        UserTrim = $null      # поставщик без метки сеанса: срезать хвостовые разделители логина (paramSep, loginSep)
         # Учётка по встроенному поставщику (proxy-providers.ps1): шаблон из кода, пароль как есть.
         Provider = $null; ProviderTitle = 'свой шаблон'; Verified = $null; Protocol = $null; Login = $null
         PasswordLiteral = $false; MaxTtl = $null
@@ -393,6 +396,11 @@ function Get-ProxyRefSpec($Ref, $Account, [int]$N, $Port) {
     $session = Get-ProxySessionLabel $sid $N
     $values = Get-ProxyTemplateValues $Ref $Account $session
     $user = Expand-ProxyTemplate $Account.Username $values
+    if ($Account.PSObject.Properties['UserTrim'] -and $Account.UserTrim) {
+        $sep = [string]$Account.UserTrim[0]; $lsep = [string]$Account.UserTrim[1]
+        if ($sep -and $user.EndsWith($sep)) { $user = $user.Substring(0, $user.Length - $sep.Length) }
+        if ($lsep -and $user.EndsWith($lsep) -and $Account.Login -and $user.Length -eq ($Account.Login.Length + $lsep.Length)) { $user = $Account.Login }
+    }
     $pass = if ($Account.PasswordLiteral) { [string]$Account.Password } elseif ($Account.Password) { Expand-ProxyTemplate $Account.Password $values } else { '' }
     $server = $Account.Server
     $label = $session
@@ -595,14 +603,15 @@ function Get-ProxyInfoPoint($Info, $Pin) {
 
 # Регион ip-api -> токен для логина: 'West Java' -> 'westjava' (нижний регистр,
 # латиница без знаков; слова склеиваются через $Join — stateJoin учётки).
-function ConvertTo-ProxyRegionToken([string]$Region, [string]$Join = '') {
+function ConvertTo-ProxyRegionToken([string]$Region, [string]$Join = '', [string]$Case = 'lower') {
     if (-not $Region) { return $null }
     $norm = $Region.Replace([string][char]0x0111, 'd').Replace([string][char]0x0110, 'D').Normalize([Text.NormalizationForm]::FormD)
     $sb = New-Object Text.StringBuilder
     foreach ($ch in $norm.ToCharArray()) {
         if ([Globalization.CharUnicodeInfo]::GetUnicodeCategory($ch) -ne [Globalization.UnicodeCategory]::NonSpacingMark) { [void]$sb.Append($ch) }
     }
-    $words = @([regex]::Split($sb.ToString().ToLowerInvariant(), '[^a-z0-9]+') | Where-Object { $_ })
+    $text = if ($Case -eq 'asis') { $sb.ToString() } else { $sb.ToString().ToLowerInvariant() }
+    $words = @([regex]::Split($text, '[^A-Za-z0-9]+') | Where-Object { $_ })
     if (-not $words.Count) { return $null }
     return $words -join $Join
 }
@@ -621,7 +630,7 @@ function Get-ProxyAutoValues($Ref, $Account, $Info) {
     # StateRejected: проверка привязки (Test-ProxyPinHolds) показала, что под этот регион IP не держатся.
     $stateRejected = $Info.PSObject.Properties['StateRejected'] -and $Info.StateRejected
     if ($optional -contains 'state' -and -not $stateRejected -and -not $Ref.Values.Contains('state') -and -not $Ref.Values.Contains('city') -and $Info.Region) {
-        $tok = ConvertTo-ProxyRegionToken $Info.Region $Account.StateJoin
+        $tok = ConvertTo-ProxyRegionToken $Info.Region $Account.StateJoin $(if ($Account.PSObject.Properties['ValueCase']) { $Account.ValueCase } else { 'lower' })
         if ($tok) { $add['state'] = $tok }
     }
     return $add

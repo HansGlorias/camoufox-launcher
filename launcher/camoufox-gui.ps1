@@ -3156,7 +3156,7 @@ function Update-TaskIndicators {
     if ($ui.PageGenerate.Visibility -eq 'Visible' -and $script:GenMode -eq 'camou') { Show-CamouPanel; Update-GenCreateState }
     if ($ui.PageIdentities.Visibility -eq 'Visible' -and $script:Current -and $ui.Tabs.SelectedIndex -eq 0) {
         $name = $script:Current.Name
-        if ($script:Tasks.Contains("proxy:$name") -or $script:ProxyResults.Contains($name)) { Show-Overview $script:Current }
+        if ($script:Tasks.Contains("proxy:$name") -or $script:Tasks.Contains("browser:$name") -or $script:ProxyResults.Contains($name)) { Show-Overview $script:Current }
     }
 }
 
@@ -3263,6 +3263,22 @@ function New-ProxyCard($s) {
         $accBtn.ToolTip = 'Учётки поставщиков ротируемых прокси (presets\proxy-accounts.json): шлюз, пароль, шаблон логина'
         [void]$buttons.Children.Add($accBtn)
     }
+    if ($s.ProxyRef -or $s.Proxy) {
+        # Проверка браузером: открывает ли сам браузер личности страницы через прокси.
+        $bRunning = Test-TaskRunning "browser:$name"
+        $bc = $s.BrowserCheck
+        $bText = if ($bRunning) { 'проверяю… ' + (Get-TaskLastLine "browser:$name") }
+                 elseif (-not $bc) { 'не проверялся' }
+                 elseif ($bc['ok']) { "$($bc['date']) · страницы открываются$(if ($bc['ip']) { ", выход $($bc['ip'])" })" }
+                 else { "$($bc['date']) · НЕ открыл страницы: $($bc['error'])" }
+        $rows += @{ K = 'Браузер'; V = $bText }
+        if ($bc -and $bc['ok'] -eq $false -and $tone -ne 'err') { $tone = 'warn' }
+        $bBtn = New-Button $(if ($bRunning) { 'Проверяю браузер…' } else { 'Проверить браузер' }) ([string][char]0xE774) { param($n) Start-BrowserCheck $n } $name
+        $bBtn.IsEnabled = -not $bRunning -and -not $running
+        $bBtn.ToolTip = 'Запустить личность без окна на временном профиле и открыть ipify и Google через её прокси (15–30 с). Настоящий профиль браузера не трогается.'
+        $bBtn.Margin = '0,0,8,6'
+        $buttons.Children.Insert([math]::Min(1, $buttons.Children.Count), $bBtn)
+    }
     $rows += $buttons
     $rows += $afterButtons
 
@@ -3330,6 +3346,24 @@ function Start-ProxyCheck([string]$Name, [switch]$NewIp, [switch]$Repin) {
         Set-Status $(if ($Repin) { "«$Name»: перепривязываю — ищу IP с другими провайдером и регионом…" } elseif ($NewIp) { "«$Name»: беру следующую метку сеанса…" } else { "Проверяю прокси «$Name»…" })
         if ($script:Current -and $script:Current.Name -eq $Name) { Show-Overview $script:Current }
     }
+}
+
+# «Проверить браузер»: личность без окна открывает страницы через свой прокси.
+function Start-BrowserCheck([string]$Name) {
+    if ($script:Running[$Name]) { Set-Status "«$Name» сейчас открыта: закройте браузер и проверьте снова" 'warn'; return }
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON: проверка пишет итог в личность' 'warn'; return }
+    if (Start-BackgroundTask "browser:$Name" 'browser-check' @{ name = $Name } 'Complete-BrowserCheck' $Name) {
+        Set-Status "«$Name»: проверяю, открывает ли браузер страницы через прокси…"
+        if ($script:Current -and $script:Current.Name -eq $Name) { Show-Overview $script:Current }
+    }
+}
+
+function Complete-BrowserCheck($Result, $Name) {
+    Import-Summaries $(if ($script:Current) { $script:Current.Name } else { $Name })
+    if (-not $Result['ok']) { Set-Status "«$Name»: проверка браузером не прошла: $($Result['error'])" 'err'; return }
+    $d = $Result['data']
+    if ($d['Ok']) { Set-Status "«$Name»: браузер открывает страницы через прокси$(if ($d['Ip']) { ", выход $($d['Ip'])" })" 'ok' }
+    else { Set-Status "«$Name»: браузер НЕ открыл страницы: $($d['Error'])" 'err' }
 }
 
 # «Перепривязать»: снять привязку и дописанное автопривязкой, взять заново.
@@ -3673,8 +3707,8 @@ function Test-CamouForm {
     $res = @{ Proxy = $null; Country = $null }
     $text = $ui.GenProxy.Text.Trim()
     if ($text) { $res.Proxy = Test-ProxyInputText $text }
-    $c = $ui.GenCountry.Text.Trim()
-    if ($c -and $c -notmatch '^[A-Za-z]{2}$') { $res.Country = 'Две латинские буквы кода страны: ID, KZ, DE…' }
+    $c = Get-PxCountry $ui.GenCountry
+    if ($c -and $c -notmatch '^[A-Za-z]{2}$') { $res.Country = 'Выберите страну из списка или впишите код из двух латинских букв: ID, KZ, DE…' }
     if (-not $text -and -not $c) { $res.Country = 'Без прокси укажите страну — для кого рисовать.' }
     return $res
 }
@@ -3695,7 +3729,7 @@ function Show-CamouPanel {
     if (Test-TaskRunning 'generate') {
         $t = $script:Tasks['generate']
         $sec = [int]((Get-Date) - $t.Started).TotalSeconds
-        [void]$panel.Children.Add((New-Card "Рисую «$($t.Context)» · $sec с" @((Get-TaskLastLine 'generate'), 'Обычно 20–60 секунд: camoucore один раз открывает движок без подмены, чтобы узнать, на какой видеокарте он рисует.')))
+        [void]$panel.Children.Add((New-Card "Рисую «$($t.Context)» · $sec с" @((Get-TaskLastLine 'generate'), 'Обычно 20–60 секунд: camoucore один раз открывает движок без подмены, чтобы узнать, на какой видеокарте он рисует. С прокси — ещё 15–30 секунд: личность без окна открывает ipify и Google, чтобы убедиться, что браузер выходит в сеть.')))
     }
     $last = $script:CamouLast
     if ($last) {
@@ -3716,11 +3750,15 @@ function Show-CamouPanel {
             $rows += @{ K = 'Видеокарта'; V = $d['gpu'] }
             $rows += @{ K = 'Языки'; V = $d['langs'] }
             $rows += @{ K = 'Пояс'; V = $d['tz'] }
+            if ($null -ne $d['browserOk']) {
+                $rows += @{ K = 'Браузер'; V = $(if ($d['browserOk']) { 'страницы через прокси открываются' } else { "НЕ открыл страницы: $($d['browserError'])" }) }
+            }
             $open = New-Button 'Открыть личность' ([string][char]0xE8A7) { param($n) Open-Identity $n } $d['name'] 'BtnPrimary'
             $open.HorizontalAlignment = 'Left'; $open.Margin = '0,8,0,0'
             $rows += $open
-            $tone = if (@($d['errors']).Count) { 'err' } else { 'ok' }
-            [void]$panel.Children.Add((New-Card $(if ($d['saved']) { 'Создана' } else { 'Не записана: есть ошибки' }) $rows $tone))
+            $tone = if (@($d['errors']).Count) { 'err' } elseif ($d['browserOk'] -eq $false) { 'warn' } else { 'ok' }
+            $title = if (-not $d['saved']) { 'Не записана: есть ошибки' } elseif ($d['browserOk'] -eq $false) { 'Создана, но браузер не выходит в сеть' } else { 'Создана' }
+            [void]$panel.Children.Add((New-Card $title $rows $tone))
             $notes = @(@($d['errors']) + @($d['warnings']) + @($d['problems']) | Where-Object { $_ })
             if ($notes.Count) { [void]$panel.Children.Add((New-Card "Замечания · $($notes.Count)" @($notes | ForEach-Object { "· $_" }) 'warn')) }
         }
@@ -3742,7 +3780,7 @@ function Start-CamouGenerate {
     $req = [ordered]@{
         name = $name; os = (Get-ComboTag $ui.GenCamouOs)
         proxy = $(if ($proxy) { $proxy } else { $null })
-        country = $ui.GenCountry.Text.Trim().ToUpper(); preset = $false
+        country = (Get-PxCountry $ui.GenCountry).ToUpper(); preset = $false
         drawnScreen = -not $ui.GenRealScreen.IsChecked
         folder = (Get-GenFolder).Folder
     }
@@ -3763,8 +3801,12 @@ function Complete-CamouGenerate($Result, $Name) {
         $prev = $script:GenLoading; $script:GenLoading = $true
         try { $script:Ui.GenName.Text = $next } finally { $script:GenLoading = $prev }
         $script:GenNameAuto = $next
-        $f = Get-IdentityFolder $Name
-        Set-Status "Создана «$Name»$(if ($f) { " в папке «$f»" }): $($Result['data']['os']), $($Result['data']['screen']), $($Result['data']['langs']), $($Result['data']['tz'])" 'ok'
+        if ($Result['data']['browserOk'] -eq $false) {
+            Set-Status "«$Name» создана, но браузер не открыл страницы через прокси: $($Result['data']['browserError'])" 'warn'
+        } else {
+            $f = Get-IdentityFolder $Name
+            Set-Status "Создана «$Name»$(if ($f) { " в папке «$f»" }): $($Result['data']['os']), $($Result['data']['screen']), $($Result['data']['langs']), $($Result['data']['tz'])$(if ($Result['data']['browserOk']) { '; браузер открывает страницы' })" 'ok'
+        }
     } elseif ($Result['ok']) {
         Set-Status "«$Name» не записана: есть ошибки" 'err'
     } else { Set-Status "«$Name» не создана: $($Result['error'])" 'err' }
@@ -4190,13 +4232,15 @@ function Show-ProxyPanel {
     $panel.Children.Clear()
     $script:PxBatchStatus = $null
     if ($script:ProxyMode -eq 'form') { [void]$panel.Children.Add((New-ProxyFormCard)); return }
+    if ($script:ProxyMode -eq 'providers') { foreach ($c in @(New-ProxyProvidersView)) { [void]$panel.Children.Add($c) }; return }
+    if ($script:ProxyMode -eq 'pform') { foreach ($c in @(New-ProxyProviderForm)) { [void]$panel.Children.Add($c) }; return }
     $all = Read-ProxyAccounts
     foreach ($e in $all.Errors) { [void]$panel.Children.Add((New-Card 'Файл учёток' @(New-Text $e 'ErrBrush' 12.5) 'err')) }
     $item = $script:Ui.ProxyAccList.SelectedItem
     if (-not $item) {
         $rows = @(
             'Учёток пока нет. «Добавить учётку» внизу слева: поставщик, логин, пароль и протокол из кабинета — больше ничего вводить не нужно.'
-            'Шлюз, порт, синтаксис параметров в логине и срок липкого сеанса лаунчер знает сам (DataImpulse проверен, NodeMaven — нет). Для другого поставщика — «Свой» с шаблоном логина.'
+            'Шлюз, порт, синтаксис параметров в логине и срок липкого сеанса берутся у поставщика (DataImpulse проверен, NodeMaven — нет). Другой поставщик — «Поставщики…» → «Вставить строку из кабинета».'
         )
         [void]$panel.Children.Add((New-Card 'Прокси' $rows))
         return
@@ -4300,7 +4344,8 @@ function New-ProxyFormCard {
     $f = @{}
     $script:PxF = $f
     $rows = @()
-    $providers = @($ProxyProviders.Keys | ForEach-Object { @{ Text = $ProxyProviders[$_].Title + $(if (-not $ProxyProviders[$_].Verified) { ' (не проверен)' }); Tag = $_ } }) + @(@{ Text = 'Свой (шаблон логина)'; Tag = 'custom' })
+    $all = Get-ProxyProviders
+    $providers = @($all.Keys | ForEach-Object { @{ Text = $all[$_].Title + $(if ($all[$_].Errors.Count) { ' (ошибка в полях)' } elseif (-not $all[$_].Verified) { ' (не проверен)' }); Tag = $_ } }) + @(@{ Text = 'Свой шаблон логина целиком'; Tag = 'custom' })
     $f.Provider = New-PxCombo $providers $provider 260
     $f.Name = New-PxField $(if ($name) { $name } else { Get-FreeProxyAccountName $provider }) 'Field' 260
     $f.Name.IsEnabled = -not $name
@@ -4317,6 +4362,10 @@ function New-ProxyFormCard {
     $f.Protocol = New-PxCombo @(@{ Text = 'socks5'; Tag = 'socks5' }, @{ Text = 'http'; Tag = 'http' }) $(if ($raw -and $raw['protocol']) { [string]$raw['protocol'] } else { 'socks5' }) 120
     $f.ProviderBox = New-Object System.Windows.Controls.StackPanel
     [void]$f.ProviderBox.Children.Add((New-PxRow @(@('Логин из кабинета', $f.Login), @('Пароль', $f.Password), @('Протокол', $f.Protocol))))
+    # Поставщик с липкостью портами: свой диапазон купленных портов (пусто — как у поставщика).
+    $f.AccPorts = New-PxField $(if ($raw -and $raw['ports'] -and $provider -ne 'custom') { [string]$raw['ports'] } else { '' }) 'Field' 160
+    $f.AccPortsRow = New-PxRow @(,@('Липкие порты учётки (пусто — как у поставщика)', $f.AccPorts))
+    [void]$f.ProviderBox.Children.Add($f.AccPortsRow)
     $f.ProviderNote = New-Text '' 'DimBrush' 12
     $f.ProviderNote.Margin = '0,8,0,0'
     [void]$f.ProviderBox.Children.Add($f.ProviderNote)
@@ -4368,11 +4417,15 @@ function Update-ProxyFormMode {
     $f.ProviderBox.Visibility = if ($custom) { 'Collapsed' } else { 'Visible' }
     $f.CustomBox.Visibility = if ($custom) { 'Visible' } else { 'Collapsed' }
     if (-not $custom) {
-        $p = $ProxyProviders[$key]
-        $f.ProviderNote.Text = "Шлюз $($p.Host), порт $($p.Ports['socks5']) (socks5) / $($p.Ports['http']) (http), сеанс до $($p.MaxTtl) $($p.TtlUnit). $($p.Note)"
-        $f.ProviderNote.Foreground = Get-Brush $(if ($p.Verified) { 'DimBrush' } else { 'WarnBrush' })
+        $p = Get-ProxyProvider $key
+        $ports = if ($p.Sticky -eq 'ports') { "липкие порты $($p.PortFrom)-$($p.PortTo)" } else { (@($p.Ports.Keys | ForEach-Object { "$($p.Ports[$_]) ($_)" }) -join ' / ') }
+        $f.ProviderNote.Text = ("Шлюз $($p.Host), $ports$(if ($p.MaxTtl) { ", сеанс до $($p.MaxTtl) $($p.TtlUnit)" }). $($p.Note)" +
+            $(if ($p.Errors.Count) { " Ошибка в полях поставщика: $($p.Errors -join '; ')" }))
+        $f.ProviderNote.Foreground = Get-Brush $(if ($p.Errors.Count) { 'ErrBrush' } elseif ($p.Verified) { 'DimBrush' } else { 'WarnBrush' })
+        $f.AccPortsRow.Visibility = if ($p.Sticky -eq 'ports') { 'Visible' } else { 'Collapsed' }
     }
-    if ($f.Name.IsEnabled -and $f.Name.Text -match '^(dataimpulse|nodemaven|proxy)(-\d+)?$') {
+    $base = $f.Name.Text -replace '-\d+$', ''
+    if ($f.Name.IsEnabled -and ($base -eq 'proxy' -or (Get-ProxyProviders).Contains($base))) {
         $f.Name.Text = Get-FreeProxyAccountName $(if ($custom) { 'proxy' } else { $key })
     }
 }
@@ -4389,7 +4442,8 @@ function Save-ProxyFormUi {
         $form = if ($key -eq 'custom') {
             @{ Provider = 'custom'; Server = $f.Server.Text; Username = $f.Username.Text; Password = $f.CustomPassword.Password; Ttl = $f.Ttl.Text.Trim(); Ports = $f.Ports.Text.Trim() }
         } else {
-            @{ Provider = $key; Login = $f.Login.Text; Password = $f.Password.Password; Protocol = (Get-ComboTag $f.Protocol) }
+            @{ Provider = $key; Login = $f.Login.Text; Password = $f.Password.Password; Protocol = (Get-ComboTag $f.Protocol)
+               Ports = $(if ((Get-ProxyProvider $key).Sticky -eq 'ports') { $f.AccPorts.Text.Trim() } else { '' }) }
         }
         if ($form['Ttl'] -and $form['Ttl'] -notmatch '^\d+$') { throw 'срок сеанса: целое число' }
         # Своё примечание у учётки сохраняется.
@@ -4404,6 +4458,354 @@ function Save-ProxyFormUi {
     Update-ProxyAccountList $name
     $users = @(Get-ProxyAccountUsers $name).Count
     Set-Status ("Учётка «$name» сохранена" + $(if ($users) { " — действует на личностей: $users" } else { ' — проверьте её кнопкой «Проверить учётку»' })) 'ok'
+}
+
+# ---- поставщики ----
+
+$script:PvF = @{}               # поля формы поставщика
+$script:PvForm = $null          # @{ Key; IsNew; Value; Sample } — что открыто в форме
+$script:PvCheck = $null         # итог «Проверить поставщика» для формы
+
+function Open-ProxyProviders {
+    $script:ProxyMode = 'providers'
+    Show-ProxyPanel
+}
+
+function Get-ProxyProviderSourceText($p) {
+    switch ($p.Source) { 'builtin' { 'готовый' } 'override' { 'готовый, поправлен у вас' } default { 'свой' } }
+}
+
+function New-ProxyProvidersView {
+    $out = @()
+    $head = New-Text 'Поставщики прокси' 'TextBrush' 20 -Bold
+    $head.Margin = '0,0,0,6'
+    $out += $head
+    $intro = New-Text ('Поставщик — это шлюз, порты и то, как к логину пристыковываются страна, регион, город, провайдер и метка сеанса. ' +
+        'Учётка ссылается на поставщика и хранит только логин и пароль. Готовые (DataImpulse, NodeMaven) можно поправить или скопировать; ' +
+        'свой проще всего завести по строке из генератора в кабинете поставщика.') 'DimBrush' 12.5
+    $intro.Margin = '0,0,0,10'
+    $out += $intro
+    $bar = New-Object System.Windows.Controls.WrapPanel
+    $bar.Margin = '0,0,0,12'
+    $paste = New-Button 'Вставить строку из кабинета…' ([string][char]0xE77F) { Open-ProxyProviderForm -Paste } $null 'BtnPrimary'
+    $paste.Margin = '0,0,8,6'
+    [void]$bar.Children.Add($paste)
+    $new = New-Button 'Новый поставщик…' ([string][char]0xE710) { Open-ProxyProviderForm } $null
+    $new.Margin = '0,0,8,6'
+    [void]$bar.Children.Add($new)
+    $back = New-Button 'К учёткам' ([string][char]0xE72B) { $script:ProxyMode = 'view'; Show-ProxyPanel } $null 'BtnGhost'
+    $back.Margin = '0,0,8,6'
+    [void]$bar.Children.Add($back)
+    $out += $bar
+    $all = Read-ProxyProviders
+    foreach ($e in $all.Errors) { $out += New-Card 'Файл поставщиков' @(New-Text $e 'ErrBrush' 12.5) 'err' }
+    foreach ($p in $all.Providers.Values) {
+        $rows = @()
+        $rows += @{ K = 'Ключ'; V = "$($p.Key) · $(Get-ProxyProviderSourceText $p)$(if ($p.Verified) { ' · синтаксис проверен' } else { ' · синтаксис не проверен' })" }
+        $ports = if ($p.Sticky -eq 'ports') { "липкие порты $($p.PortFrom)-$($p.PortTo)" } else { (@($p.Ports.Keys | ForEach-Object { "$_ $($p.Ports[$_])" }) -join ', ') }
+        $rows += @{ K = 'Шлюз'; V = "$($p.Host) · $ports"; Mono = $true }
+        $pv = Get-ProxyProviderPreview $p.Value
+        if ($pv.Line) { $rows += @{ K = 'Пример'; V = $pv.Line; Mono = $true } }
+        $rows += @{ K = 'Хвост логина'; V = $p.Suffix; Mono = $true }
+        $users = @(Get-ProxyProviderUsers $p.Key)
+        $rows += @{ K = 'Учётки'; V = $(if ($users.Count) { $users -join ', ' } else { 'нет' }) }
+        if ($p.Note) { $rows += New-Text $p.Note $(if ($p.Verified) { 'DimBrush' } else { 'WarnBrush' }) 12 }
+        foreach ($e in $p.Errors) { $rows += New-Text "! $e" 'ErrBrush' 12.5 }
+        $btns = New-Object System.Windows.Controls.WrapPanel
+        $btns.Margin = '0,8,0,0'
+        $edit = New-Button 'Изменить…' ([string][char]0xE70F) { param($k) Open-ProxyProviderForm -Key $k } $p.Key
+        $edit.Margin = '0,0,8,0'
+        if ($p.Source -eq 'builtin') { $edit.ToolTip = 'Правка сохранится у вас (presets\my-proxy-providers.json) поверх готового; «Вернуть готовый» её снимет' }
+        [void]$btns.Children.Add($edit)
+        $copy = New-Button 'Копировать…' ([string][char]0xE8C8) { param($k) Open-ProxyProviderForm -Key $k -Copy } $p.Key
+        $copy.Margin = '0,0,8,0'
+        [void]$btns.Children.Add($copy)
+        if ($p.Source -ne 'builtin') {
+            [void]$btns.Children.Add((New-Button $(if ($p.Source -eq 'override') { 'Вернуть готовый' } else { 'Удалить' }) ([string][char]0xE74D) { param($k) Remove-ProxyProviderUi $k } $p.Key 'BtnGhost'))
+        }
+        $rows += $btns
+        $out += New-Card $p.Title $rows $(if ($p.Errors.Count) { 'err' } elseif (-not $p.Verified) { 'warn' } else { '' })
+    }
+    return $out
+}
+
+function Remove-ProxyProviderUi([string]$Key) {
+    $p = Get-ProxyProvider $Key
+    $override = $p.Source -eq 'override'
+    $msg = if ($override) { 'Ваша правка пропадёт, вернутся поля готового поставщика. Учётки на нём останутся.' } else { 'Поставщик пропадёт из presets\my-proxy-providers.json.' }
+    $answer = Show-Dialog -Title $(if ($override) { "Вернуть готового «$($p.Title)»?" } else { "Удалить поставщика «$($p.Title)»?" }) -Message $msg -Buttons @($(if ($override) { 'Вернуть' } else { 'Удалить' }), 'Отмена') -Danger
+    if ($answer.Index -ne 0) { return }
+    try { Remove-ProxyProvider $Key } catch { Set-Status $_.Exception.Message 'warn'; return }
+    Update-ProxyAccountList
+    $script:ProxyMode = 'providers'; Show-ProxyPanel
+    Set-Status $(if ($override) { "«$($p.Title)»: вернулся готовый" } else { "Поставщик «$($p.Title)» удалён" }) 'ok'
+}
+
+# Форма поставщика: -Key — правка (или копия с -Copy), без ключа — новый; -Paste — сразу к вставке строки.
+function Open-ProxyProviderForm([string]$Key, [switch]$Copy, [switch]$Paste) {
+    $value = $null; $isNew = $true; $formKey = ''
+    if ($Key) {
+        $p = Get-ProxyProvider $Key
+        $value = ConvertTo-DeepHashtable $p.Value
+        if ($Copy) { $formKey = Get-FreeProxyProviderKey $Key; $value['title'] = "$($p.Title) (копия)"; $value['verified'] = $false }
+        else { $formKey = $Key; $isNew = $false }
+    } else { $value = New-ProxyProviderDefaults; $formKey = '' }
+    $script:PvForm = @{ Key = $formKey; IsNew = $isNew; Value = $value; Paste = [bool]$Paste; Notes = @() }
+    $script:PvCheck = $null
+    $script:ProxyMode = 'pform'
+    Show-ProxyPanel
+}
+
+function New-ProxyProviderForm {
+    $st = $script:PvForm
+    $v = $st.Value
+    $f = @{}
+    $script:PvF = $f
+    $script:PvLoading = $true
+    $out = @()
+    $title = if ($st.IsNew) { 'Новый поставщик' } else { "Поставщик «$($v['title'])»" }
+
+    # Вставка строки из кабинета.
+    $pasteRows = @(
+        (New-Text 'Вставьте пример липкой строки из генератора в кабинете поставщика — лаунчер разберёт шлюз, порт, логин, пароль, разделители и имена параметров и заполнит поля ниже. Останется проверить и сохранить.' 'DimBrush' 12)
+    )
+    $f.Sample = New-PxField '' 'Field' 0
+    $f.Sample.FontFamily = 'Consolas'
+    $f.Sample.Margin = '0,8,0,0'
+    [System.Windows.Automation.AutomationProperties]::SetName($f.Sample, 'Строка из кабинета')
+    $f.Sample.ToolTip = 'логин__cr.id;state.jakarta;sessid.abc:пароль@gw.example.com:824, socks5://логин-country-id-sid-abc:пароль@хост:порт или хост:порт:логин:пароль'
+    $pasteRows += $f.Sample
+    $parse = New-Button 'Разобрать' ([string][char]0xE8B3) { Invoke-ProviderSampleUi } $null 'BtnPrimary'
+    $parse.Margin = '0,8,0,0'; $parse.HorizontalAlignment = 'Left'
+    $pasteRows += $parse
+    $f.SampleNotes = New-Object System.Windows.Controls.StackPanel
+    $pasteRows += $f.SampleNotes
+    $out += New-Card 'Вставить строку из кабинета' $pasteRows
+
+    # Поля.
+    $rows = @()
+    $f.Key = New-PxField $st.Key 'Field' 180
+    $f.Key.IsEnabled = $st.IsNew
+    $f.Key.ToolTip = $(if ($st.IsNew) { 'По нему учётка ссылается на поставщика: латиница в нижнем регистре, цифры, точка, дефис' } else { 'Ключ не меняется: на него ссылаются учётки' })
+    $f.Title = New-PxField ([string]$v['title']) 'Field' 200
+    $f.Host = New-PxField ([string]$v['host']) 'Field' 240
+    $f.Host.FontFamily = 'Consolas'
+    $ports = $v['ports']
+    $f.PortSocks = New-PxField $(if ($ports -and $ports['socks5']) { [string]$ports['socks5'] } else { '' }) 'Field' 80
+    $f.PortHttp = New-PxField $(if ($ports -and $ports['http']) { [string]$ports['http'] } else { '' }) 'Field' 80
+    $rows += New-PxRow @(@('Ключ', $f.Key), @('Название', $f.Title))
+    $rows += New-PxRow @(@('Шлюз (хост)', $f.Host), @('Порт socks5', $f.PortSocks), @('Порт http', $f.PortHttp))
+
+    $f.ModeFields = New-Object System.Windows.Controls.RadioButton
+    $f.ModeFields.GroupName = 'pvmode'; $f.ModeFields.Content = New-Text 'Параметры по полям'; $f.ModeFields.Margin = '0,12,16,0'
+    $f.ModeTemplate = New-Object System.Windows.Controls.RadioButton
+    $f.ModeTemplate.GroupName = 'pvmode'; $f.ModeTemplate.Content = New-Text 'Свой хвост логина целиком (расширенный)'; $f.ModeTemplate.Margin = '0,12,0,0'
+    $modeBar = New-Object System.Windows.Controls.WrapPanel
+    [void]$modeBar.Children.Add($f.ModeFields); [void]$modeBar.Children.Add($f.ModeTemplate)
+    $rows += $modeBar
+
+    $names = $v['names']
+    $f.FieldsBox = New-Object System.Windows.Controls.StackPanel
+    $sepTip = 'Пусто — ничего; например __ ; . - _ ='
+    $f.LoginSep = New-PxField ([string]$v['loginSep']) 'Field' 70; $f.LoginSep.FontFamily = 'Consolas'; $f.LoginSep.ToolTip = $sepTip
+    $f.ParamSep = New-PxField ([string]$v['paramSep']) 'Field' 70; $f.ParamSep.FontFamily = 'Consolas'; $f.ParamSep.ToolTip = $sepTip
+    $f.KvSep = New-PxField ([string]$v['kvSep']) 'Field' 70; $f.KvSep.FontFamily = 'Consolas'; $f.KvSep.ToolTip = $sepTip
+    [void]$f.FieldsBox.Children.Add((New-PxRow @(@('После логина', $f.LoginSep), @('Между параметрами', $f.ParamSep), @('Ключ и значение', $f.KvSep))))
+    $f.Names = @{}
+    $pairs = @()
+    foreach ($k in @($ProxyProviderParamKeys) + 'session', 'ttl') {
+        $box = New-PxField $(if ($names) { [string]$names[$k] } else { '' }) 'Field' 92
+        $box.FontFamily = 'Consolas'
+        $box.ToolTip = "Как поставщик называет «$($ProxyProviderKeyTitles[$k])»; пусто — не поддерживается"
+        $f.Names[$k] = $box
+        $pairs += , @("ключ: $($ProxyProviderKeyTitles[$k])", $box)
+    }
+    [void]$f.FieldsBox.Children.Add((New-PxRow $pairs))
+    $rows += $f.FieldsBox
+    $f.Template = New-PxField ([string]$v['template']) 'Field' 560
+    $f.Template.FontFamily = 'Consolas'
+    $f.TemplateBox = New-Object System.Windows.Controls.StackPanel
+    [void]$f.TemplateBox.Children.Add((New-PxRow @(,@('Хвост логина после логина пользователя', $f.Template))))
+    [void]$f.TemplateBox.Children.Add((New-Text 'Подстановки {country} {state} {city} {asn} {isp} {session} {ttl}; [ … ] — необязательная часть, выпадает без значения. Пример: -country-{country}[-city-{city}]-session-{session}' 'DimBrush' 12))
+    $rows += $f.TemplateBox
+
+    $f.Ttl = New-PxField $(if ($null -ne $v['ttl']) { [string]$v['ttl'] } else { '' }) 'Field' 70
+    $f.MaxTtl = New-PxField $(if ($null -ne $v['maxTtl']) { [string]$v['maxTtl'] } else { '' }) 'Field' 70
+    $f.TtlSuffix = New-PxField ([string]$v['ttlSuffix']) 'Field' 60
+    $f.TtlSuffix.ToolTip = 'Что дописать к сроку: m (60m), пусто — просто число'
+    $f.ValueJoin = New-PxCombo @(@{ Text = 'westjava'; Tag = '' }, @{ Text = 'west_java'; Tag = '_' }, @{ Text = 'west-java'; Tag = '-' }, @{ Text = 'west+java'; Tag = '+' }) ([string]$v['valueJoin']) 130
+    $f.ValueCase = New-PxCombo @(@{ Text = 'нижний регистр'; Tag = 'lower' }, @{ Text = 'как в ip-api'; Tag = 'asis' }) $(if ($v['valueCase']) { [string]$v['valueCase'] } else { 'lower' }) 150
+    $rows += New-PxRow @(@('Срок сеанса, мин', $f.Ttl), @('Максимум', $f.MaxTtl), @('Единица', $f.TtlSuffix), @('Регион из слов', $f.ValueJoin), @('Регистр', $f.ValueCase))
+
+    $f.StickySession = New-Object System.Windows.Controls.RadioButton
+    $f.StickySession.GroupName = 'pvsticky'; $f.StickySession.Content = New-Text 'Липкость меткой сеанса в логине'; $f.StickySession.Margin = '0,12,16,0'
+    $f.StickyPorts = New-Object System.Windows.Controls.RadioButton
+    $f.StickyPorts.GroupName = 'pvsticky'; $f.StickyPorts.Content = New-Text 'Липкость диапазоном портов (порт на IP)'; $f.StickyPorts.Margin = '0,12,0,0'
+    $stBar = New-Object System.Windows.Controls.WrapPanel
+    [void]$stBar.Children.Add($f.StickySession); [void]$stBar.Children.Add($f.StickyPorts)
+    $rows += $stBar
+    $f.PortRange = New-PxField ([string]$v['stickyPorts']) 'Field' 140
+    $f.PortRangeRow = New-PxRow @(,@('Диапазон липких портов', $f.PortRange))
+    $rows += $f.PortRangeRow
+    $f.Verified = New-Object System.Windows.Controls.CheckBox
+    $f.Verified.Content = 'Синтаксис проверен (строка сверена с кабинетом)'
+    $f.Verified.IsChecked = [bool]$v['verified']
+    $f.Verified.Margin = '0,12,0,0'
+    $rows += $f.Verified
+    $f.Note = New-PxField ([string]$v['note']) 'Field' 560
+    $rows += New-PxRow @(,@('Заметка', $f.Note))
+
+    # Предпросмотр.
+    $f.PreviewHead = New-Text 'Предпросмотр (страна id, регион jakarta, ASN 7713, метка abc123)' 'DimBrush' 12
+    $f.PreviewHead.Margin = '0,14,0,4'
+    $rows += $f.PreviewHead
+    $f.Preview = New-Text '' 'TextBrush' 12.5 -Mono
+    $f.Preview.TextWrapping = 'Wrap'
+    $rows += $f.Preview
+    $f.PreviewNote = New-Text '' 'DimBrush' 12
+    $rows += $f.PreviewNote
+    $f.Error = New-Text '' 'ErrBrush' 12.5
+    $f.Error.Margin = '0,6,0,0'
+    $rows += $f.Error
+    $out += New-Card $title $rows
+
+    # Проверка поставщика.
+    $chk = @()
+    $chk += New-Text 'Один запрос через поставщика с этими логином и паролем (из вставленной строки или своей учётки). Ничего не сохраняется, в журнал IP не пишется.' 'DimBrush' 12
+    $f.Login = New-PxField $(if ($st['Login']) { $st['Login'] } else { '' }) 'Field' 200
+    $f.Login.FontFamily = 'Consolas'
+    $f.Password = New-Object System.Windows.Controls.PasswordBox
+    $f.Password.Style = $script:Window.FindResource('PassField')
+    $f.Password.Width = 180
+    if ($st['Password']) { $f.Password.Password = $st['Password'] }
+    $f.Protocol = New-PxCombo @(@{ Text = 'socks5'; Tag = 'socks5' }, @{ Text = 'http'; Tag = 'http' }) $(if ($st['Protocol']) { $st['Protocol'] } else { 'socks5' }) 110
+    $f.Country = New-PxCountry 'ID' $true
+    $chk += New-PxRow @(@('Логин', $f.Login), @('Пароль', $f.Password), @('Протокол', $f.Protocol), @('Страна', $f.Country))
+    $f.CheckBtn = New-Button $(if (Test-TaskRunning 'provider-check') { 'Проверяю…' } else { 'Проверить поставщика' }) ([string][char]0xE9D9) { Start-ProviderCheckUi } $null
+    $f.CheckBtn.Margin = '0,10,0,0'; $f.CheckBtn.HorizontalAlignment = 'Left'
+    $f.CheckBtn.IsEnabled = -not (Test-TaskRunning 'provider-check')
+    $chk += $f.CheckBtn
+    $f.CheckResult = New-Text '' 'DimBrush' 12.5
+    $f.CheckResult.Margin = '0,6,0,0'
+    $chk += $f.CheckResult
+    $out += New-Card 'Проверить поставщика' $chk
+
+    $bar = New-Object System.Windows.Controls.StackPanel
+    $bar.Orientation = 'Horizontal'
+    $bar.Margin = '0,4,0,0'
+    $save = New-Button 'Сохранить поставщика' ([string][char]0xE74E) { Save-ProviderFormUi } $null 'BtnPrimary'
+    $save.Margin = '0,0,8,0'
+    [void]$bar.Children.Add($save)
+    [void]$bar.Children.Add((New-Button 'Отмена' '' { $script:ProxyMode = 'providers'; Show-ProxyPanel } $null))
+    $out += $bar
+
+    if ($v['template']) { $f.ModeTemplate.IsChecked = $true } else { $f.ModeFields.IsChecked = $true }
+    if ($v['sticky'] -eq 'ports') { $f.StickyPorts.IsChecked = $true } else { $f.StickySession.IsChecked = $true }
+    # Живой предпросмотр: любое изменение полей.
+    $upd = { if (-not $script:PvLoading) { Invoke-Safe { Update-ProviderPreviewUi } } }
+    foreach ($b in @($f.Title, $f.Host, $f.PortSocks, $f.PortHttp, $f.LoginSep, $f.ParamSep, $f.KvSep, $f.Template, $f.Ttl, $f.MaxTtl, $f.TtlSuffix, $f.PortRange, $f.Login) + @($f.Names.Values)) { $b.Add_TextChanged($upd) }
+    foreach ($c in $f.ValueJoin, $f.ValueCase) { $c.Add_SelectionChanged($upd) }
+    foreach ($r in $f.ModeFields, $f.ModeTemplate, $f.StickySession, $f.StickyPorts) { $r.Add_Checked($upd) }
+    $script:PvLoading = $false
+    foreach ($n in @($st.Notes)) { [void]$f.SampleNotes.Children.Add((New-Text "· $n" 'WarnBrush' 12)) }
+    Update-ProviderPreviewUi
+    if ($st.Paste) { $st.Paste = $false; [void]$script:Window.Dispatcher.BeginInvoke([Action]{ try { $script:PvF.Sample.Focus() } catch { } }, [System.Windows.Threading.DispatcherPriority]::Loaded) }
+    return $out
+}
+
+# Поля формы -> значение поставщика (как в файле).
+function Get-ProviderFormValue {
+    $f = $script:PvF
+    $form = @{ Title = $f.Title.Text; Host = $f.Host.Text; Port_socks5 = $f.PortSocks.Text; Port_http = $f.PortHttp.Text
+        ttl = $f.Ttl.Text; maxTtl = $f.MaxTtl.Text; TtlSuffix = $f.TtlSuffix.Text
+        ValueJoin = (Get-ComboTag $f.ValueJoin); ValueCase = (Get-ComboTag $f.ValueCase)
+        Sticky = $(if ($f.StickyPorts.IsChecked) { 'ports' } else { 'session' }); StickyPorts = $f.PortRange.Text
+        Verified = [bool]$f.Verified.IsChecked; Note = $f.Note.Text.Trim() }
+    if ($f.ModeTemplate.IsChecked) { $form['Template'] = $f.Template.Text.Trim(); if (-not $form['Template']) { $form['Template'] = ' ' } }
+    else { $form['LoginSep'] = $f.LoginSep.Text; $form['ParamSep'] = $f.ParamSep.Text; $form['KvSep'] = $f.KvSep.Text; foreach ($k in $f.Names.Keys) { $form["Key_$k"] = $f.Names[$k].Text } }
+    return New-ProxyProviderValue $form
+}
+
+function Update-ProviderPreviewUi {
+    $f = $script:PvF
+    if (-not $f.Preview) { return }
+    $tpl = [bool]$f.ModeTemplate.IsChecked
+    $f.FieldsBox.Visibility = if ($tpl) { 'Collapsed' } else { 'Visible' }
+    $f.TemplateBox.Visibility = if ($tpl) { 'Visible' } else { 'Collapsed' }
+    $f.PortRangeRow.Visibility = if ($f.StickyPorts.IsChecked) { 'Visible' } else { 'Collapsed' }
+    $pv = Get-ProxyProviderPreview (Get-ProviderFormValue) $f.Login.Text.Trim()
+    if ($pv.Line) { $f.Preview.Text = $pv.Line; $f.Preview.Foreground = Get-Brush 'TextBrush' }
+    else { $f.Preview.Text = '—'; $f.Preview.Foreground = Get-Brush 'DimBrush' }
+    $f.PreviewNote.Text = $(if ($pv.Suffix) { "хвост логина: $($pv.Suffix)" }) + $(if ($pv.Unsupported.Count) { "  ·  не поддерживается: $($pv.Unsupported -join ', ')" })
+    $f.Error.Text = (@($pv.Errors) | ForEach-Object { "! $_" }) -join "`n"
+}
+
+function Invoke-ProviderSampleUi {
+    $f = $script:PvF
+    $r = ConvertFrom-ProxyProviderSample $f.Sample.Text
+    $f.SampleNotes.Children.Clear()
+    if ($r.Error) { [void]$f.SampleNotes.Children.Add((New-Text $r.Error 'ErrBrush' 12.5)); return }
+    $st = $script:PvForm
+    $v = $r.Value
+    # Правка существующего: ключ, название и заметка остаются.
+    if (-not $st.IsNew) { $v['title'] = $f.Title.Text; $v['note'] = $f.Note.Text; $v['verified'] = [bool]$f.Verified.IsChecked }
+    $st.Value = $v
+    if ($st.IsNew) { $st.Key = $r.Key }
+    $st['Login'] = $r.Login; $st['Password'] = $r.Password; $st['Protocol'] = $r.Protocol
+    $vals = @($r.Values.Keys | ForEach-Object { "$_=$($r.Values[$_])" })
+    $st.Notes = @("разобрано: логин $($r.Login), шлюз $($v['host']):$($r.Port)$(if ($vals.Count) { ', в примере ' + ($vals -join ' ') })") + @($r.Notes)
+    $sample = $f.Sample.Text
+    $script:PvCheck = $null
+    Show-ProxyPanel
+    $script:PvF.Sample.Text = $sample
+    Set-Status 'Строка разобрана: сверьте поля и предпросмотр, «Проверить поставщика», затем «Сохранить поставщика»' 'ok'
+}
+
+function Save-ProviderFormUi {
+    $f = $script:PvF
+    $st = $script:PvForm
+    $key = $f.Key.Text.Trim()
+    try {
+        if ($st.IsNew) {
+            if ($key -notmatch '^[a-z0-9][a-z0-9_.-]*$') { throw 'ключ: латиница в нижнем регистре, цифры, точка, дефис' }
+            if ((Get-ProxyProviders).Contains($key)) { throw "поставщик «$key» уже есть: другой ключ или «Изменить» у него" }
+        }
+        $value = Get-ProviderFormValue
+        if ($value['template'] -eq ' ') { throw 'свой хвост логина пуст' }
+        [void](Save-ProxyProvider $key $value)
+    } catch { $f.Error.Text = '! ' + $_.Exception.Message; return }
+    $script:ProxyMode = 'providers'
+    Update-ProxyAccountList
+    $script:ProxyMode = 'providers'
+    Show-ProxyPanel
+    $users = @(Get-ProxyProviderUsers $key).Count
+    Set-Status ("Поставщик «$($value['title'])» сохранён" + $(if ($users) { " — действует на учётки: $users" } else { ' — теперь его можно выбрать в «Добавить учётку»' })) 'ok'
+}
+
+function Start-ProviderCheckUi {
+    $f = $script:PvF
+    $country = Get-PxCountry $f.Country
+    if ($country -and $country -notmatch '^[A-Za-z]{2}$') { $f.CheckResult.Text = "страна «$country»: из списка или код из двух букв"; return }
+    if (-not $f.Login.Text.Trim() -or -not $f.Password.Password) { $f.CheckResult.Text = 'нужны логин и пароль: вставьте строку из кабинета или впишите их'; $f.CheckResult.Foreground = Get-Brush 'WarnBrush'; return }
+    $req = @{ value = (Get-ProviderFormValue); login = $f.Login.Text.Trim(); password = $f.Password.Password; protocol = (Get-ComboTag $f.Protocol); country = $country }
+    if (Start-BackgroundTask 'provider-check' 'provider-check' $req 'Complete-ProviderCheckUi' $null) {
+        $f.CheckBtn.IsEnabled = $false; $f.CheckBtn.Content = 'Проверяю…'
+        $f.CheckResult.Text = 'проверяю…'; $f.CheckResult.Foreground = Get-Brush 'DimBrush'
+        Set-Status 'Проверяю поставщика…'
+    }
+}
+
+# Итог проверки — только в строку итога: форма не перерисовывается, введённое не пропадает.
+function Complete-ProviderCheckUi($Result, $Context) {
+    $d = if ($Result['ok']) { $Result['data'] } else { @{ Ok = $false; Error = $Result['error'] } }
+    $script:PvCheck = $d
+    $f = $script:PvF
+    if ($script:ProxyMode -eq 'pform' -and $f.CheckResult) {
+        $f.CheckBtn.IsEnabled = $true; $f.CheckBtn.Content = 'Проверить поставщика'
+        if ($d['Ok']) { $f.CheckResult.Text = "Работает: $($d['Text']) · $($d['Ms']) мс · сеанс $($d['Label'])"; $f.CheckResult.Foreground = Get-Brush 'OkBrush' }
+        else { $f.CheckResult.Text = "Не работает: $($d['Error'])"; $f.CheckResult.Foreground = Get-Brush 'ErrBrush' }
+    }
+    if ($d['Ok']) { Set-Status "Поставщик работает: $($d['Ip'])" 'ok' } else { Set-Status "Поставщик: $($d['Error'])" 'err' }
 }
 
 # ---- строки для копирования ----
@@ -4553,8 +4955,13 @@ function New-ProxyBatchReport($Res) {
     $d = $r['data']
     $created = @($d['Created'] | Where-Object { $_ })
     $failed = @($d['Failed'] | Where-Object { $_ })
-    $out += New-Text ('Создано {0} из {1}{2}' -f $created.Count, ($created.Count + $failed.Count), $(if ($d['Folder']) { ", папка «$($d['Folder'])»" })) $(if ($failed.Count) { 'WarnBrush' } else { 'OkBrush' }) 13 -Bold
-    foreach ($c in $created) { $out += @{ NoLabel = $true; V = "+ $($c['Name']) · $($c['Ip'])$(if ($c['Pin']) { ' · ' + $c['Pin'] })"; Mono = $true } }
+    $flagged = @($created | Where-Object { $_['BrowserOk'] -eq $false })
+    $out += New-Text ('Создано {0} из {1}{2}{3}' -f $created.Count, ($created.Count + $failed.Count), $(if ($d['Folder']) { ", папка «$($d['Folder'])»" }),
+        $(if ($flagged.Count) { "; браузер не открыл страницы у $($flagged.Count)" })) $(if ($failed.Count -or $flagged.Count) { 'WarnBrush' } else { 'OkBrush' }) 13 -Bold
+    foreach ($c in $created) {
+        if ($c['BrowserOk'] -eq $false) { $out += New-Text "! $($c['Name']) · $($c['Ip']): создана, но браузер не открыл страницы — $($c['BrowserError'])" 'WarnBrush' 12 }
+        else { $out += @{ NoLabel = $true; V = "+ $($c['Name']) · $($c['Ip'])$(if ($c['Pin']) { ' · ' + $c['Pin'] })"; Mono = $true } }
+    }
     foreach ($f in $failed) { $out += New-Text "− $($f['Name']): $($f['Error'])" 'ErrBrush' 12 }
     foreach ($w in @($d['Warnings'] | Where-Object { $_ })) { $out += New-Text "! $w" 'WarnBrush' 12 }
     if ($created.Count) {
@@ -4603,7 +5010,9 @@ function Complete-ProxyBatch($Result, $Account) {
     if ($Result['ok']) {
         $d = $Result['data']
         $ok = @($d['Created'] | Where-Object { $_ }).Count; $bad = @($d['Failed'] | Where-Object { $_ }).Count
-        Set-Status ("Пачка готова: создано $ok" + $(if ($bad) { ", не вышло $bad — подробности в разделе «Прокси»" } else { '' })) $(if ($bad) { 'warn' } else { 'ok' })
+        $flag = @($d['Created'] | Where-Object { $_ -and $_['BrowserOk'] -eq $false }).Count
+        Set-Status ("Пачка готова: создано $ok" + $(if ($flag) { ", у $flag браузер не открыл страницы" }) + $(if ($bad) { ", не вышло $bad" }) +
+            $(if ($bad -or $flag) { ' — подробности в разделе «Прокси»' } else { '' })) $(if ($bad -or $flag) { 'warn' } else { 'ok' })
     } else { Set-Status "Пачка не прошла: $($Result['error'])" 'err' }
 }
 
@@ -4751,12 +5160,17 @@ try {
     $ui.GenModeCamou.Add_Checked({ if (-not $script:GenLoading) { Invoke-Safe { Set-GenMode 'camou' } } })
     $ui.GenModePreset.Add_Checked({ if (-not $script:GenLoading) { Invoke-Safe { Set-GenMode 'preset' } } })
     $ui.GenProxy.Add_TextChanged({ if ($script:GenMode -eq 'camou') { Invoke-Safe { Update-GenCreateState } } })
-    $ui.GenCountry.Add_TextChanged({ if ($script:GenMode -eq 'camou') { Invoke-Safe { Update-GenCreateState } } })
+    # Страна — список с вводом, как в пачке: пустая строка сверху — по выходу прокси.
+    [void]$ui.GenCountry.Items.Add('')
+    foreach ($k in $PxCountries.Keys) { [void]$ui.GenCountry.Items.Add("$($PxCountries[$k]) ($k)") }
+    $ui.GenCountry.AddHandler([System.Windows.Controls.Primitives.TextBoxBase]::TextChangedEvent,
+        [System.Windows.Controls.TextChangedEventHandler]{ if ($script:GenMode -eq 'camou') { Invoke-Safe { Update-GenCreateState } } })
 
     # Движок.
     $ui.NavEngine.Add_Checked({ Invoke-Safe { Show-Page 'engine' } })
     $ui.NavProxy.Add_Checked({ Invoke-Safe { Show-Page 'proxy' } })
     $ui.BtnProxyAdd.Add_Click({ Invoke-Safe { Open-ProxyForm '' } })
+    $ui.BtnProxyProviders.Add_Click({ Invoke-Safe { Open-ProxyProviders } })
     $ui.ProxyAccList.Add_SelectionChanged({
         if ($script:ProxyListLoading) { return }
         Invoke-Safe { $script:ProxyMode = 'view'; Show-ProxyPanel }

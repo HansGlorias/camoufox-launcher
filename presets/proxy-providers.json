@@ -1,0 +1,39 @@
+{
+  "_comment": "Готовые поставщики ротируемых прокси (в git). Свои и поправленные — presets\\my-proxy-providers.json (вне git, тот же формат; тот же ключ заменяет готовый). Логин собирается так: логин + loginSep + [ключ kvSep значение paramSep]... + метка сеанса и срок. Пустое имя ключа — параметр не поддерживается. template — свой хвост логина целиком (расширенный режим), тогда поля синтаксиса не используются.",
+  "providers": {
+    "dataimpulse": {
+      "title": "DataImpulse",
+      "host": "gw.dataimpulse.com",
+      "ports": { "socks5": 824, "http": 823 },
+      "loginSep": "__",
+      "paramSep": ";",
+      "kvSep": ".",
+      "names": { "country": "cr", "state": "state", "city": "city", "asn": "asn", "isp": "", "session": "sessid", "ttl": "sessttl" },
+      "ttl": 120,
+      "maxTtl": 120,
+      "ttlSuffix": "",
+      "valueJoin": "",
+      "valueCase": "lower",
+      "sticky": "session",
+      "verified": true,
+      "note": "Проверено 03.12: метка sessid держит IP, страна, регион, город и ASN сочетаются. Регион и город — нижний регистр без пробелов (state.jakarta)."
+    },
+    "nodemaven": {
+      "title": "NodeMaven",
+      "host": "gate.nodemaven.com",
+      "ports": { "socks5": 1080, "http": 8080 },
+      "loginSep": "-",
+      "paramSep": "-",
+      "kvSep": "-",
+      "names": { "country": "country", "state": "region", "city": "city", "asn": "", "isp": "isp", "session": "sid", "ttl": "ttl" },
+      "ttl": 60,
+      "maxTtl": 1440,
+      "ttlSuffix": "m",
+      "valueJoin": "",
+      "valueCase": "lower",
+      "sticky": "session",
+      "verified": false,
+      "note": "НЕ ПРОВЕРЕН: синтаксис и порты взяты из описания. Сверьте строку с генератором в кабинете NodeMaven («Вставить строку из кабинета» в разделе «Прокси» → «Поставщики»)."
+    }
+  }
+}

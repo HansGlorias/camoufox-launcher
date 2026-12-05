@@ -12,6 +12,8 @@
     Виды:
       proxy-check     {name, newIp, repin}                Test-IdentityProxy (с учёткой — подбор метки сеанса)
       proxy-apply     {name, check}                       Set-IdentityFromProxyCheck
+      provider-check  {value, login, password, protocol, country}  Test-ProxyProviderLive (поставщик из формы, до сохранения)
+      browser-check   {name}                              Invoke-IdentityBrowserCheck (без окна, Marionette)
       account-check   {name, country}                     Test-ProxyAccountLive (один заход через учётку)
       batch           {account, country, values, count, prefix, folder, os}  New-IdentityBatch
       generate        {name, os, proxy, country, preset, drawnScreen, folder}  New-GeneratedIdentity (и в папку)
@@ -83,6 +85,16 @@ try {
             $data = New-IdentityBatch -Account $req['account'] -Country $req['country'] -Values $req['values'] -Count ([int]$req['count']) `
                 -Prefix $req['prefix'] -Folder $req['folder'] -Os $req['os'] -Progress { param($t) Add-Log $t }
         }
+        'provider-check' {
+            Add-Log 'проверяю поставщика...'
+            $data = Test-ProxyProviderLive $req['value'] $req['login'] $req['password'] $req['protocol'] $req['country']
+        }
+        'browser-check' {
+            Add-Log "проверка браузером: $($req['name'])..."
+            $r = Invoke-IdentityBrowserCheck -Name $req['name'] -Progress { param($t) Add-Log $t }
+            $data = [ordered]@{ Ok = [bool]$r.Ok; Ip = $r.Ip; Error = $r.Error; Ms = $r.Ms
+                Pages = @($r.Pages | ForEach-Object { [ordered]@{ What = $_.What; Ok = $_.Ok; Ms = $_.Ms; Text = $_.Text } }) }
+        }
         'proxy-apply' {
             $c = $req['check']
             $check = [pscustomobject]@{ Ip = $c['Ip']; IPv6 = [bool]$c['IPv6']; Geo = $c['Geo'] }
@@ -99,6 +111,7 @@ try {
                 country = $(if ($r.Country) { [string]$r.Country } else { $null }); info = $r.Info
                 warnings = @($r.Warnings); errors = @($r.Summary.Errors); problems = @($r.Summary.Warnings)
                 os = $r.Summary.OS; screen = $r.Summary.Screen; gpu = $r.Summary.GPU; langs = $r.Summary.LangList; tz = $r.Summary.TimeZone
+                browserOk = $r.BrowserOk; browserError = $r.BrowserError
             }
         }
         'releases' {

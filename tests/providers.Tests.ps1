@@ -63,6 +63,124 @@ Describe 'Адаптер DataImpulse' {
     }
 }
 
+Describe 'Поставщики данными: поля, сборка, разбор строки из кабинета' {
+    $ProxyProvidersFile = Join-Path $TestDrive 'prov\my-proxy-providers.json'
+    $ProxyAccountsFile = Join-Path $TestDrive 'prov\proxy-accounts.json'
+
+    It 'готовые пресеты читаются из presets\proxy-providers.json без ошибок' {
+        $all = Read-ProxyProviders
+        @($all.Errors).Count | Should Be 0
+        @($all.Builtin) | Should Be @('dataimpulse', 'nodemaven')
+        foreach ($p in $all.Providers.Values) { @($p.Errors).Count | Should Be 0 }
+        (Get-ProxyProvider 'dataimpulse').Suffix | Should BeExactly '__[cr.{country};][state.{state};][city.{city};][asn.{asn};]sessid.{session};sessttl.{ttl}'
+    }
+    It 'NodeMaven из полей даёт тот же логин, что прежний зашитый хвост' {
+        $nm = ConvertTo-ProxyAccount 'nm' ([ordered]@{ provider = 'nodemaven'; login = 'u'; password = 'p' })
+        @($nm.Errors).Count | Should Be 0
+        $old = 'u[-country-{country}][-region-{state}][-city-{city}][-isp-{isp}]-sid-{session}-ttl-{ttl}m'
+        foreach ($vals in @([ordered]@{ country = 'id'; state = 'jakarta'; isp = 'telkom' }, [ordered]@{ country = 'ph' }, [ordered]@{})) {
+            $ref = ConvertTo-ProxyRef ([ordered]@{ account = 'nm'; values = $vals; sessionId = 'abcd1234'; n = 2 })
+            $want = Expand-ProxyTemplate $old (Get-ProxyTemplateValues $ref $nm 'abcd12342')
+            (Get-ProxyRefSpec $ref $nm 2).Username | Should BeExactly $want
+        }
+        $nm.Server | Should Be 'socks5://gate.nodemaven.com:1080'
+    }
+    It 'разбор строки DataImpulse: шлюз, порт, логин, пароль, разделители и ключи' {
+        $r = ConvertFrom-ProxyProviderSample 'abc123__cr.id;state.jakarta;asn.9340;sessid.xyz;sessttl.60:p4ss@gw.dataimpulse.com:824'
+        $r.Error | Should BeNullOrEmpty
+        $r.Login | Should Be 'abc123'
+        $r.Password | Should Be 'p4ss'
+        $r.Key | Should Be 'dataimpulse-2'
+        $v = $r.Value
+        $v['host'] | Should Be 'gw.dataimpulse.com'
+        $v['loginSep'] | Should Be '__'; $v['paramSep'] | Should Be ';'; $v['kvSep'] | Should Be '.'
+        $v['names']['country'] | Should Be 'cr'; $v['names']['state'] | Should Be 'state'; $v['names']['asn'] | Should Be 'asn'
+        $v['names']['session'] | Should Be 'sessid'; $v['names']['ttl'] | Should Be 'sessttl'
+        $v['ttl'] | Should Be 60
+        $r.Values['country'] | Should Be 'id'
+        # Разобранный поставщик собирает тот же логин.
+        $d = ConvertTo-ProxyProviderDef 'x' $v
+        @($d.Errors).Count | Should Be 0
+        $d.Suffix | Should BeExactly '__[cr.{country};][state.{state};][asn.{asn};]sessid.{session};sessttl.{ttl}'
+    }
+    It 'разбор строки NodeMaven-вида: один разделитель для всего, срок с единицей' {
+        $r = ConvertFrom-ProxyProviderSample 'socks5://nm_user-country-id-region-jakarta-sid-a1b2c3-ttl-60m:secret@gate.nodemaven.com:1080'
+        $r.Error | Should BeNullOrEmpty
+        $r.Login | Should Be 'nm_user'
+        $r.Protocol | Should Be 'socks5'
+        $v = $r.Value
+        $v['loginSep'] | Should Be '-'; $v['paramSep'] | Should Be '-'; $v['kvSep'] | Should Be '-'
+        $v['names']['country'] | Should Be 'country'; $v['names']['state'] | Should Be 'region'; $v['names']['session'] | Should Be 'sid'
+        $v['ttl'] | Should Be 60; $v['ttlSuffix'] | Should Be 'm'
+        $v['ports']['socks5'] | Should Be 1080
+        $acc = ConvertTo-ProviderProxyAccount (New-BlankProxyAccount 'n') ([ordered]@{ provider = 'n'; login = $r.Login; password = $r.Password }) (ConvertTo-ProxyProviderDef 'n' $v)
+        $ref = ConvertTo-ProxyRef ([ordered]@{ account = 'n'; values = [ordered]@{ country = 'id'; state = 'jakarta' }; sessionId = 'a1b2c'; n = 3 })
+        (Get-ProxyRefSpec $ref $acc 3).Username | Should BeExactly 'nm_user-country-id-region-jakarta-sid-a1b2c3-ttl-60m'
+    }
+    It 'хост:порт:логин:пароль и строка без метки — липкость портами, хвостовой разделитель срезается' {
+        $r = ConvertFrom-ProxyProviderSample 'gw.dataimpulse.com:10000:abc123__cr.id:pw'
+        $r.Error | Should BeNullOrEmpty
+        $r.Login | Should Be 'abc123'
+        $r.Value['sticky'] | Should Be 'ports'
+        $r.Value['stickyPorts'] | Should Be '10000-10000'
+        ($r.Notes -join ' ') | Should Match 'диапазон'
+        $v = $r.Value; $v['stickyPorts'] = '10000-10099'
+        $p = ConvertTo-ProxyProviderDef 'dip' $v
+        @($p.Errors).Count | Should Be 0
+        $acc = ConvertTo-ProviderProxyAccount (New-BlankProxyAccount 'dip') ([ordered]@{ provider = 'dip'; login = 'abc123'; password = 'pw' }) $p
+        $acc.PortFrom | Should Be 10000
+        $ref = ConvertTo-ProxyRef ([ordered]@{ account = 'dip'; values = [ordered]@{ country = 'id' }; sessionId = 'ssss'; n = 1 })
+        $spec = Get-ProxyRefSpec $ref $acc 1 10005
+        $spec.Username | Should BeExactly 'abc123__cr.id'
+        $spec.Port | Should Be 10005
+        $none = ConvertTo-ProxyRef ([ordered]@{ account = 'dip'; sessionId = 'ssss'; n = 1 })
+        (Get-ProxyRefSpec $none $acc 1 10005).Username | Should BeExactly 'abc123'
+        (ConvertFrom-ProxyProviderSample 'мусор').Error | Should Match 'не разобрал'
+    }
+    It 'свой поставщик: сохранить, учётка на него, свой поверх готового, удалить' {
+        $v = New-ProxyProviderValue @{ Title = 'Мой'; Host = 'proxy.example.com'; Port_socks5 = '5000'; LoginSep = '-'; ParamSep = '-'; KvSep = '-'
+            Key_country = 'cc'; Key_session = 'session'; Key_ttl = 'lifetime'; ttl = '10'; TtlSuffix = ''; Sticky = 'session' }
+        [void](Save-ProxyProvider 'mine' $v)
+        (Get-ProxyProvider 'mine').Source | Should Be 'local'
+        [void](Save-ProxyAccount 'acc1' ([ordered]@{ provider = 'mine'; login = 'me'; password = 'pw' }))
+        $a = Get-ProxyAccount 'acc1'
+        $ref = ConvertTo-ProxyRef ([ordered]@{ account = 'acc1'; values = [ordered]@{ country = 'id' }; sessionId = 'qqqq'; n = 1 })
+        (Get-ProxyRefSpec $ref $a 1).Username | Should BeExactly 'me-cc-id-session-qqqq1-lifetime-10'
+        { Remove-ProxyProvider 'mine' } | Should Throw 'acc1'
+        { Remove-ProxyProvider 'dataimpulse' } | Should Throw 'готовый'
+        # Поправленный NodeMaven поверх готового; удаление возвращает готовый.
+        $nm = (Get-ProxyProvider 'nodemaven').Value
+        $copy = ConvertTo-DeepHashtable $nm; $copy['ports'] = [ordered]@{ socks5 = 1081; http = 8080 }; $copy['verified'] = $true
+        [void](Save-ProxyProvider 'nodemaven' $copy)
+        (Get-ProxyProvider 'nodemaven').Source | Should Be 'override'
+        (ConvertTo-ProxyAccount 'n' ([ordered]@{ provider = 'nodemaven'; login = 'u'; password = 'p' })).Server | Should Be 'socks5://gate.nodemaven.com:1081'
+        Remove-ProxyProvider 'nodemaven'
+        (Get-ProxyProvider 'nodemaven').Source | Should Be 'builtin'
+        Test-Path "$ProxyProvidersFile.bak" | Should Be $true
+    }
+    It 'ошибки полей и предпросмотр' {
+        $bad = ConvertTo-ProxyProviderDef 'b' ([ordered]@{ host = 'http://x:1'; ports = [ordered]@{ socks5 = 70000 }; loginSep = ' '; names = [ordered]@{ session = '' } })
+        ($bad.Errors -join ' ') | Should Match 'шлюз'
+        ($bad.Errors -join ' ') | Should Match 'порт socks5'
+        ($bad.Errors -join ' ') | Should Match 'loginSep'
+        ($bad.Errors -join ' ') | Should Match 'метки сеанса'
+        $pv = Get-ProxyProviderPreview (Get-ProxyProvider 'dataimpulse').Value 'abc'
+        $pv.Line | Should BeExactly 'socks5://abc__cr.id;state.jakarta;asn.7713;sessid.abc123;sessttl.120:PASS@gw.dataimpulse.com:824'
+        @($pv.Unsupported) | Should Be @('провайдер (ISP)')
+        # Только http: предпросмотр и учётка берут его, а не socks5.
+        $h = (ConvertFrom-ProxyProviderSample 'http://user__cr.id;sessid.abc123;sessttl.30:pw@127.0.0.1:18090').Value
+        $pv = Get-ProxyProviderPreview $h 'user'
+        @($pv.Errors).Count | Should Be 0
+        $pv.Line | Should BeExactly 'http://user__cr.id;sessid.abc123;sessttl.30:PASS@127.0.0.1:18090'
+    }
+    It 'старые учётки читаются как раньше: provider и server/username' {
+        (ConvertTo-ProxyAccount 'di' (New-DiAccount)).Username | Should BeExactly 'abc123__[cr.{country};][state.{state};][city.{city};][asn.{asn};]sessid.{session};sessttl.{ttl}'
+        $own = ConvertTo-ProxyAccount 'own' ([ordered]@{ server = 'http://h.example:8000'; username = 'u-{country}-s-{session}'; password = 'pw' })
+        @($own.Errors).Count | Should Be 0
+        $own.Provider | Should BeNullOrEmpty
+    }
+}
+
 Describe 'Учётки без ручного JSON' {
     $ProxyAccountsFile = Join-Path $TestDrive 'presets\proxy-accounts.json'
     $ProfilesDir = Join-Path $TestDrive 'ids'
@@ -202,7 +320,8 @@ Describe 'Пачка личностей (camoucore — мок)' {
         if ($Name -eq 'id-test-4') { throw 'у поставщика нет IP под фильтр (503 NO_RAY)' }
         $doc = [ordered]@{ proxy = (ConvertFrom-ProxyRef (ConvertFrom-ProxyRefText $Proxy)); proxyPin = [ordered]@{ country = 'ID'; asn = @(9340); region = 'Jakarta' }; config = [ordered]@{ timezone = 'Asia/Jakarta' } }
         [IO.File]::WriteAllText((Join-Path $ProfilesDir "$Name.json"), (ConvertTo-IdentityText $doc))
-        [pscustomobject]@{ Name = $Name; Saved = $true; Ip = '202.159.20.1'; Summary = $null }
+        $bOk = if ($Name -like 'nobrowser*') { $false } else { $true }
+        [pscustomobject]@{ Name = $Name; Saved = $true; Ip = '202.159.20.1'; Summary = $null; BrowserOk = $bOk; BrowserError = $(if (-not $bOk) { 'ipify: прокси не принял соединение (proxyConnectFailure)' }) }
     }
 
     It 'имена продолжают нумерацию, неудачная — в отчёте, остальные создаются и ложатся в папку' {
@@ -228,5 +347,10 @@ Describe 'Пачка личностей (camoucore — мок)' {
         { New-IdentityBatch -Account 'di' -Country 'id' -Count 0 -Prefix 'x' } | Should Throw
         { New-IdentityBatch -Account 'nope' -Country 'id' -Count 1 -Prefix 'x' } | Should Throw
         { New-IdentityBatch -Account 'di' -Country 'id' -Count 1 -Prefix 'bad/name' } | Should Throw
+    }
+    It 'браузер не открыл страницы — личность создана, но помечена в отчёте' {
+        $r = New-IdentityBatch -Account 'di' -Country 'id' -Count 1 -Prefix 'nobrowser'
+        $r.Created[0].BrowserOk | Should Be $false
+        $r.Created[0].BrowserError | Should Match 'proxyConnectFailure'
     }
 }

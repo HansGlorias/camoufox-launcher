@@ -509,7 +509,7 @@ function Set-IdentityFromProxyCheck([string]$Name, $Check) {
 # по адресу выхода. $Country — нарисовать под страну без прокси/вместо неё.
 function New-GeneratedIdentity {
     param([string]$Name, [string]$Os = 'windows', $Proxy, [string]$Country, [string]$Locale,
-          [switch]$Preset, [switch]$DrawnScreen, [switch]$Force, [scriptblock]$Progress)
+          [switch]$Preset, [switch]$DrawnScreen, [switch]$Force, [switch]$SkipBrowserCheck, [scriptblock]$Progress)
     if (-not (Test-ProfileName $Name)) { throw "недопустимое имя: '$Name'" }
     $path = Get-IdentityPath $Name
     if ((Test-Path -LiteralPath $path) -and -not $Force) { throw "личность '$Name' уже есть" }
@@ -534,6 +534,8 @@ function New-GeneratedIdentity {
         $ref.Port = $found.Port
         $exit = $found.Exit
         $pin = New-ProxyPinFromInfo $found.Info $ref.Values ([double]$options['radiusKm'])
+        # Фильтр, с которым получен IP: с ним идёт и проверка браузером.
+        $usedValues = [ordered]@{}; foreach ($k in $ref.Values.Keys) { $usedValues[$k] = $ref.Values[$k] }
         # Автопривязка: провайдер и регион первого IP — в фильтр личности.
         if ($options['autoPin']) {
             $add = Get-ProxyAutoValues $ref $account $found.Info
@@ -583,6 +585,18 @@ function New-GeneratedIdentity {
     $doc['prefs'] = $prefs
     $doc['config'] = $config
     $saved = Save-IdentityText $Name (ConvertTo-IdentityText $doc)
+    # Проверка браузером: curl-проверка прошла, но открывает ли страницы сам
+    # браузер личности. Не открыл — личность с замечанием (browserCheck).
+    $browser = $null
+    if ($saved.Saved -and $exit -and -not $SkipBrowserCheck) {
+        try {
+            $session = if ($ref) { Get-IdentityProxySession $Name $ref.N $exit.Ip $exit.IPv6 $ref.Port $usedValues } else { $null }
+            $browser = Test-IdentityBrowser -Name $Name -Session $session -Progress $Progress
+        } catch { $browser = [pscustomobject]@{ Ok = $false; Ip = $null; Error = $_.Exception.Message; Pages = @() } }
+        $bs = Save-IdentityBrowserCheck $Name $browser
+        if ($bs.Saved) { $saved = $bs }
+        & $say $(if ($browser.Ok) { "проверка браузером: страницы открываются ($([math]::Round($browser.Ms / 1000)) с)" } else { "проверка браузером НЕ прошла: $($browser.Error)" })
+    }
     $notes = @($gen['warnings'])
     if ($display -and $vmGpu) {
         $notes += "экран личности взят с монитора VM ($($display.Text)): в VirtualBox это размер окна VM. Если такого разрешения не бывает у живых мониторов, зафиксируйте разрешение VM и пересоздайте личность или нажмите «Экран по монитору»"
@@ -590,6 +604,7 @@ function New-GeneratedIdentity {
     return [pscustomobject]@{
         Name = $Name; Saved = $saved.Saved; Summary = $saved.Summary
         Warnings = $notes; Ip = $(if ($exit) { $exit.Ip }); Country = $Country; Info = $gen['info']
+        BrowserOk = $(if ($browser) { [bool]$browser.Ok } else { $null }); BrowserError = $(if ($browser -and -not $browser.Ok) { [string]$browser.Error })
     }
 }
 
@@ -1305,6 +1320,7 @@ function Get-ProfileSummary([string]$Path) {
         ProxyRefError = $null     # учётка не нашлась или шаблон не собирается
         ProxyPin = $null
         ProxyCheck = $null
+        BrowserCheck = $null      # проверка браузером (Test-IdentityBrowser): ok, date, ip, error
         Generated = $null
         UaFrom   = $null
         Switches = $null
@@ -1351,6 +1367,9 @@ function Get-ProfileSummary([string]$Path) {
         if ($document.Contains('proxyPin')) { $summary.ProxyPin = ConvertTo-ProxyPin $document['proxyPin'] }
         if ($document['proxyCheck'] -is [System.Collections.IDictionary]) { $summary.ProxyCheck = $document['proxyCheck'] }
         if ($document['generated'] -is [System.Collections.IDictionary]) { $summary.Generated = $document['generated'] }
+        if ($document['browserCheck'] -is [System.Collections.IDictionary]) {
+            $summary.BrowserCheck = $document['browserCheck']
+        }
         $switchRead = Read-IdentitySwitches $document
         $summary.Switches = $switchRead.Values
         $config = $merged.Config
@@ -1467,7 +1486,11 @@ function Get-ProfileSummary([string]$Path) {
         $summary.Errors    = $problems.Errors
         $summary.Findings  = $problems.Findings
         $summary.Warnings  = $problems.Warnings
-        $summary.WarnCount = @($problems.Warnings).Count
+        # Проверка браузером не прошла — личность с замечанием, а не «ok».
+        if ($summary.BrowserCheck -and $summary.BrowserCheck['ok'] -eq $false) {
+            $summary.Warnings = @($summary.Warnings) + "браузер не открыл страницу через прокси (проверка $($summary.BrowserCheck['date'])): $($summary.BrowserCheck['error']). Проверить снова: «Проверить браузер» или -CheckBrowser"
+        }
+        $summary.WarnCount = @($summary.Warnings).Count
         $summary.StrictOk = $summary.Complete -and !$summary.Errors.Count -and !$summary.WarnCount
         if ($problems.Errors.Count) { $summary.Problem = Shorten $problems.Errors[0] 50 }
         if ($problems.Errors.Count) { $summary.State = 'err' }
@@ -2654,7 +2677,7 @@ function Test-BrowserProfileInUse([string]$Directory) {
 
 # Готовит профиль браузера (каталог, расширения, user.js), передаёт конфиг через
 # CAMOU_* и запускает движок. Ошибки — исключением; возвращает процесс и путь к exe.
-function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs) {
+function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs, [switch]$NoLast) {
     $summary = $Plan.Summary
     if ($summary.Errors.Count) { throw ("профиль '{0}': {1}" -f $Plan.Name, ($summary.Errors -join "`n")) }
     if (-not (Test-Path $ExePath)) { throw "camoufox.exe не найден: $ExePath (поставьте движок install-engine.cmd или укажите путь через -Exe)" }
@@ -2707,7 +2730,7 @@ function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs) {
     $start = @{ FilePath = $exe; WorkingDirectory = (Split-Path $exe); PassThru = $true }
     if ($arguments) { $start['ArgumentList'] = @($arguments | ForEach-Object { ConvertTo-ProcessArgument $_ }) }
     $process = Start-Process @start
-    Set-LastProfile $Plan.Name
+    if (-not $NoLast) { Set-LastProfile $Plan.Name }
     return [pscustomobject]@{ Process = $process; Exe = $exe }
 }
 
@@ -3207,3 +3230,5 @@ function Remove-Identity([string]$Name) {
 . (Join-Path $PSScriptRoot 'proxy-providers.ps1')
 # Поля личности для правки без JSON: подписи, подсказки, запись значения, проверки связанных полей.
 . (Join-Path $PSScriptRoot 'identity-fields.ps1')
+# Проверка браузером: открывает ли личность страницы через прокси (headless + Marionette).
+. (Join-Path $PSScriptRoot 'browser-check.ps1')

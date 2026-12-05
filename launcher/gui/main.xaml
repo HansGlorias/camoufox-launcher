@@ -951,8 +951,8 @@
                       </Button>
                       <TextBlock Style="{StaticResource Label}" Text="ОС — лучше та же, что у этой машины"/>
                       <ComboBox x:Name="GenCamouOs"/>
-                      <TextBlock Style="{StaticResource Label}" Text="Страна, код ISO (ID, KZ, DE…); пусто — по выходу прокси"/>
-                      <TextBox x:Name="GenCountry" Style="{StaticResource CountryField}" Width="80" HorizontalAlignment="Left"/>
+                      <TextBlock Style="{StaticResource Label}" Text="Страна: из списка, по названию или код ISO; пусто — по выходу прокси"/>
+                      <ComboBox x:Name="GenCountry" IsEditable="True" IsTextSearchEnabled="True" Width="240" Height="34" HorizontalAlignment="Left" ToolTip="Выберите из списка, начните печатать название или впишите код ISO из двух букв"/>
                       <TextBlock x:Name="GenCountryError" Foreground="{StaticResource ErrBrush}" FontSize="12" Margin="2,4,0,0" TextWrapping="Wrap"/>
                     </StackPanel>
 
@@ -1126,6 +1126,13 @@
                   <StackPanel Orientation="Horizontal">
                     <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE710;" FontSize="12" Margin="0,2,8,0"/>
                     <TextBlock Text="Добавить учётку" FontWeight="SemiBold"/>
+                  </StackPanel>
+                </Button>
+                <Button x:Name="BtnProxyProviders" DockPanel.Dock="Bottom" Style="{StaticResource BtnGhost}" Margin="0,8,0,0" HorizontalAlignment="Stretch"
+                        ToolTip="Поставщики прокси: шлюз, порты и как к логину пристыковываются страна, регион, метка сеанса. Свой — по строке из кабинета">
+                  <StackPanel Orientation="Horizontal">
+                    <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE90F;" FontSize="12" Margin="0,2,8,0"/>
+                    <TextBlock Text="Поставщики…"/>
                   </StackPanel>
                 </Button>
                 <ListBox x:Name="ProxyAccList" Background="Transparent" BorderThickness="0" ItemContainerStyle="{StaticResource IdItem}"

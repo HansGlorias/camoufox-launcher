@@ -25,3 +25,6 @@ __pycache__/
 # Портативный Python с camoucore и данные генератора (install-runtime.cmd)
 /runtime/
 /presets/proxy-accounts.json.bak
+# Свои поставщики прокси (поля синтаксиса логина; готовые — presets\proxy-providers.json в git)
+/presets/my-proxy-providers.json
+/presets/my-proxy-providers.json.bak

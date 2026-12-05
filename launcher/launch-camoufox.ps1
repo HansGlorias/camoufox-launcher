@@ -39,6 +39,7 @@
       -Update             поставить её поверх этой папки (личности, движок, генератор не трогаются)
       -Backup [-BackupPath x.zip]  zip с identities\ и своими пресетами (по умолчанию — в Документы)
       -CheckProxy -Profile x [-ApplyProxy] [-NewIp]  адрес выхода прокси, страна, пояс и что в личности
+      -CheckBrowser -Profile x                     открывает ли браузер личности страницы через прокси (без окна)
                           не сходится; -ApplyProxy вписывает пояс, координаты и WebRTC (как в окне).
                           Прокси через учётку: подбор метки сеанса, ASN, привязка, журнал IP;
                           -NewIp — сразу следующая метка («Сменить IP»); -Repin — перепривязать:
@@ -132,6 +133,8 @@ param(
     [switch]$Backup,
     [string]$BackupPath,
     [switch]$CheckProxy,
+    [switch]$CheckBrowser,
+    [switch]$NoBrowserCheck,
     [switch]$ApplyProxy,
     [switch]$New,
     [string]$Proxy,
@@ -772,6 +775,7 @@ $folderMove = $PSBoundParameters.ContainsKey('Folder') -and $Profile -and !$New 
 if ($PSBoundParameters.ContainsKey('Folder') -and !$New -and !$List -and !$Generate -and !$folderMove) { Fail '-Folder — с -New, -Generate, -List или с -Profile (переложить личность в папку)' }
 if ($NewFolder -and $RemoveFolder) { Fail '-NewFolder и -RemoveFolder — по одному' }
 if ($Count -and !$New -and !$ProxyLines) { Fail '-Count — только с -New (пачка) и -ProxyLines' }
+if ($NoBrowserCheck -and !$New) { Fail '-NoBrowserCheck — только с -New' }
 
 if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое имя профиля: '$Profile'" }
 
@@ -780,7 +784,7 @@ if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое
 if (($NewIp -or $Repin) -and ($List -or $Presets -or $Validate -or $New -or $Generate -or $Edit -or $Info -or $ProxyAccounts -or $DryRun)) {
     Fail '-NewIp и -Repin — только с -CheckProxy или при запуске личности'
 }
-$modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'CheckProxy', 'New', 'Generate', 'Edit', 'Info', 'Menu'
+$modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'CheckProxy', 'CheckBrowser', 'New', 'Generate', 'Edit', 'Info', 'Menu'
 $given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
 if ($given.Count -gt 1) {
     Warn ("указано несколько режимов (" + ($given -join ', ') + "): выполняется " + $given[0])
@@ -1007,6 +1011,19 @@ if ($CheckProxy) {
     return
 }
 
+if ($CheckBrowser) {
+    if (-not $Profile) { Fail 'укажите -Profile <имя> (личность с прокси)' }
+    if (-not (Test-Path -LiteralPath (Get-IdentityPath $Profile))) { Fail "личность не найдена: $(Get-IdentityPath $Profile)" }
+    $say = { param($t) if ($Json) { [Console]::Error.WriteLine($t) } else { Write-Host "  $t" -ForegroundColor DarkGray } }
+    try { $bc = Invoke-IdentityBrowserCheck -Name $Profile -Progress $say } catch { Fail $_.Exception.Message }
+    if ($Json) {
+        [pscustomobject]@{ Profile = $Profile; Ok = [bool]$bc.Ok; Ip = $bc.Ip; ExpectedIp = $bc.ExpectedIp; Error = $bc.Error; Ms = $bc.Ms; Pages = @($bc.Pages) } | ConvertTo-Json -Depth 4
+    } elseif ($bc.Ok) { Write-Host ("браузер открывает страницы через прокси{0} ({1} с)" -f $(if ($bc.Ip) { ", выход $($bc.Ip)" }), [math]::Round($bc.Ms / 1000)) -ForegroundColor Green }
+    else { Write-Host "браузер НЕ открыл страницы: $($bc.Error)" -ForegroundColor Red }
+    if (-not $bc.Ok) { exit 1 }
+    return
+}
+
 if ($New) {
     if (-not $Profile) { Fail 'укажите -Profile <имя новой личности>' }
     if (-not $Proxy -and -not $Country) { Fail 'укажите -Proxy socks5://логин:пароль@host:port и/или -Country XX' }
@@ -1028,10 +1045,13 @@ if ($New) {
         if ($proxyValue -isnot [string]) { Fail 'пачка (-Count) — только через учётку: -Proxy "@учётка country=id"' }
         $ref = ConvertFrom-ProxyRefText $proxyValue
         $say = { param($t) if ($Json) { [Console]::Error.WriteLine($t) } else { Write-Host "  $t" -ForegroundColor DarkGray } }
-        try { $b = New-IdentityBatch -Account $ref.Account -Values $ref.Values -Count $Count -Prefix $Profile -Folder $Folder -Os $os -Progress $say }
+        try { $b = New-IdentityBatch -Account $ref.Account -Values $ref.Values -Count $Count -Prefix $Profile -Folder $Folder -Os $os -SkipBrowserCheck:$NoBrowserCheck -Progress $say }
         catch { Fail $_.Exception.Message }
         if ($Json) { $b | ConvertTo-Json -Depth 5; if ($b.Failed.Count) { exit 1 }; return }
-        foreach ($c in $b.Created) { Write-Host ("создана {0}: {1}{2}" -f $c.Name, $c.Ip, $(if ($c.Pin) { " · $($c.Pin)" })) -ForegroundColor Green }
+        foreach ($c in $b.Created) {
+            if ($c.BrowserOk -eq $false) { Write-Host ("создана {0}, но браузер не открыл страницы: {1}" -f $c.Name, $c.BrowserError) -ForegroundColor Yellow }
+            else { Write-Host ("создана {0}: {1}{2}" -f $c.Name, $c.Ip, $(if ($c.Pin) { " · $($c.Pin)" })) -ForegroundColor Green }
+        }
         foreach ($f in $b.Failed) { Write-Host ("не вышло {0}: {1}" -f $f.Name, $f.Error) -ForegroundColor Red }
         $b.Warnings | ForEach-Object { Warn $_ }
         Write-Host ("итог: создано {0} из {1}{2}" -f $b.Created.Count, $Count, $(if ($b.Folder) { ", папка «$($b.Folder)»" }))
@@ -1040,11 +1060,11 @@ if ($New) {
     }
     try {
         $r = New-GeneratedIdentity -Name $Profile -Os $os -Proxy $proxyValue -Country $Country -Locale $Locale `
-            -DrawnScreen:$PresetScreen -Force:$Force -Progress { param($t) if (-not $Json) { Write-Host "  $t" -ForegroundColor DarkGray } }
+            -DrawnScreen:$PresetScreen -Force:$Force -SkipBrowserCheck:$NoBrowserCheck -Progress { param($t) if (-not $Json) { Write-Host "  $t" -ForegroundColor DarkGray } }
     } catch { Fail $_.Exception.Message }
     if ($r.Saved -and $Folder) { Set-IdentityFolder @($r.Name) $Folder }
     if ($Json) {
-        [pscustomobject]@{ Name = $r.Name; Ok = [bool]$r.Saved; Ip = $r.Ip; Country = $r.Country; Warnings = @($r.Warnings)
+        [pscustomobject]@{ Name = $r.Name; Ok = [bool]$r.Saved; Ip = $r.Ip; Country = $r.Country; Warnings = @($r.Warnings); BrowserOk = $r.BrowserOk; BrowserError = $r.BrowserError
             Errors = @($r.Summary.Errors) } | ConvertTo-Json -Depth 4
         if (-not $r.Saved) { exit 1 }
         return
@@ -1052,6 +1072,7 @@ if ($New) {
     if (-not $r.Saved){ Fail ('не записано: ' + ($r.Summary.Errors -join '; ')) }
     $r.Warnings | ForEach-Object { Warn $_ }
     Write-Host ("создана личность '{0}' ({1}{2})" -f $r.Name, $os, $(if ($r.Country) { ", $($r.Country)" })) -ForegroundColor Green
+    if ($r.BrowserOk -eq $false) { Warn "браузер не открыл страницы через прокси: $($r.BrowserError) (личность помечена; проверить снова: -CheckBrowser -Profile $($r.Name))" }
     Show-ProfileInfo (Get-IdentityPath $r.Name)
     return
 }

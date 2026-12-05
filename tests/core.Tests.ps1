@@ -237,6 +237,27 @@ Describe 'Переключатели личности' {
         # у личности без заглушки ключ не появляется
         (Get-LaunchPlan (New-TestIdentity 'cn-none' (New-BaseDocument))).UserPrefs.Contains('privacy.baselineFingerprintingProtection.overrides') | Should Be $false
     }
+    It 'настоящая видеокарта: умолчание по машине, включённый убирает подмену GPU и CPU' {
+        (Read-IdentitySwitches ([ordered]@{})).Values['realGpu'] | Should Be (-not $vmGpu)
+        $doc = New-BaseDocument
+        $doc['config']['webGl:renderer'] = 'ANGLE (NVIDIA, NVIDIA GeForce GTX 980 Direct3D11 vs_5_0 ps_5_0), or similar'
+        $doc['config']['webGl2:parameters'] = [ordered]@{ '7938' = 'WebGL 2.0' }
+        $doc['config']['cpu:manufacturer'] = 'amd'
+        $doc['prefs']['gfx.blacklist.webgpu'] = 4
+        $doc['prefs']['general.cpu_identity'] = 2
+        $doc['switches'] = [ordered]@{ realGpu = $false }
+        $plan = Get-LaunchPlan (New-TestIdentity 'gpu-spoof' $doc)
+        $plan.Config['webGl:renderer'] | Should Match 'GTX 980'
+        $plan.Prefs['gfx.blacklist.webgpu'] | Should Be 4
+        $doc['switches'] = [ordered]@{ realGpu = $true }
+        $plan = Get-LaunchPlan (New-TestIdentity 'gpu-real' $doc)
+        @($plan.Config.Keys | Where-Object { $_ -match '^(webGl|cpu:)' }).Count | Should Be 0
+        $plan.PrefsJson | Should Not Match 'gfx\.blacklist\.webgpu|general\.cpu_identity'
+        # файл личности не меняется
+        (Get-Content (Join-Path $TestDrive 'identities\gpu-real.json') -Raw) | Should Match 'GTX 980'
+        Get-RenderMismatchNote 'x' $null @{} 'NVIDIA GeForce RTX 3060' $false $true | Should BeNullOrEmpty
+        Get-RenderMismatchNote 'x' $null @{} 'VirtualBox Graphics Adapter (WDDM)' $true $true | Should Match 'Basic Render Driver'
+    }
     It 'экономия трафика: prefs в user.js и расширение без прокси; выключил — prefs уходят' {
         $doc = New-BaseDocument
         $doc['switches'] = [ordered]@{ saveTraffic = $true }

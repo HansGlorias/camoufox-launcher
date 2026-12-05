@@ -618,7 +618,11 @@ function New-GeneratedIdentity {
 # только на название, а антифрод (Microsoft/Arkose, банки) сверяет картинку WebGL
 # и canvas с базой по заявленной карте. $null — расхождения не видно.
 #   $MachineGpuNow / $IsVm — для тестов, по умолчанию эта машина.
-function Get-RenderMismatchNote([string]$Renderer, $Generated, $Prefs, [string]$MachineGpuNow = $MachineGpu, $IsVm = $vmGpu) {
+function Get-RenderMismatchNote([string]$Renderer, $Generated, $Prefs, [string]$MachineGpuNow = $MachineGpu, $IsVm = $vmGpu, [bool]$RealGpu = $false) {
+    if ($RealGpu) {
+        if ($IsVm) { return 'в VM включена настоящая видеокарта: сайты видят программную отрисовку (Microsoft Basic Render Driver), как у серверов и VPS' }
+        return $null
+    }
     if (-not $Renderer) { return $null }   # карта не подменяется — отрисовка и название совпадают
     $claimed = if ($Renderer -match '^ANGLE \([^,]+, (.+?)(?: \(0x[0-9A-Fa-f]+\))? Direct3D') { $Matches[1] } else { Shorten $Renderer 40 }
     if ($IsVm) { return "в VM отрисовка программная, а личность заявляет ${claimed}: антифрод-системы (Microsoft, банки) это обнаруживают. Для регистраций используйте личность, созданную на хосте" }
@@ -719,6 +723,15 @@ $IdentitySwitches = [ordered]@{
         Default = $false; Title = 'Шум canvas (как Tor Browser / LibreWolf)'
         Hint = 'Включено: чтение canvas и WebGL возвращает случайные пиксели, если личность сгенерирована с шумом (camoucore включает его, когда видеокарта личности отличается от той, на которой выполняет отрисовку машина). Сайты видят «Firefox с защитой от отпечатков» — таких браузеров мало, сервисы проверки отмечают подмену. Выключено: пиксели настоящие, как у обычного Firefox.'
     }
+    # canvas и WebGL отрисовывает видеокарта машины, на которой запущен браузер.
+    # Подмена названия на хосте даёт расхождение с пикселями, которое сверяет
+    # антифрод; camoucore заявляет настоящую карту, только если она есть в его
+    # базе, иначе выбирает другую. По умолчанию включено вне VM: в VM настоящая
+    # отрисовка программная (Microsoft Basic Render Driver, как у серверов).
+    realGpu = @{
+        Default = -not $vmGpu; Title = 'Настоящая видеокарта и процессор'
+        Hint = 'WebGL, WebGPU и вычисления процессора — как у этой машины: подмена видеокарты и процессора из личности не применяется, браузер сообщает настоящие значения, и они совпадают с отрисовкой canvas и WebGL. По умолчанию включено на обычном компьютере и выключено в VM, где отрисовка программная.'
+    }
     ublock = @{
         Default = $true; Title = 'uBlock Origin'
         Hint = 'Блокировщик рекламы в этой личности. Выключение удаляет uBlock из профиля вместе с его настройками.'
@@ -746,6 +759,11 @@ $SaveTrafficPrefs = [ordered]@{
     'browser.places.speculativeConnect.enabled' = $false
 }
 $SaveTrafficLargeMediaKB = 50
+# Переключатель «Настоящая видеокарта и процессор»: ключи config и prefs подмены,
+# которые не передаются браузеру (prefs camoucore идут в ветку по умолчанию и в
+# prefs.js не сохраняются).
+$RealGpuConfigPattern = '^(webGl2?:|cpu:)'
+$RealGpuPrefs = @('dom.webgpu.enabled', 'gfx.blacklist.webgpu', 'general.cpu_identity', 'webgl.enable-webgl2', 'webgl.force-enabled')
 # Цели шума canvas camoucore (camoucore/camoufox/host_rendering.py).
 $CanvasPlaceholderTargets = @('+CanvasImageExtractionPrompt', '+CanvasExtractionBeforeUserInputIsBlocked', '+CanvasExtractionFromThirdPartiesIsBlocked')
 # Переключатели, которые убирают расширение из профиля: ключ -> gecko id.
@@ -1442,7 +1460,8 @@ function Get-ProfileSummary([string]$Path) {
 
         $renderer = [string]$config['webGl:renderer']
         $vendor   = [string]$config['webGl:vendor']
-        if ($renderer) { $summary.GPU = Shorten $renderer 44 }
+        if ($summary.Switches['realGpu'] -and $MachineGpu) { $summary.GPU = Shorten "$MachineGpu (машины)" 44 }
+        elseif ($renderer) { $summary.GPU = Shorten $renderer 44 }
         elseif ($vendor) { $summary.GPU = Shorten $vendor 44 }
 
         if ($config['screen.width'] -and $config['screen.height']) {
@@ -1535,7 +1554,7 @@ function Get-ProfileSummary([string]$Path) {
                 $problems.Warnings[-1] += '. В VM разрешение меняется вместе с окном VirtualBox: сначала зафиксируйте его (полный экран или «Вид» → снять «Автоподстройку размера экрана гостевой ОС»), потом подгоняйте личность'
             }
         }
-        $gpuNote = Get-RenderMismatchNote $renderer $summary.Generated $prefs
+        $gpuNote = Get-RenderMismatchNote $renderer $summary.Generated $prefs -RealGpu ([bool]$summary.Switches['realGpu'])
         if ($gpuNote) { $problems.Warnings = @($problems.Warnings) + $gpuNote }
         $summary.Errors    = $problems.Errors
         $summary.Findings  = $problems.Findings
@@ -2704,6 +2723,11 @@ function Get-LaunchPlan([string]$Path, $ProxySession) {
         # Настоящие устройства: без ключей mediaDevices:* Camoufox их не подменяет.
         if ($sw['realMedia']) {
             foreach ($k in @($summary.Config.Keys)) { if ($k -like 'mediaDevices:*') { $summary.Config.Remove($k) } }
+        }
+        # Настоящая видеокарта и процессор: без подмены браузер сообщает своё.
+        if ($sw['realGpu']) {
+            foreach ($k in @($summary.Config.Keys)) { if ($k -match $RealGpuConfigPattern) { $summary.Config.Remove($k) } }
+            foreach ($k in $RealGpuPrefs) { if ($summary.Prefs.Contains($k)) { $summary.Prefs.Remove($k) } }
         }
         # Прокси и WebRTC — в user.js профиля (их же видно в итоговом конфиге);
         # логин прокси — через своё расширение, путь к нему — в config.addons.

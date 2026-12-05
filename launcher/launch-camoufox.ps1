@@ -77,6 +77,8 @@
                         запрещено и координаты браузеру не передаются
       canvasNoise (false) оставить шум canvas camoucore (случайные пиксели, как Tor/LibreWolf);
                         выключено — пиксели настоящие, как у обычного Firefox
+      realGpu   (true вне VM, false в VM) настоящая видеокарта и процессор: подмена WebGL,
+                        WebGPU и процессора из личности не применяется
       ublock    (true)  uBlock Origin в профиле
       saveTraffic (false) экономия трафика: без автозапуска медиа и загрузки заранее, видео и
                         звук больше 50 КБ не загружаются; для повторных посещений, не для регистрации
@@ -678,7 +680,8 @@ function Show-ProfileInfo([string]$Path) {
 
     $renderer = [string]$s.Config['webGl:renderer']
     $vendor   = [string]$s.Config['webGl:vendor']
-    if ($renderer) { Write-Host "GPU      : $renderer" }
+    if ($s.Switches['realGpu']) { Write-Host "GPU      : $(if ($MachineGpu) { $MachineGpu } else { 'видеокарта машины' }) (подмена из личности не применяется)" }
+    elseif ($renderer) { Write-Host "GPU      : $renderer" }
     elseif ($vendor) { Write-Host "GPU      : $vendor" }
 
     $hardware = @()

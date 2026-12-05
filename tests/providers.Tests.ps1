@@ -353,4 +353,20 @@ Describe 'Пачка личностей (camoucore — мок)' {
         $r.Created[0].BrowserOk | Should Be $false
         $r.Created[0].BrowserError | Should Match 'proxyConnectFailure'
     }
+    It 'файл остановки: текущая личность создаётся до конца, остальные — в Skipped' {
+        $script:StopPath = Join-Path $TestDrive 'batch.stop'
+        $script:BatchCalls = @()
+        # Остановку запрашивают во время создания второй личности.
+        Mock New-GeneratedIdentity {
+            $script:BatchCalls += $Name
+            if ($Name -eq 'stop-2') { [IO.File]::WriteAllText($script:StopPath, '') }
+            [IO.File]::WriteAllText((Join-Path $ProfilesDir "$Name.json"), (ConvertTo-IdentityText ([ordered]@{ config = [ordered]@{ timezone = 'Asia/Jakarta' } })))
+            [pscustomobject]@{ Name = $Name; Saved = $true; Ip = '202.159.20.1'; Summary = $null; BrowserOk = $true }
+        }
+        $r = New-IdentityBatch -Account 'di' -Country 'id' -Count 4 -Prefix 'stop' -StopFile $script:StopPath
+        @($script:BatchCalls) | Should Be @('stop-1', 'stop-2')
+        @($r.Created | ForEach-Object { $_.Name }) | Should Be @('stop-1', 'stop-2')
+        @($r.Skipped) | Should Be @('stop-3', 'stop-4')
+        @($r.Failed).Count | Should Be 0
+    }
 }

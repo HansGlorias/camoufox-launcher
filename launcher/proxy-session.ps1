@@ -1276,15 +1276,6 @@ function Set-IdentityProxyPin([string]$Name, [string]$Text) {
     return Save-IdentityText $Name (ConvertTo-IdentityText $new)
 }
 
-# Файл учёток из образца, если его ещё нет. Возвращает путь.
-function Initialize-ProxyAccountsFile {
-    if (-not (Test-Path -LiteralPath $ProxyAccountsFile)) {
-        [void][IO.Directory]::CreateDirectory((Split-Path $ProxyAccountsFile))
-        Copy-Item -LiteralPath $ProxyAccountsExample -Destination $ProxyAccountsFile
-    }
-    return $ProxyAccountsFile
-}
-
 # Дата базы ASN (DB-IP ASN Lite) или $null.
 function Get-AsnDbDate {
     $f = Get-Item -LiteralPath $AsnDbPath -ErrorAction SilentlyContinue

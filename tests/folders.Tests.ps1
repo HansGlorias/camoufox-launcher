@@ -141,3 +141,64 @@ Describe 'Папки: переименование и удаление личн�
         @(Get-FolderNames) | Should Be @('ID')
     }
 }
+
+Describe 'Удалённые личности: список и восстановление' {
+    $ProfilesDir = Use-FolderDir 'f5'
+    $FoldersPath = Join-Path $ProfilesDir '.folders'
+    $FavoritesPath = Join-Path $ProfilesDir '.favorites'
+    $LastPath = Join-Path $ProfilesDir '.last'
+    $BrowserProfilesRoot = Join-Path $TestDrive 'browser5'
+    $TrashRoot = Join-Path $TestDrive 'trash5'
+    Mock Get-IdentityShortcuts { }
+
+    It 'возвращается файл, профиль браузера, папка и избранное; каталог удалённой удаляется' {
+        $pdir = Join-Path $BrowserProfilesRoot 'a1'
+        [void][IO.Directory]::CreateDirectory($pdir)
+        [IO.File]::WriteAllText((Join-Path $pdir 'cookies.sqlite'), 'x')
+        $before = [IO.File]::ReadAllBytes((Get-IdentityPath 'a1'))
+        Set-IdentityFolder @('a1') 'PH'
+        Set-Favorite 'a1' $true
+        $removed = Remove-Identity 'a1'
+        Test-Path -LiteralPath (Get-IdentityPath 'a1') | Should Be $false
+        $t = @(Get-TrashedIdentities)
+        $t.Count | Should Be 1
+        $t[0].Name | Should Be 'a1'
+        $t[0].Folder | Should Be 'PH'
+        $t[0].Favorite | Should Be $true
+        $t[0].HasProfile | Should Be $true
+        $r = Restore-Identity $removed.Trash ''
+        $r.Name | Should Be 'a1'
+        $r.ProfileRestored | Should Be $true
+        [IO.File]::ReadAllBytes((Get-IdentityPath 'a1')) | Should Be $before
+        Test-Path -LiteralPath (Join-Path $pdir 'cookies.sqlite') | Should Be $true
+        Get-IdentityFolder 'a1' | Should Be 'PH'
+        @(Get-Favorites) -ccontains 'a1' | Should Be $true
+        Test-Path -LiteralPath $removed.Trash | Should Be $false
+        @(Get-TrashedIdentities).Count | Should Be 0
+    }
+    It 'имя занято — ошибка; под новым именем профиль привязывается к нему' {
+        [IO.File]::WriteAllText((Get-IdentityPath 'a2'), (ConvertTo-IdentityText ([ordered]@{ browserProfile = [ordered]@{ directoryName = 'a2' }; config = [ordered]@{ timezone = 'Asia/Manila' } })))
+        [void][IO.Directory]::CreateDirectory((Join-Path $BrowserProfilesRoot 'a2'))
+        $removed = Remove-Identity 'a2'
+        [IO.File]::WriteAllText((Get-IdentityPath 'a2'), (ConvertTo-IdentityText ([ordered]@{ config = [ordered]@{ timezone = 'Asia/Jakarta' } })))
+        { Restore-Identity $removed.Trash '' } | Should Throw 'уже есть'
+        Test-Path -LiteralPath $removed.Trash | Should Be $true
+        $r = Restore-Identity $removed.Trash 'a2-old'
+        $r.Name | Should Be 'a2-old'
+        (Read-ProfileDocument (Get-IdentityPath 'a2-old'))['browserProfile']['directoryName'] | Should Be 'a2-old'
+        Test-Path -LiteralPath (Join-Path $BrowserProfilesRoot 'a2-old') | Should Be $true
+        (Read-ProfileDocument (Get-IdentityPath 'a2'))['config']['timezone'] | Should Be 'Asia/Jakarta'
+    }
+    It 'каталог без deleted.json (удалена до этой версии): имя и дата из имени каталога' {
+        $old = Join-Path $TrashRoot '2026-11-30 101500 b1'
+        [void][IO.Directory]::CreateDirectory($old)
+        Copy-Item -LiteralPath (Get-IdentityPath 'b1') -Destination (Join-Path $old 'b1.json')
+        Remove-Item -LiteralPath (Get-IdentityPath 'b1')
+        $t = @(Get-TrashedIdentities | Where-Object { $_.Name -eq 'b1' })
+        $t.Count | Should Be 1
+        $t[0].Deleted | Should Be ([datetime]'2026-11-30 10:15:00')
+        $t[0].Folder | Should Be ''
+        (Restore-Identity $old '').ProfileRestored | Should Be $false
+        Test-Path -LiteralPath (Get-IdentityPath 'b1') | Should Be $true
+    }
+}

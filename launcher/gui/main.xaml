@@ -723,6 +723,9 @@
                   <Button x:Name="BtnBackup" Style="{StaticResource BtnGhost}" ToolTip="Резервная копия личностей: zip с identities\ и своими пресетами (личности в git не хранятся)">
                     <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE74E;" FontSize="12" Margin="0,1,0,0"/>
                   </Button>
+                  <Button x:Name="BtnTrash" Style="{StaticResource BtnGhost}" ToolTip="Удалённые личности: восстановление вместе с профилем браузера и папкой">
+                    <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE7A7;" FontSize="12" Margin="0,1,0,0"/>
+                  </Button>
                 </StackPanel>
               </Grid>
               <!-- Видна, пока тащат личности: бросить сюда — убрать из папки -->
@@ -1225,12 +1228,36 @@
 
       <!-- Строка состояния -->
       <Border Grid.Row="2" Background="{StaticResource PanelBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,0,0">
-        <Grid Margin="14,0">
-          <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+        <Grid x:Name="StatusBar" Margin="6,0,14,0">
+          <Grid.ColumnDefinitions><ColumnDefinition Width="Auto"/><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+          <!-- Журнал сообщений строки состояния за этот сеанс окна -->
+          <Button x:Name="BtnStatusLog" Style="{StaticResource BtnGhost}" Padding="8,2" Margin="0,0,4,0" VerticalAlignment="Center"
+                  ToolTip="Журнал сообщений (щелчок по строке состояния — то же)">
+            <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE81C;" FontSize="12" Margin="0,1,0,0"/>
+          </Button>
           <!-- Длинная строка обрезается перед правой частью; целиком — во всплывающей подсказке -->
-          <TextBlock x:Name="StatusText" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource DimBrush}" TextTrimming="CharacterEllipsis" Margin="0,0,16,0"
-                     ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
-          <TextBlock x:Name="StatusRight" Grid.Column="1" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource MutedBrush}"/>
+          <TextBlock x:Name="StatusText" Grid.Column="1" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource DimBrush}" TextTrimming="CharacterEllipsis" Margin="0,0,16,0"
+                     Cursor="Hand" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
+          <TextBlock x:Name="StatusRight" Grid.Column="2" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource MutedBrush}"/>
+          <Popup x:Name="StatusPopup" PlacementTarget="{Binding ElementName=StatusBar}" Placement="Top" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+            <Border Background="{StaticResource CardBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="8" Padding="14,10,14,12" Margin="0,0,0,6" Width="640">
+              <DockPanel>
+                <Grid DockPanel.Dock="Top" Margin="0,0,0,8">
+                  <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                  <TextBlock Text="Журнал сообщений (новые сверху)" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" VerticalAlignment="Center"/>
+                  <Button x:Name="BtnStatusLogCopy" Grid.Column="1" Style="{StaticResource BtnGhost}" Padding="8,3" ToolTip="Скопировать журнал в буфер обмена">
+                    <StackPanel Orientation="Horizontal">
+                      <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE8C8;" FontSize="12" Margin="0,1,6,0"/>
+                      <TextBlock Text="Скопировать"/>
+                    </StackPanel>
+                  </Button>
+                </Grid>
+                <ScrollViewer MaxHeight="340" VerticalScrollBarVisibility="Auto">
+                  <StackPanel x:Name="StatusLogPanel"/>
+                </ScrollViewer>
+              </DockPanel>
+            </Border>
+          </Popup>
         </Grid>
       </Border>
     </Grid>

@@ -12,7 +12,8 @@
     Настройки (правка полями без JSON, каталог — identity-fields.ps1),
     Проверка, JSON (номера строк, проверка на лету, с ошибками не сохраняет),
     Итоговый конфиг; меню действий (⋯ или правый клик): переименовать,
-    ярлык на рабочем столе, удалить (в %LOCALAPPDATA%\Camoufox\Trash).
+    ярлык на рабочем столе, удалить (в %LOCALAPPDATA%\Camoufox\Trash; вернуть —
+    «Удалённые личности» под списком). Журнал сообщений — кнопка слева в строке состояния.
     «Новая личность» — «По прокси (camoucore)»: гибридный генератор через
     camoucore_bridge.py; «Из пресета» — как -Generate: база, ОС, фильтры
     пресетов, seed, предпросмотр. «Пресеты оборудования» — список, исключение из
@@ -227,12 +228,58 @@ function Write-GuiLog([string]$Text) {
     } catch { }
 }
 
+# Журнал строки состояния за сеанс окна: последние 200 сообщений, повтор подряд
+# не дублируется (только время). Открывается кнопкой слева или щелчком по строке.
+$script:StatusLog = [System.Collections.Generic.List[object]]::new()
+
+function Get-StatusBrushKey([string]$Tone) {
+    switch ($Tone) { 'ok' { 'OkBrush' } 'warn' { 'WarnBrush' } 'err' { 'ErrBrush' } default { 'DimBrush' } }
+}
+
 function Set-Status([string]$Text, [string]$Tone = '') {
-    $brush = switch ($Tone) { 'ok' { 'OkBrush' } 'warn' { 'WarnBrush' } 'err' { 'ErrBrush' } default { 'DimBrush' } }
     $script:Ui.StatusText.Text = $Text
-    $script:Ui.StatusText.Foreground = Get-Brush $brush
+    $script:Ui.StatusText.Foreground = Get-Brush (Get-StatusBrushKey $Tone)
     $script:Ui.StatusText.ToolTip = $Text
+    $log = $script:StatusLog
+    if ($Text) {
+        if ($log.Count -and $log[$log.Count - 1].Text -ceq $Text) { $log[$log.Count - 1].Time = Get-Date }
+        else { $log.Add([pscustomobject]@{ Time = Get-Date; Text = $Text; Tone = $Tone }) }
+        if ($log.Count -gt 200) { $log.RemoveAt(0) }
+        if ($script:Ui.StatusPopup.IsOpen) { Update-StatusLogPanel }
+    }
     if ($env:CAMOUFOX_GUI_LOG -eq '1') { Write-GuiLog "status[$Tone] $Text" }
+}
+
+function Update-StatusLogPanel {
+    $panel = $script:Ui.StatusLogPanel
+    $panel.Children.Clear()
+    if (-not $script:StatusLog.Count) { [void]$panel.Children.Add((New-Text 'Сообщений пока нет.' 'DimBrush' 12.5)); return }
+    for ($i = $script:StatusLog.Count - 1; $i -ge 0; $i--) {
+        $e = $script:StatusLog[$i]
+        $grid = New-Object System.Windows.Controls.Grid
+        $grid.Margin = '0,0,0,5'
+        $c1 = New-Object System.Windows.Controls.ColumnDefinition; $c1.Width = '64'
+        $c2 = New-Object System.Windows.Controls.ColumnDefinition
+        [void]$grid.ColumnDefinitions.Add($c1); [void]$grid.ColumnDefinitions.Add($c2)
+        $time = New-Text $e.Time.ToString('HH:mm:ss') 'MutedBrush' 12 -Mono
+        $text = New-Text $e.Text (Get-StatusBrushKey $e.Tone) 12.5
+        [System.Windows.Controls.Grid]::SetColumn($text, 1)
+        [void]$grid.Children.Add($time); [void]$grid.Children.Add($text)
+        [void]$panel.Children.Add($grid)
+    }
+}
+
+function Show-StatusLog {
+    Update-StatusLogPanel
+    $script:Ui.StatusPopup.IsOpen = $true
+}
+
+function Copy-StatusLog {
+    $lines = for ($i = $script:StatusLog.Count - 1; $i -ge 0; $i--) { $e = $script:StatusLog[$i]; '{0:HH:mm:ss} {1}' -f $e.Time, $e.Text }
+    if (-not $lines) { return }
+    [System.Windows.Clipboard]::SetText((@($lines) -join "`r`n"))
+    $script:Ui.StatusPopup.IsOpen = $false
+    Set-Status 'Журнал сообщений скопирован в буфер обмена' 'ok'
 }
 
 # Ошибка в обработчике события не должна ронять окно.
@@ -1899,7 +1946,11 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
         (New-MenuSeparator)
         (New-MenuItem 'Папка профиля браузера' 0xE8B7 { Start-Process explorer.exe -ArgumentList ('"' + $script:Current.BrowserDataDir + '"') } -Enabled:([bool]($dir -and (Test-Path -LiteralPath $dir))))
         (New-MenuItem 'Показать файл личности' 0xE8A5 { Start-Process explorer.exe -ArgumentList ('/select,"' + (Get-IdentityPath $script:Current.Name) + '"') })
-        (New-MenuItem 'Папка удалённых' 0xE74D { Open-Trash })
+        $(
+            $trashMenu = New-MenuItem 'Удалённые личности' 0xE7A7 { }
+            foreach ($ti in @(New-TrashMenuItems)) { [void]$trashMenu.Items.Add($ti) }
+            $trashMenu
+        )
         (New-MenuSeparator)
         (New-MenuItem 'Удалить…' 0xE74D { Remove-CurrentIdentity } 'Del' -Danger -Enabled:(-not $running))
     )
@@ -2183,7 +2234,7 @@ function Remove-CurrentIdentity {
     if ($browser.Owned -and $browser.Path -and (Test-Path -LiteralPath $browser.Path)) {
         $lines += "и профиль браузера: куки, история, пароли, закладки, кэш ($(Format-Size (Get-FolderSize $browser.Path)))"
     }
-    $message = ($lines -join ' ') + " будут перемещены в папку удалённых:`n$TrashRoot`nВернуть можно оттуда вручную."
+    $message = ($lines -join ' ') + " будут перемещены в папку удалённых:`n$TrashRoot`nВосстановить — «Удалённые личности»: кнопка под списком или меню действий."
     $shortcuts = @(Get-IdentityShortcuts $name).Count
     if ($shortcuts) { $message += "`nЯрлыки на рабочем столе ($shortcuts) будут удалены." }
     if ((Test-EditorDirty) -and $script:EditorName -ceq $name) { $message += "`nНесохранённые изменения в редакторе будут потеряны." }
@@ -2192,7 +2243,61 @@ function Remove-CurrentIdentity {
     $result = Remove-Identity $name
     if ($script:EditorName -ceq $name) { $script:EditorName = $null; $script:EditorOriginal = ''; $script:Set = $null; $script:SetPending.Clear() }
     Import-Summaries
-    Set-Status "«$name» удалена → $($result.Trash)" 'ok'
+    Set-Status "«$name» удалена → $($result.Trash). Восстановить — «Удалённые личности» под списком" 'ok'
+}
+
+# Пункты меню удалённых личностей: новые сверху, не больше 25; последний — папка удалённых.
+function New-TrashMenuItems {
+    $items = @()
+    $trashed = @(Get-TrashedIdentities)
+    if (-not $trashed.Count) { $items += New-MenuItem 'Удалённых личностей нет' 0xE74D { } -Enabled:$false }
+    foreach ($t in @($trashed | Select-Object -First 25)) {
+        $label = '{0} · удалена {1:dd.MM HH:mm}{2}' -f $t.Name, $t.Deleted, $(if ($t.Folder) { " · папка «$($t.Folder)»" })
+        $items += New-MenuItem $label 0xE7A7 { param($dir) Restore-IdentityUi $dir } -Argument $t.Dir
+    }
+    if ($trashed.Count -gt 25) { $items += New-MenuItem "ещё $($trashed.Count - 25) — в папке удалённых" 0xE712 { } -Enabled:$false }
+    $items += New-MenuSeparator
+    $items += New-MenuItem 'Открыть папку удалённых' 0xE8B7 { Open-Trash }
+    return $items
+}
+
+function Show-TrashMenu($Target) {
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('MenuDark')
+    foreach ($item in @(New-TrashMenuItems)) { [void]$menu.Items.Add($item) }
+    $menu.PlacementTarget = $Target
+    $menu.Placement = 'Top'
+    $menu.IsOpen = $true
+}
+
+function Restore-IdentityUi([string]$Dir) {
+    $t = @(Get-TrashedIdentities | Where-Object { $_.Dir -eq $Dir }) | Select-Object -First 1
+    if (-not $t) { Set-Status 'Этой личности уже нет в папке удалённых' 'warn'; Import-Summaries; return }
+    $newName = ''
+    $parts = @("Файл личности$(if ($t.HasProfile) { ' и профиль браузера (куки, история, закладки)' }) вернутся на место.")
+    if ($t.Folder) { $parts += "Папка: «$($t.Folder)»." }
+    if (Test-Path -LiteralPath (Get-IdentityPath $t.Name)) {
+        # Имя заняло другую личность (например, пакет продолжил нумерацию): нужно другое.
+        $answer = Show-Dialog -Title "Восстановить «$($t.Name)» под другим именем" -Message (($parts -join ' ') + " Имя «$($t.Name)» уже занято.") `
+            -Buttons @('Восстановить', 'Отмена') -WithInput -InputText "$($t.Name)-restored" -Validate {
+                param($text)
+                $n = $text.Trim()
+                if (-not $n) { return '' }
+                if (-not (Test-ProfileName $n)) { return 'Буквы, цифры, точка, «-», «_»' }
+                if (Test-Path -LiteralPath (Get-IdentityPath $n)) { return "Личность «$n» уже есть" }
+                if (Test-Path -LiteralPath (Join-Path $BrowserProfilesRoot $n)) { return "Профиль браузера с именем «$n» уже есть" }
+                return $null
+            }
+        if ($answer.Index -ne 0) { return }
+        $newName = $answer.Text.Trim()
+    } else {
+        $answer = Show-Dialog -Title "Восстановить «$($t.Name)»?" -Message ($parts -join ' ') -Buttons @('Восстановить', 'Отмена')
+        if ($answer.Index -ne 0) { return }
+    }
+    $r = Restore-Identity $t.Dir $newName
+    Import-Summaries
+    Open-Identity $r.Name
+    Set-Status ("«$($r.Name)» восстановлена" + $(if ($r.Folder) { " в папку «$($r.Folder)»" }) + $(if (-not $r.ProfileRestored) { '; профиля браузера в папке удалённых не было' })) 'ok'
 }
 
 function New-CurrentShortcut {
@@ -3209,6 +3314,18 @@ function Stop-BackgroundTask([string]$Key) {
     try { & taskkill.exe /T /F /PID $t.Proc.Id 2>$null | Out-Null } catch { }
 }
 
+# Мягкая остановка: задача сама проверяет файл <задача>.stop между шагами
+# (пакет личностей — между личностями). $true, если запрос записан.
+function Request-TaskStop([string]$Key) {
+    $t = $script:Tasks[$Key]
+    if (-not $t) { return $false }
+    try { [IO.File]::WriteAllText("$($t.Base).stop", '') } catch { return $false }
+    $t.StopRequested = $true
+    return $true
+}
+
+function Test-TaskStopRequested([string]$Key) { $t = $script:Tasks[$Key]; return [bool]($t -and $t.StopRequested) }
+
 function Update-BackgroundTasks {
     if (-not $script:Tasks.Count) { return }
     $changed = $false
@@ -3225,7 +3342,7 @@ function Update-BackgroundTasks {
         try { $result = ConvertTo-DeepHashtable (ConvertFrom-Json ([IO.File]::ReadAllText("$($t.Base).res.json", [Text.Encoding]::UTF8))) }
         catch { $result = @{ ok = $false; error = $(if ($t.Last) { "прервано: $($t.Last)" } else { 'задача прервана' }) } }
         $result['log'] = "$($t.Base).log"
-        foreach ($ext in '.req.json', '.res.json') { Remove-Item -LiteralPath "$($t.Base)$ext" -Force -ErrorAction SilentlyContinue }
+        foreach ($ext in '.req.json', '.res.json', '.stop') { Remove-Item -LiteralPath "$($t.Base)$ext" -Force -ErrorAction SilentlyContinue }
         if ($t.OnDone) { Invoke-Safe { & $t.OnDone $result $t.Context } }
         $changed = $true
     }
@@ -3305,7 +3422,8 @@ function New-ProxyCard($s) {
         $edit = New-Button 'Изменить…' ([string][char]0xE70F) { param($n) Edit-IdentityProxy $n } $name
         $edit.Margin = '0,0,8,6'
         [void]$buttons.Children.Add($edit)
-        $accBtn = New-Button 'Учётные записи…' ([string][char]0xE77B) { Open-ProxyAccountsFile } $null 'BtnGhost'
+        $accBtn = New-Button 'Учётная запись' ([string][char]0xE77B) { param($a) Open-ProxyAccountPage $a } $ref.Account 'BtnGhost'
+        $accBtn.ToolTip = "Учётная запись «$($ref.Account)» в разделе «Прокси»: проверка, изменение, пакет личностей"
         $accBtn.Margin = '0,0,8,6'
         [void]$buttons.Children.Add($accBtn)
         [void]$buttons.Children.Add((New-Button 'Убрать' ([string][char]0xE711) { param($n) Remove-IdentityProxyUi $n } $name 'BtnGhost'))
@@ -3346,8 +3464,8 @@ function New-ProxyCard($s) {
         $set = New-Button 'Задать прокси…' ([string][char]0xE710) { param($n) Edit-IdentityProxy $n } $name
         $set.Margin = '0,0,8,0'
         [void]$buttons.Children.Add($set)
-        $accBtn = New-Button 'Учётные записи…' ([string][char]0xE77B) { Open-ProxyAccountsFile } $null 'BtnGhost'
-        $accBtn.ToolTip = 'Учётные записи поставщиков ротируемых прокси (presets\proxy-accounts.json): шлюз, пароль, шаблон логина'
+        $accBtn = New-Button 'Учётные записи' ([string][char]0xE77B) { Open-ProxyAccountPage '' } $null 'BtnGhost'
+        $accBtn.ToolTip = 'Учётные записи поставщиков ротируемых прокси — раздел «Прокси»: добавление, проверка, пакет личностей'
         [void]$buttons.Children.Add($accBtn)
     }
     if ($s.ProxyRef -or $s.Proxy) {
@@ -3520,7 +3638,7 @@ function Edit-IdentityProxy([string]$Name) {
     }
     $accounts = Read-ProxyAccounts
     $have = @($accounts.Accounts.Keys)
-    $accText = if ($have.Count) { "Учётные записи: $($have -join ', ') (кнопка «Учётные записи…»)." } else { 'Учётных записей пока нет: «Учётные записи…» создаст presets\proxy-accounts.json из образца.' }
+    $accText = if ($have.Count) { "Учётные записи: $($have -join ', ') (раздел «Прокси»)." } else { 'Учётных записей пока нет: добавляются в разделе «Прокси» → «Добавить учётную запись».' }
     $answer = Show-Dialog -Title "Прокси «$Name»" -WithInput -InputText $current -Buttons @('Сохранить', 'Отмена') `
         -Message ("Постоянный прокси: socks5://логин:пароль@хост:порт или http://… Без логина — socks5://хост:порт.`n" +
                   "Ротируемый через учётную запись поставщика: @имя_записи и фильтр, например @dataimpulse country=id city=jakarta asn=7713. Тогда IP подбирается перед каждым запуском, а страна, провайдер и район закреплены привязкой. $accText") `
@@ -3549,11 +3667,17 @@ function Edit-IdentityProxyPin([string]$Name) {
     Set-Status $(if ($answer.Text.Trim()) { "«$Name»: привязка сохранена" } else { "«$Name»: привязка сброшена, запомнится при следующей проверке" }) 'ok'
 }
 
-# Учётные записи поставщиков — в Блокноте; нет файла — из образца examples\.
-function Open-ProxyAccountsFile {
-    $path = Initialize-ProxyAccountsFile
-    Start-Process notepad.exe -ArgumentList ('"' + $path + '"')
-    Set-Status 'Файл учётных записей прокси открыт в Блокноте: введите логин, пароль и шаблон из личного кабинета поставщика и сохраните файл. Синтаксис поставщиков в образце — пример, сверьте с кабинетом.' 'ok'
+# Раздел «Прокси» с выбранной учётной записью ('' — как было). Учётных записей
+# нет — сразу форма добавления.
+function Open-ProxyAccountPage([string]$Account) {
+    $script:ProxyMode = 'view'
+    if ($script:Ui.NavProxy.IsChecked) { Update-ProxyAccountList $Account }
+    else {
+        $script:Ui.NavProxy.IsChecked = $true
+        if ($Account) { Update-ProxyAccountList $Account }
+    }
+    if (-not $script:Ui.ProxyAccList.SelectedItem) { Open-ProxyForm '' }
+    elseif ($Account -and $script:Ui.ProxyAccList.SelectedItem.Name -ne $Account) { Set-Status "Учётной записи «$Account» нет в presets\proxy-accounts.json" 'warn' }
 }
 
 function Remove-IdentityProxyUi([string]$Name) {
@@ -4294,12 +4418,20 @@ function Update-ProxyAccountList([string]$Select) {
     $all = Read-ProxyAccounts
     $items = New-Object System.Collections.ArrayList
     foreach ($a in $all.Accounts.Values) {
-        $state = if ($a.Errors.Count) { 'err' } elseif ($a.Provider -and -not $a.Verified) { 'warn' } else { 'ok' }
+        # Метка — итог «Проверить учётную запись» в этом окне; без проверки исправность
+        # неизвестна (ошибки полей — сразу).
+        $check = $script:ProxyCheckResults[$a.Name]
+        $running = Test-TaskRunning "acc:$($a.Name)"
+        $state, $text = if ($a.Errors.Count) { 'err', 'ошибка' }
+            elseif ($running) { 'empty', 'проверка…' }
+            elseif ($check -and $check['Ok']) { 'ok', 'работает' }
+            elseif ($check) { 'err', 'не работает' }
+            else { 'empty', 'не проверена' }
         $style = $StateStyles[$state]
         [void]$items.Add([pscustomobject]@{
             Name = $a.Name; Account = $a
             Sub = $(if ($a.Provider) { "$($a.ProviderTitle) · $($a.Protocol) · $($a.Login)" } else { "свой шаблон · $($a.Server)" })
-            StateText = $(switch ($state) { 'err' { 'ошибка' } 'warn' { 'не проверен' } default { 'ok' } })
+            StateText = $text
             PillBg = (Get-Brush $style[0]); PillFg = (Get-Brush $style[1])
         })
     }
@@ -4393,14 +4525,14 @@ function Start-ProxyAccountCheck([string]$Name) {
     $script:ProxyCheckResults.Remove($Name)
     if (Start-BackgroundTask "acc:$Name" 'account-check' @{ name = $Name; country = $country } 'Complete-ProxyAccountCheck' $Name) {
         Set-Status "Проверка учётной записи «$Name»…"
-        Show-ProxyPanel
+        Update-ProxyAccountList
     }
 }
 
 function Complete-ProxyAccountCheck($Result, $Name) {
     $data = if ($Result['ok']) { $Result['data'] } else { @{ Ok = $false; Error = $Result['error'] } }
     $script:ProxyCheckResults[$Name] = $data
-    if ($script:Ui.PageProxy.Visibility -eq 'Visible' -and $script:ProxyMode -eq 'view') { Show-ProxyPanel }
+    if ($script:Ui.PageProxy.Visibility -eq 'Visible' -and $script:ProxyMode -eq 'view') { Update-ProxyAccountList }
     if ($data['Ok']) { Set-Status "Учётная запись «$Name» работает: $($data['Ip'])" 'ok' } else { Set-Status "Учётная запись «$Name»: $($data['Error'])" 'err' }
 }
 
@@ -5020,9 +5152,19 @@ function New-ProxyBatchCard($a) {
     )
     $go = New-Button $(if ($running) { 'Создание пакета…' } else { 'Создать пакет' }) ([string][char]0xE8F4) { Start-ProxyBatch } $null 'BtnPrimary'
     $go.IsEnabled = -not $running -and $ready
-    $go.Margin = '0,14,8,0'
-    $go.HorizontalAlignment = 'Left'
-    $rows += $go
+    $go.Margin = '0,0,8,0'
+    $goBar = New-Object System.Windows.Controls.StackPanel
+    $goBar.Orientation = 'Horizontal'
+    $goBar.Margin = '0,14,0,0'
+    [void]$goBar.Children.Add($go)
+    if ($running) {
+        $stopping = Test-TaskStopRequested 'batch'
+        $stop = New-Button $(if ($stopping) { 'Остановка после текущей личности…' } else { 'Остановить' }) ([string][char]0xE71A) { Stop-ProxyBatchUi } $null 'BtnGhost'
+        $stop.IsEnabled = -not $stopping
+        $stop.ToolTip = 'Текущая личность создаётся до конца, остальные не создаются. Созданные остаются в списке.'
+        [void]$goBar.Children.Add($stop)
+    }
+    $rows += $goBar
     if (-not $ready) { $rows += New-Text 'Нужен генератор camoucore: раздел «Движок» → установить генератор.' 'WarnBrush' 12.5 }
     $b.Error = New-Text '' 'ErrBrush' 12.5
     $rows += $b.Error
@@ -5043,8 +5185,9 @@ function New-ProxyBatchReport($Res) {
     $created = @($d['Created'] | Where-Object { $_ })
     $failed = @($d['Failed'] | Where-Object { $_ })
     $flagged = @($created | Where-Object { $_['BrowserOk'] -eq $false })
-    $out += New-Text ('Создано {0} из {1}{2}{3}' -f $created.Count, ($created.Count + $failed.Count), $(if ($d['Folder']) { ", папка «$($d['Folder'])»" }),
-        $(if ($flagged.Count) { "; браузер не открыл страницы у $($flagged.Count)" })) $(if ($failed.Count -or $flagged.Count) { 'WarnBrush' } else { 'OkBrush' }) 13 -Bold
+    $skipped = @($d['Skipped'] | Where-Object { $_ })
+    $out += New-Text ('Создано {0} из {1}{2}{3}{4}' -f $created.Count, ($created.Count + $failed.Count + $skipped.Count), $(if ($d['Folder']) { ", папка «$($d['Folder'])»" }),
+        $(if ($flagged.Count) { "; браузер не открыл страницы у $($flagged.Count)" }), $(if ($skipped.Count) { "; остановлено, не создано $($skipped.Count)" })) $(if ($failed.Count -or $flagged.Count -or $skipped.Count) { 'WarnBrush' } else { 'OkBrush' }) 13 -Bold
     foreach ($c in $created) {
         if ($c['BrowserOk'] -eq $false) { $out += New-Text "! $($c['Name']) · $($c['Ip']): создана, но браузер не открыл страницы — $($c['BrowserError'])" 'WarnBrush' 12 }
         else { $out += @{ NoLabel = $true; V = "+ $($c['Name']) · $($c['Ip'])$(if ($c['Pin']) { ' · ' + $c['Pin'] })"; Mono = $true } }
@@ -5089,6 +5232,12 @@ function Start-ProxyBatch {
     }
 }
 
+function Stop-ProxyBatchUi {
+    if (-not (Request-TaskStop 'batch')) { return }
+    Set-Status 'Пакет: остановка после текущей личности…' 'warn'
+    if ($script:Ui.PageProxy.Visibility -eq 'Visible' -and $script:ProxyMode -eq 'view') { Show-ProxyPanel }
+}
+
 function Complete-ProxyBatch($Result, $Account) {
     $script:ProxyBatchResult = @{ Account = $Account; Result = $Result }
     $script:Ui.NavProxyText.Text = 'Прокси'
@@ -5098,8 +5247,10 @@ function Complete-ProxyBatch($Result, $Account) {
         $d = $Result['data']
         $ok = @($d['Created'] | Where-Object { $_ }).Count; $bad = @($d['Failed'] | Where-Object { $_ }).Count
         $flag = @($d['Created'] | Where-Object { $_ -and $_['BrowserOk'] -eq $false }).Count
-        Set-Status ("Пакет готов: создано $ok" + $(if ($flag) { ", у $flag браузер не открыл страницы" }) + $(if ($bad) { ", не создано $bad" }) +
-            $(if ($bad -or $flag) { ' — подробности в разделе «Прокси»' } else { '' })) $(if ($bad -or $flag) { 'warn' } else { 'ok' })
+        $skip = @($d['Skipped'] | Where-Object { $_ }).Count
+        Set-Status ($(if ($skip) { "Пакет остановлен: создано $ok, отменено $skip" } else { "Пакет готов: создано $ok" }) +
+            $(if ($flag) { ", у $flag браузер не открыл страницы" }) + $(if ($bad) { ", не создано $bad" }) +
+            $(if ($bad -or $flag) { ' — подробности в разделе «Прокси»' } else { '' })) $(if ($bad -or $flag -or $skip) { 'warn' } else { 'ok' })
     } else { Set-Status "Пакет не создан: $($Result['error'])" 'err' }
 }
 
@@ -5185,6 +5336,14 @@ try {
     $ui.NavPresets.Add_Checked({ Invoke-Safe { Show-Page 'presets' } })
     $ui.BtnNew.Add_Click({ Invoke-Safe { Open-Generator '' '' '' } })
     $ui.BtnBackup.Add_Click({ Invoke-Safe { Backup-IdentitiesUi } })
+    $ui.BtnTrash.Add_Click({ Invoke-Safe { Show-TrashMenu $script:Ui.BtnTrash } })
+    # Щелчок по кнопке при открытом журнале сначала закрывает его (StaysOpen=False):
+    # повторно не открывать, иначе кнопка не работала бы как переключатель.
+    $script:StatusPopupClosed = [DateTime]::MinValue
+    $ui.StatusPopup.Add_Closed({ $script:StatusPopupClosed = [DateTime]::Now })
+    $ui.BtnStatusLog.Add_Click({ Invoke-Safe { if (([DateTime]::Now - $script:StatusPopupClosed).TotalMilliseconds -gt 300) { Show-StatusLog } } })
+    $ui.StatusText.Add_MouseLeftButtonUp({ Invoke-Safe { if (([DateTime]::Now - $script:StatusPopupClosed).TotalMilliseconds -gt 300) { Show-StatusLog } } })
+    $ui.BtnStatusLogCopy.Add_Click({ Invoke-Safe { Copy-StatusLog } })
     $ui.BtnUpdate.Add_Click({ Invoke-Safe { $script:Ui.NavEngine.IsChecked = $true } })
     # Двойной клик по имени в шапке карточки — переименовать (двойной клик по строке списка запускает).
     $ui.DetName.Add_MouseLeftButtonDown({

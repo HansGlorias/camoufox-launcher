@@ -16,6 +16,7 @@
       browser-check   {name}                              Invoke-IdentityBrowserCheck (без окна, Marionette)
       account-check   {name, country}                     Test-ProxyAccountLive (одно подключение через учётную запись)
       batch           {account, country, values, count, prefix, folder, os}  New-IdentityBatch
+                      (файл <задача>.stop рядом с запросом — завершить после текущей личности)
       generate        {name, os, proxy, country, preset, drawnScreen, folder}  New-GeneratedIdentity (и в папку)
       releases        {}                                  релизы движка на GitHub
       engine          {args: [...]}                       install-engine.ps1 с этими ключами
@@ -83,7 +84,8 @@ try {
         'batch' {
             Add-Log "пакет: $($req['count']) личностей по учётной записи $($req['account'])..."
             $data = New-IdentityBatch -Account $req['account'] -Country $req['country'] -Values $req['values'] -Count ([int]$req['count']) `
-                -Prefix $req['prefix'] -Folder $req['folder'] -Os $req['os'] -Progress { param($t) Add-Log $t }
+                -Prefix $req['prefix'] -Folder $req['folder'] -Os $req['os'] -Progress { param($t) Add-Log $t } `
+                -StopFile ($Request -replace '\.req\.json$', '.stop')
         }
         'provider-check' {
             Add-Log 'проверка поставщика...'

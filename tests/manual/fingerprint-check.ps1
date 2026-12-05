@@ -35,6 +35,7 @@ $pages = @(
     @{ What = 'pixelscan'; Url = 'https://pixelscan.net/fingerprint-check';      Wait = 35 }
     @{ What = 'sannysoft'; Url = 'https://bot.sannysoft.com/';                   Wait = 10 }
     @{ What = 'headers';   Url = 'https://httpbin.org/headers';                  Wait = 1 }
+    @{ What = 'tls';       Url = 'https://tls.peet.ws/api/all';                  Wait = 2 }
 )
 $Only = @($Only | ForEach-Object { $_ -split ',' } | Where-Object { $_ })
 if ($Only) { $pages = @($pages | Where-Object { $Only -contains $_.What }) }

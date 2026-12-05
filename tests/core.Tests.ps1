@@ -147,40 +147,27 @@ Describe 'Set-ManagedUserPrefs' {
 }
 
 Describe 'Accept-Language как у Firefox' {
-    It 'веса как в nsHttpHandler::PrepareAcceptLanguages' {
+    It 'веса как у Firefox 161 (замерено): 0.9, 0.8, ... не ниже 0.1' {
         ConvertTo-FirefoxAcceptLanguage 'en-US' | Should BeExactly 'en-US'
-        ConvertTo-FirefoxAcceptLanguage 'en-US, en' | Should BeExactly 'en-US,en;q=0.5'
-        ConvertTo-FirefoxAcceptLanguage @('id', 'en-US', 'en') | Should BeExactly 'id,en-US;q=0.7,en;q=0.3'
-        ConvertTo-FirefoxAcceptLanguage 'en-US,en,id,id-ID' | Should BeExactly 'en-US,en;q=0.8,id;q=0.5,id-ID;q=0.3'
-        ConvertTo-FirefoxAcceptLanguage 'en-US,en,id-ID,id,kk-KZ,kk' | Should BeExactly 'en-US,en;q=0.8,id-ID;q=0.7,id;q=0.5,kk-KZ;q=0.3,kk;q=0.2'
+        ConvertTo-FirefoxAcceptLanguage 'en-US, en' | Should BeExactly 'en-US,en;q=0.9'
+        ConvertTo-FirefoxAcceptLanguage @('id', 'en-US', 'en') | Should BeExactly 'id,en-US;q=0.9,en;q=0.8'
+        ConvertTo-FirefoxAcceptLanguage 'ru-RU,ru,en-US,en' | Should BeExactly 'ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7'
         # веса из чужого заголовка отбрасываются, считаются заново
-        ConvertTo-FirefoxAcceptLanguage 'en-US,en;q=0.9' | Should BeExactly 'en-US,en;q=0.5'
+        ConvertTo-FirefoxAcceptLanguage 'en-US,en;q=0.5' | Should BeExactly 'en-US,en;q=0.9'
         ConvertTo-FirefoxAcceptLanguage '' | Should BeExactly ''
+        $tags = 'a,b,c,d,e,f,g,h,i,j,k,l'
+        ConvertTo-FirefoxAcceptLanguage $tags | Should BeExactly 'a,b;q=0.9,c;q=0.8,d;q=0.7,e;q=0.6,f;q=0.5,g;q=0.4,h;q=0.3,i;q=0.2,j;q=0.1,k;q=0.1,l;q=0.1'
     }
-    It 'десять языков и больше — два знака' {
-        $tags = 1..10 | ForEach-Object { "l$_" }
-        ConvertTo-FirefoxAcceptLanguage $tags | Should BeExactly 'l1,l2;q=0.9,l3;q=0.8,l4;q=0.7,l5;q=0.6,l6;q=0.5,l7;q=0.4,l8;q=0.3,l9;q=0.2,l10;q=0.1'
-        $tags = 1..12 | ForEach-Object { "l$_" }
-        (ConvertTo-FirefoxAcceptLanguage $tags).Split(',')[1] | Should BeExactly 'l2;q=0.92'
-    }
-    It 'Get-LaunchPlan ставит заголовок, если личность его не задала; свой не трогает' {
+    It 'Get-LaunchPlan заголовок не подменяет: движок строит его как Firefox' {
         $doc = New-BaseDocument
-        $doc['prefs']['intl.accept_languages'] = 'id,en-US,en'
         $plan = Get-LaunchPlan (New-TestIdentity 'al-auto' $doc)
-        $plan.Config['headers.Accept-Language'] | Should BeExactly 'id,en-US;q=0.7,en;q=0.3'
-        $plan.ConfigJson | Should Match 'id,en-US;q=0.7,en;q=0.3'
-        # файл личности не меняется
-        (Get-Content (Join-Path $TestDrive 'identities\al-auto.json') -Raw) | Should Not Match 'Accept-Language'
-
-        $doc['config']['headers.Accept-Language'] = 'en-US,en;q=0.9'
-        $plan = Get-LaunchPlan (New-TestIdentity 'al-own' $doc)
-        $plan.Config['headers.Accept-Language'] | Should BeExactly 'en-US,en;q=0.9'
+        $plan.Config.Contains('headers.Accept-Language') | Should Be $false
     }
-    It 'проверка замечает веса как у Chrome' {
-        $cfg = [ordered]@{ 'locale:all' = 'en-US, en'; 'headers.Accept-Language' = 'en-US,en;q=0.9' }
+    It 'проверка замечает веса не как у Firefox' {
+        $cfg = [ordered]@{ 'locale:all' = 'en-US, en'; 'headers.Accept-Language' = 'en-US,en;q=0.5' }
         $prefs = [ordered]@{ 'intl.accept_languages' = 'en-US,en' }
         @(Get-QualityFindings $cfg $prefs $null | Where-Object { $_.Key -eq 'headers.Accept-Language' -and $_.Reason -match 'Firefox' }).Count | Should Be 1
-        $cfg['headers.Accept-Language'] = 'en-US,en;q=0.5'
+        $cfg['headers.Accept-Language'] = 'en-US,en;q=0.9'
         @(Get-QualityFindings $cfg $prefs $null | Where-Object { $_.Key -eq 'headers.Accept-Language' }).Count | Should Be 0
     }
 }

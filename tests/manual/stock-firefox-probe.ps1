@@ -3,7 +3,13 @@
 # временном профиле и без прокси. Показывает, как настоящий Firefox ведёт себя здесь
 # (высота экрана, WebGPU, геолокация, стабильность canvas), чтобы сверять с личностями.
 #   powershell -File tests\manual\stock-firefox-probe.ps1 -OutDir %TEMP%\fp\stock [-Firefox путь] [-Runs 2]
-param([Parameter(Mandatory)] [string]$OutDir, [string]$Firefox = "$env:ProgramFiles\Mozilla Firefox\firefox.exe", [int]$Runs = 1, [hashtable]$Prefs = @{})
+param([Parameter(Mandatory)] [string]$OutDir, [string]$Firefox = "$env:ProgramFiles\Mozilla Firefox\firefox.exe", [int]$Runs = 1, [hashtable]$Prefs = @{},
+      [string]$Sites = '')   # через запятую: creepjs,browserscan,pixelscan,sannysoft,headers,tls — текст и снимок страницы
+$SiteMap = @{
+    creepjs = @('https://abrahamjuliot.github.io/creepjs/', 35); browserscan = @('https://www.browserscan.net/', 30)
+    pixelscan = @('https://pixelscan.net/fingerprint-check', 35); sannysoft = @('https://bot.sannysoft.com/', 10)
+    headers = @('https://httpbin.org/headers', 1); tls = @('https://tls.peet.ws/api/all', 2)
+}
 $ErrorActionPreference = 'Stop'
 . (Join-Path (Split-Path (Split-Path $PSScriptRoot)) 'launcher\camoufox-core.ps1')
 $probe = Get-Content -Raw -Encoding UTF8 (Join-Path $PSScriptRoot 'fingerprint-probe.js')
@@ -33,6 +39,15 @@ for ($run = 1; $run -le $Runs; $run++) {
             $js = "const done = arguments[arguments.length - 1];`nconst hash = s => { let h = 2166136261 >>> 0; for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619) >>> 0; } return h.toString(16); };`n(async () => {`n$body`n})().then(v => done(JSON.stringify(v)), e => done(JSON.stringify('ERR ' + (e && e.message || e))));"
             try { $id++; $a = Invoke-MarionetteCommand $s $id 'WebDriver:GetAlertText' @{}; $res["dialog-before-$sname"] = [string]$a.value; $id++; [void](Invoke-MarionetteCommand $s $id 'WebDriver:DismissAlert' @{}) } catch { }
             try { $id++; $v = Invoke-MarionetteCommand $s $id 'WebDriver:ExecuteAsyncScript' @{ script = $js; args = @() }; $res[$sname] = ConvertFrom-Json ([string]$v.value) } catch { $res[$sname] = 'ERR ' + $_.Exception.Message }
+        }
+        foreach ($site in @($Sites -split ',' | Where-Object { $_ })) {
+            $u = $SiteMap[$site]; if (-not $u) { continue }
+            try { $id++; [void](Invoke-MarionetteCommand $s $id 'WebDriver:Navigate' @{ url = $u[0] }) } catch { Write-Host "  ${site}: $($_.Exception.Message)" }
+            Start-Sleep -Seconds $u[1]
+            try { $id++; $v = Invoke-MarionetteCommand $s $id 'WebDriver:ExecuteScript' @{ script = 'return document.body ? document.body.innerText : ""'; args = @() }
+                  [string]$v.value | Set-Content -Encoding UTF8 (Join-Path $OutDir "$site$run.txt") } catch { }
+            try { $id++; $shot = Invoke-MarionetteCommand $s $id 'WebDriver:TakeScreenshot' @{ full = $true }
+                  [IO.File]::WriteAllBytes((Join-Path $OutDir "$site$run.png"), [Convert]::FromBase64String([string]$shot.value)) } catch { }
         }
         try { $id++; [void](Invoke-MarionetteCommand $s $id 'Marionette:Quit' @{ flags = @('eForceQuit') }) } catch { }
         @{ browser = $Firefox; run = $run; pages = @{ probe = @{ result = $res } } } | ConvertTo-Json -Depth 10 | Set-Content -Encoding UTF8 (Join-Path $OutDir "report$run.json")

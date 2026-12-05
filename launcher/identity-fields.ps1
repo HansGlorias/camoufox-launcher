@@ -44,7 +44,7 @@ $IdentityFieldGroups = @(
         @{ S = 'prefs'; K = 'intl.accept_languages'; T = 'text'; L = 'Языки для сайтов'
            H = 'intl.accept_languages: список, из которого браузер строит Accept-Language. Через запятую без пробелов, тот же порядок, что у языков страницы.'; D = 'как у Firefox' }
         @{ S = 'config'; K = 'headers.Accept-Language'; T = 'text'; L = 'Accept-Language'
-           H = 'Заголовок с весами, как у Firefox: en-US,en;q=0.5 (три языка — ;q=0.7, ;q=0.3). Не задано — лаунчер строит его из списка выше так же, как Firefox. Веса как у Chrome (q=0.9, 0.8) при UA Firefox заметны серверу.'; D = 'из языков для сайтов, как у Firefox' }
+           H = 'Заголовок с весами, как у Firefox: en-US,en;q=0.9 (дальше 0.8, 0.7, ... не ниже 0.1). Не задано — браузер строит его из списка выше сам.'; D = 'из языков для сайтов' }
         @{ S = 'prefs'; K = 'intl.locale.requested'; T = 'text'; L = 'Язык интерфейса'; H = 'Язык меню браузера. Может отличаться от языков страниц.'; D = 'как у сборки' }
         @{ Opt = $true; S = 'prefs'; K = 'browser.search.region'; T = 'text'; L = 'Регион поиска'; H = 'Страна для поисковых систем браузера: US, ID.'; D = 'как у Firefox' }
     ) }
@@ -322,7 +322,7 @@ function Get-IdentityLanguageFix($Doc) {
     $want['prefs|intl.accept_languages'] = ($tags -join ',')
     $header = (Get-IdentityDocValue $Doc 'config' 'headers.Accept-Language')
     if ($header.Present) {
-        # Веса как у Firefox (en-US,en;q=0.5), а не как у Chrome (q=0.9, 0.8, ...).
+        # Веса как у Firefox: 0.9, 0.8, ... не ниже 0.1.
         $want['config|headers.Accept-Language'] = ConvertTo-FirefoxAcceptLanguage $tags
     }
     foreach ($id in $want.Keys) {

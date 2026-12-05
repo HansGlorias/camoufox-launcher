@@ -1200,11 +1200,11 @@ function Get-QualityFindings($Config, $Prefs, $PropertyMap) {
                 if ($q -gt 0 -and $tag -ne '*') { $weighted += [pscustomobject]@{ Tag=$tag; Weight=-$q; Order=$weighted.Count } }
             }
             $tags = @($weighted | Sort-Object Weight,Order | ForEach-Object { $_.Tag })
-            # Веса как у Chrome (0.9, 0.8, ...) при UA Firefox видны серверу: Firefox
-            # для тех же языков пишет свои (en-US,en;q=0.5).
+            # Свои веса (en;q=0.5 по старой формуле, пропуски) видны серверу:
+            # Firefox для тех же языков шлёт 0.9, 0.8, ...
             $firefoxHeader = ConvertTo-FirefoxAcceptLanguage $tags
             if ($tags.Count -gt 1 -and $tags.Count -eq @($value -split ',').Count -and ($value -replace '\s', '') -cne $firefoxHeader) {
-                New-Finding $key $value "Веса q не как у Firefox: для этих языков Firefox шлёт '$firefoxHeader'." 'Уберите headers.Accept-Language (лаунчер построит заголовок как Firefox) или «Согласовать по списку языков» в «Настройках».'
+                New-Finding $key $value "Веса q не как у Firefox: для этих языков Firefox шлёт '$firefoxHeader'." 'Уберите headers.Accept-Language (браузер построит его сам) или «Согласовать по списку языков» в «Настройках».'
             }
         }
         if (!$tags.Count) { continue }
@@ -2644,26 +2644,16 @@ function Get-EngineProblem {
 # Итоговый конфиг личности для запуска. JSON собирается, только если ошибок нет.
 # $ProxySession — проверенный сеанс прокси через учётку (Resolve-IdentityProxySession
 # или Get-IdentityProxySession): его логин уходит в расширение, его IP — в WebRTC.
-# Accept-Language так, как его строит Firefox из intl.accept_languages
-# (nsHttpHandler::PrepareAcceptLanguages): первый язык без веса, дальше вес
-# 1 - i/n, до 10 языков — один знак (0.5, 0.7, 0.3), до 100 — два.
-# Движок Camoufox по locale:all ставит веса как у Chrome (en-US,en;q=0.9) —
-# при UA Firefox это заметно, поэтому заголовок лаунчер задаёт сам.
+# Accept-Language так, как его строит современный Firefox из intl.accept_languages:
+# первый язык без веса, дальше 0.9, 0.8, ... и не ниже 0.1. Замерено на обычном
+# Firefox 161 (en-US,en -> en-US,en;q=0.9; 12 языков -> ...;q=0.1,q=0.1,q=0.1),
+# движок Camoufox 159 шлёт так же. Старая формула Firefox (1 - i/n: en;q=0.5)
+# больше не встречается — по ней личность выглядела бы старым браузером.
 function ConvertTo-FirefoxAcceptLanguage($Tags) {
     $list = @(@($Tags) | ForEach-Object { ([string]$_ -split ',') } | ForEach-Object { ($_ -replace ';.*$', '').Trim() } | Where-Object { $_ })
-    $n = $list.Count
-    if (-not $n) { return '' }
-    $dec = 1.0 / $n
-    $q = 1.0
-    $parts = for ($i = 0; $i -lt $n; $i++) {
-        if ($i -eq 0) { $list[0] }
-        else {
-            $u = [int][math]::Floor(($q + 0.005) * 100.0)
-            if ($n -lt 10) { '{0};q=0.{1}' -f $list[$i], [int][math]::Floor(($u + 5) / 10) }
-            elseif ($u % 10 -eq 0) { '{0};q=0.{1}' -f $list[$i], ($u / 10) }
-            else { '{0};q=0.{1:00}' -f $list[$i], $u }
-        }
-        $q -= $dec
+    if (-not $list.Count) { return '' }
+    $parts = for ($i = 0; $i -lt $list.Count; $i++) {
+        if ($i -eq 0) { $list[0] } else { '{0};q=0.{1}' -f $list[$i], [math]::Max(1, 10 - $i) }
     }
     return ($parts -join ',')
 }
@@ -2718,13 +2708,6 @@ function Get-LaunchPlan([string]$Path, $ProxySession) {
         # при создании профиля и после правки языков личности оставалась старой.
         if ($summary.Prefs['intl.accept_languages']) {
             $plan.UserPrefs['intl.accept_languages'] = (($summary.Prefs['intl.accept_languages'] -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ', '
-        }
-        # Заголовок языков с весами Firefox, если личность не задала свой
-        # (файл не меняется, как и с версией UA).
-        if (-not ($summary.Config['headers.Accept-Language'] -is [string] -and $summary.Config['headers.Accept-Language'].Trim())) {
-            $langSource = if ($summary.Prefs['intl.accept_languages']) { $summary.Prefs['intl.accept_languages'] } else { $summary.Config['locale:all'] }
-            $header = ConvertTo-FirefoxAcceptLanguage $langSource
-            if ($header) { $summary.Config['headers.Accept-Language'] = $header }
         }
         foreach ($k in $plan.UserPrefs.Keys) { $summary.Prefs[$k] = $plan.UserPrefs[$k] }
         # Расширение лаунчера: логин прокси и/или отсечка больших медиа (экономия трафика).

@@ -20,6 +20,7 @@
       generate        {name, os, proxy, country, preset, drawnScreen, englishFirst, folder}  New-GeneratedIdentity (и в папку)
       tunnel-check    {name}                              Test-TunnelLive (пусто — все туннели), итог — список
       tunnel-subscription {name, url}                     Update-TunnelSubscription (загрузка подписки VPN-сервиса)
+      ip-log          {name}                              Register-LaunchIp: адрес выхода при запуске браузера — в журнал IP
       releases        {}                                  релизы движка на GitHub
       engine          {args: [...]}                       install-engine.ps1 с этими ключами
       runtime         {args: [...]}                       install-runtime.ps1 с этими ключами
@@ -31,7 +32,8 @@ param(
     [Parameter(Mandatory)][string]$Kind,
     [Parameter(Mandatory)][string]$Request,
     [Parameter(Mandatory)][string]$Result,
-    [Parameter(Mandatory)][string]$Log
+    [Parameter(Mandatory)][string]$Log,
+    [switch]$Cleanup    # задача без окна (ip-log при запуске): удалить файлы запроса, итога и журнала
 )
 
 $utf8 = New-Object Text.UTF8Encoding($false)
@@ -127,6 +129,9 @@ try {
             }
             $data = $list
         }
+        'ip-log' {
+            $data = Register-LaunchIp $req['name']
+        }
         'tunnel-subscription' {
             Add-Log "загрузка подписки $($req['name'])..."
             $data = Update-TunnelSubscription $req['name'] $req['url']
@@ -170,3 +175,4 @@ try {
     Add-Log ("ERROR: " + $_.Exception.Message)
     Write-Result @{ ok = $false; error = $_.Exception.Message }
 }
+if ($Cleanup) { foreach ($f in $Request, $Result, $Log) { Remove-Item -LiteralPath $f -Force -ErrorAction SilentlyContinue } }

@@ -66,9 +66,17 @@
                           лаунчера (hpup — хост:порт:логин:пароль, uphp — логин:пароль@хост:порт)
       -Warmup [-WarmupSet common,google,microsoft]  запуск с сайтами для прогрева профиля во
                           вкладках (presets\warmup-sites.json; по умолчанию — сайты страны
-                          личности); прогрев записывается в журнал профиля, см. -Info
+                          личности); прогрев записывается в журнал профиля, см. -Info.
+                          Браузер личности уже открыт — адреса открываются в нём новыми вкладками
       -CheckSites [-CheckSet ip]  запуск с сайтами проверки IP во вкладках (2ip.io, BrowserLeaks;
-                          раздел checks в presets\warmup-sites.json); в журнал прогрева не записывается
+                          раздел checks в presets\warmup-sites.json); в журнал прогрева не записывается.
+                          На открытом браузере — тоже новыми вкладками
+      -IpLog [-Profile x | -TunnelName t] [-Days 30]  журнал IP (новые сверху): адрес выхода,
+                          провайдер, город по датам — подбор IP учётной записи, проверки прокси
+                          и туннелей, запуски браузера с постоянным прокси или туннелем
+      -Mark <цвет> -Profile x  цветная метка личности: red, orange, yellow, green, teal, blue, purple,
+                          pink, brown, gray; "" — снять. Полоса в списке окна и точка на значке
+                          браузера в панели задач (у каждой личности своя кнопка)
       -AddResult <итог> -Profile x -Service Outlook [-Note "текст"]  записать итог регистрации или
                           проверки входа: registered (зарегистрирована), phone (запрошен телефон),
                           captcha (капча), blocked (отказ в регистрации), alive (вход работает),
@@ -189,6 +197,9 @@ param(
     [string]$Service,
     [string]$Note,
     [switch]$Results,
+    [AllowEmptyString()][string]$Mark,
+    [switch]$IpLog,
+    [int]$Days = 0,
     [switch]$Tunnels,
     [string]$AddTunnel,
     [string]$TunnelName,
@@ -721,6 +732,7 @@ function Show-ProfileInfo([string]$Path) {
             Write-Host ('Автопривязка: ' + (@($s.ProxyRef.Learned | ForEach-Object { "$_=$($s.ProxyRef.Values[$_])" }) -join ' ') + ' (снять и взять заново: -CheckProxy -Repin)')
         }
     }
+    if ($s.Mark) { Write-Host ('Метка    : ' + $IdentityMarks[$s.Mark].Title) }
     if ($s.BrowserDataDir) { Write-Host ('Прогрев  : ' + (Get-WarmupState $s).Text) }
     $res = Get-IdentityResultsState $s
     Write-Host ('Результаты: ' + $res.Text) -ForegroundColor $(if ($res.Error) { 'Red' } else { 'Gray' })
@@ -840,7 +852,7 @@ if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое
 if (($NewIp -or $Repin) -and ($List -or $Presets -or $Validate -or $New -or $Generate -or $Edit -or $Info -or $ProxyAccounts -or $DryRun)) {
     Fail '-NewIp и -Repin — только с -CheckProxy или при запуске личности'
 }
-$modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'AddResult', 'Results',
+$modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'IpLog', 'Mark', 'AddResult', 'Results',
     'Tunnels', 'AddTunnel', 'RemoveTunnel', 'RenameTunnel', 'CheckTunnel', 'TunnelStart', 'TunnelStop', 'Subscription', 'CheckProxy', 'CheckBrowser', 'New', 'Generate', 'Edit', 'Info', 'Menu'
 $given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
 if ($given.Count -gt 1) {
@@ -897,6 +909,29 @@ if ($ProxyLines) {
     } catch { Fail $_.Exception.Message }
     if ($Json) { ConvertTo-Json -InputObject $lines; return }
     $lines | ForEach-Object { Write-Output $_ }
+    return
+}
+
+if ($IpLog) {
+    $entries = @(Get-IpLog $Profile $TunnelName $Days 200)
+    if ($Json) { ConvertTo-Json -InputObject $entries -Depth 4; return }
+    if (-not $entries.Count) { Write-Host 'журнал IP: записей нет'; return }
+    foreach ($e in $entries) {
+        $place = (@($e.city, $e.region, $e.cc) | Where-Object { $_ } | Select-Object -Unique) -join ', '
+        $line = '{0}  {1}  {2,-15}  {3}{4}  ({5})' -f $e.t, $(if ($e.ok) { '+' } else { '-' }), $(if ($e.ip) { $e.ip } else { '—' }),
+            $(if ($e.ok) { $(if ($e.asn) { "AS$($e.asn) $($e.org)" } else { '' }) } else { "не подошёл: $($e.why)" }), $(if ($e.ok -and $place) { " · $place" }), (Format-IpLogSubject $e)
+        Write-Host $line -ForegroundColor $(if ($e.ok) { 'Gray' } else { 'DarkGray' })
+    }
+    return
+}
+
+if ($PSBoundParameters.ContainsKey('Mark')) {
+    if (-not $Profile) { Fail 'укажите -Profile <имя>' }
+    if (-not (Test-Path -LiteralPath (Get-IdentityPath $Profile))) { Fail "личности '$Profile' нет" }
+    $key = ([string]$Mark).Trim().ToLowerInvariant()
+    try { $saved = Set-IdentityMark $Profile $key } catch { Fail $_.Exception.Message }
+    if (-not $saved.Saved) { Fail ('не записано: ' + ($saved.Summary.Errors -join '; ')) }
+    Write-Host $(if ($key) { "метка '$Profile': $($IdentityMarks[$key].Title)" } else { "метка '$Profile' снята" }) -ForegroundColor Green
     return
 }
 
@@ -1357,6 +1392,20 @@ if (($NewIp -or $Repin) -and -not $summary.ProxyRef) { Warn '-NewIp и -Repin д
 
 # Прокси через учётную запись: перед запуском — свой IP этого подключения (метка сеанса,
 # ASN, привязка, журнал). -DryRun сеть не трогает и показывает логин с текущей меткой.
+# Браузер личности уже открыт: -Warmup и -CheckSites передают ему адреса вкладками.
+$isCheckSites = [bool]($CheckSites -or $CheckSet)
+if (-not $DryRun -and ($Warmup -or $WarmupSet -or $isCheckSites) -and $summary.BrowserDataDir -and (Test-BrowserProfileInUse $summary.BrowserDataDir)) {
+    if (($Warmup -or $WarmupSet) -and $isCheckSites) { Fail '-Warmup и -CheckSites вместе не используются: запустите их по очереди' }
+    $sets = @(@(if ($isCheckSites) { $CheckSet } else { $WarmupSet }) | ForEach-Object { $_ -split ',' } | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    $openPlan = Get-WarmupPlan $summary $sets -Check:$isCheckSites
+    if ($openPlan.Missing.Count) { Fail ($openPlan.Errors -join "`n") }
+    if (-not $openPlan.Urls.Count) { Fail 'в выбранных наборах нет адресов' }
+    try { Open-IdentityUrlsInBrowser $summary $openPlan.Urls } catch { Fail $_.Exception.Message }
+    if (-not $isCheckSites) { try { Add-WarmupLogEntry $summary $openPlan } catch { Warn "журнал прогрева не записан: $($_.Exception.Message)" } }
+    $what = if ($isCheckSites) { 'сайты проверки' } else { 'прогрев' }
+    Write-Host ("${what} в запущенном браузере '$ProfileName': $($openPlan.Titles -join ', ') · вкладок $($openPlan.Urls.Count)")
+    return
+}
 if ($summary.ProxyRef -and -not $DryRun) {
     if ($summary.BrowserDataDir -and (Test-BrowserProfileInUse $summary.BrowserDataDir)) { Fail "браузер с личностью '$ProfileName' уже открыт" }
     if (-not $Json) { Write-Host "прокси: подбор IP для '$ProfileName' ($($summary.ProxyText))..." -ForegroundColor DarkGray }

@@ -770,6 +770,8 @@ function Test-ProxyJournalCollision($Entries, [string]$Name, [string]$SessionId,
     $prefix = Get-IpPrefix $Ip
     foreach ($e in @($Entries)) {
         if (-not $e.ok -or -not $e.ip) { continue }
+        # Проверка туннеля без личности адрес ни за кем не закрепляет.
+        if (-not $e.name) { continue }
         if ($e.name -eq $Name -or ($SessionId -and $e.sid -ceq $SessionId)) { continue }
         if ($e.ip -eq $Ip) { $busy = $e; continue }
         if ($prefix -and (Get-IpPrefix $e.ip) -eq $prefix) { $near[[string]$e.name] = $e }
@@ -796,6 +798,14 @@ function Invoke-WithProxyJournalLock([scriptblock]$Body) {
 function New-ProxyJournalEntry([string]$Name, [string]$SessionId, [string]$Label, [string]$Account, $Info, [bool]$Ok, [string]$Why, $Port) {
     $e = [ordered]@{ t = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); name = $Name; sid = $SessionId; label = $Label; account = $Account }
     if ($Port) { $e['port'] = [int]$Port }
+    Add-ProxyJournalInfo $e $Info
+    $e['ok'] = $Ok
+    if ($Why) { $e['why'] = $Why }
+    return $e
+}
+
+# Поля адреса в записи журнала: IP, провайдер, страна, город, регион, точка.
+function Add-ProxyJournalInfo($e, $Info) {
     if ($Info) {
         $e['ip'] = $Info.Ip
         if ($null -ne $Info.Asn) { $e['asn'] = $Info.Asn }
@@ -805,9 +815,40 @@ function New-ProxyJournalEntry([string]$Name, [string]$SessionId, [string]$Label
         if ($Info.Region) { $e['region'] = $Info.Region }
         if ((Test-Number $Info.Lat) -and (Test-Number $Info.Lon)) { $e['ll'] = '{0:0.####},{1:0.####}' -f [double]$Info.Lat, [double]$Info.Lon; $e['geo'] = $(if ($Info.CoordSource) { $Info.CoordSource } else { 'GeoIP' }) }
     }
+}
+
+# Запись журнала IP для постоянного прокси и туннеля (учётная запись пишет свою при
+# подборе сеанса). Kind: proxy или tunnel; Source: check (проверка прокси личности),
+# launch (запуск браузера из окна), tunnel (проверка туннеля в разделе «Прокси»).
+# $Name пусто — туннель без личности: такая запись не занимает IP для личностей.
+function Add-IpLogEntry([string]$Name, [string]$Kind, [string]$Tunnel, $Info, [bool]$Ok, [string]$Why, [string]$Source) {
+    $e = [ordered]@{ t = (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'); name = $Name; kind = $Kind }
+    if ($Tunnel) { $e['tunnel'] = $Tunnel }
+    if ($Source) { $e['src'] = $Source }
+    Add-ProxyJournalInfo $e $Info
     $e['ok'] = $Ok
     if ($Why) { $e['why'] = $Why }
+    try { Invoke-WithProxyJournalLock { Add-ProxyJournalEntry $e } } catch { }
     return $e
+}
+
+# Кто занимал адрес: личность, туннель или учётная запись — для журнала в окне и CLI.
+function Format-IpLogSubject($Entry) {
+    $parts = @()
+    if ($Entry.name) { $parts += [string]$Entry.name }
+    if ($Entry.tunnel) { $parts += "туннель $($Entry.tunnel)" }
+    elseif ($Entry.account) { $parts += "@$($Entry.account)" }
+    elseif ($Entry.kind -eq 'proxy') { $parts += 'прокси' }
+    return $parts -join ' · '
+}
+
+# Журнал IP с фильтром (новые сверху): Name — личность, Tunnel — туннель, Days — за сколько дней.
+function Get-IpLog([string]$Name, [string]$Tunnel, [int]$Days = 0, [int]$Count = 500) {
+    $all = @(Read-ProxyJournal $Days | Where-Object {
+        (-not $Name -or $_.name -eq $Name) -and (-not $Tunnel -or $_.tunnel -eq $Tunnel)
+    })
+    [array]::Reverse($all)
+    return @($all | Select-Object -First $Count)
 }
 
 # Дописывает строку; журнал больше 1 МБ ужимается до последних 180 дней.

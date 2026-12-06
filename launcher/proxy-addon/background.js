@@ -1,6 +1,11 @@
 // Расширение лаунчера в личности. config.js рядом пишет лаунчер при каждом запуске:
 //   const CAMOUFOX_PROXY = {type: "socks"|"http"|"https", host, port, username, password} | null;
 //   const CAMOUFOX_SAVER = {largeMediaKB: 50} | null;   // переключатель «Экономия трафика»
+//   const CAMOUFOX_BOOKMARKS = {title, groups: [{title, items: [{title, url}]}]} | {remove: true} | null;
+//
+// Закладки сайтов проверки (переключатель checkBookmarks). Папка на панели закладок
+// создаётся один раз, её id и добавленные адреса хранятся в storage.local: удалённую
+// человеком закладку расширение повторно не добавляет. {remove: true} — удалить папку.
 //
 // Прокси. Сам маршрут задают и prefs network.proxy.* (лаунчер пишет их в user.js),
 // так что запросы до загрузки расширения тоже идут через прокси, а не напрямую;
@@ -15,6 +20,40 @@
 
 const P = typeof CAMOUFOX_PROXY === "object" ? CAMOUFOX_PROXY : null;
 const S = typeof CAMOUFOX_SAVER === "object" ? CAMOUFOX_SAVER : null;
+const B = typeof CAMOUFOX_BOOKMARKS === "object" ? CAMOUFOX_BOOKMARKS : null;
+
+async function syncBookmarks(b) {
+  const store = await browser.storage.local.get(["bookmarksFolder", "bookmarksAdded"]);
+  let folder = null;
+  if (store.bookmarksFolder) {
+    try { [folder] = await browser.bookmarks.get(store.bookmarksFolder); } catch (e) { folder = null; }
+  }
+  if (b.remove) {
+    if (folder) await browser.bookmarks.removeTree(folder.id);
+    await browser.storage.local.remove(["bookmarksFolder", "bookmarksAdded"]);
+    return;
+  }
+  // Папку удалили вручную — создаётся заново со всеми адресами.
+  const added = new Set(folder ? store.bookmarksAdded || [] : []);
+  if (!folder) {
+    folder = await browser.bookmarks.create({ parentId: "toolbar_____", title: b.title });
+  } else if (folder.title !== b.title) {
+    await browser.bookmarks.update(folder.id, { title: b.title });
+  }
+  const [tree] = await browser.bookmarks.getSubTree(folder.id);
+  for (const group of b.groups || []) {
+    let sub = (tree.children || []).find((c) => c.type === "folder" && c.title === group.title);
+    for (const item of group.items || []) {
+      if (added.has(item.url)) continue;
+      if (!sub) sub = await browser.bookmarks.create({ parentId: folder.id, title: group.title });
+      await browser.bookmarks.create({ parentId: sub.id, title: item.title, url: item.url });
+      added.add(item.url);
+    }
+  }
+  await browser.storage.local.set({ bookmarksFolder: folder.id, bookmarksAdded: [...added] });
+}
+
+if (B) syncBookmarks(B).catch((e) => console.error("bookmarks:", e.message));
 
 if (P) {
   const info = { type: P.type, host: P.host, port: P.port, failoverTimeout: 5 };

@@ -1,12 +1,12 @@
 {
   "manifest_version": 2,
   "name": "Camoufox launcher proxy",
-  "description": "Прокси личности с логином и паролем, экономия трафика. Устанавливается лаунчером, настраивается в identities\\<имя>.json.",
-  "version": "1.1.0",
+  "description": "Прокси личности с логином и паролем, экономия трафика, закладки сайтов проверки. Устанавливается лаунчером, настраивается в identities\\<имя>.json.",
+  "version": "1.2.0",
   "browser_specific_settings": {
     "gecko": { "id": "proxy@camoufox-launcher" }
   },
-  "permissions": ["proxy", "webRequest", "webRequestBlocking", "tabs", "<all_urls>"],
+  "permissions": ["proxy", "webRequest", "webRequestBlocking", "tabs", "bookmarks", "storage", "<all_urls>"],
   "incognito": "spanning",
   "background": { "scripts": ["config.js", "background.js"] }
 }

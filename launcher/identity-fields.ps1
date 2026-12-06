@@ -120,6 +120,7 @@ $IdentityFieldGroups = @(
 $IdentityServiceKeys = [ordered]@{
     proxy = 'Прокси'; proxyPin = 'Привязка прокси'; proxyCheck = 'Последняя проверка прокси'
     browserCheck = 'Проверка браузером'; generated = 'Как создана'; browserProfile = 'Профиль браузера'
+    mark = 'Цветная метка'
 }
 
 # Частые параметры WebGL по номеру: для просмотра таблиц лимитов.

@@ -1,5 +1,5 @@
 {
-  "_comment": "Сайты для прогрева профиля: кнопка «Прогрев» в окне и ключ -Warmup. Наборы (sets): title — название в меню, urls — адреса, pick — сколько адресов выбрать случайно (без pick открываются все). В адресах {country} — список sites страны личности, {google} — домен Google страны. checks — наборы сайтов проверки IP того же вида: кнопка «Сайты проверки IP» в карточке «Прокси» и ключ -CheckSites, в журнал прогревов не записываются. Свои наборы и страны — presets\\my-warmup-sites.json того же вида: тот же ключ заменяет готовый.",
+  "_comment": "Сайты для прогрева профиля: кнопка «Прогрев» в окне и ключ -Warmup. Наборы (sets): title — название в меню, urls — адреса, pick — сколько адресов выбрать случайно (без pick открываются все). В адресах {country} — список sites страны личности, {google} — домен Google страны. checks — наборы сайтов проверки IP того же вида: кнопка «Сайты проверки IP» в карточке «Прокси» и ключ -CheckSites, в журнал прогревов не записываются. bookmarks — закладки сайтов проверки (переключатель «Закладки сайтов проверки IP и отпечатка»): папка title на панели закладок, в ней группы с адресами. Свои наборы, страны и группы закладок — presets\\my-warmup-sites.json того же вида: тот же ключ (у закладок — то же название группы) заменяет готовый.",
   "sets": {
     "common": {
       "title": "Сайты страны",
@@ -29,6 +29,39 @@
       "hint": "Адрес выхода, страна, провайдер и адреса WebRTC так, как их видят сайты: 2ip.io, BrowserLeaks",
       "urls": ["https://2ip.io/", "https://browserleaks.com/ip", "https://browserleaks.com/webrtc"]
     }
+  },
+  "bookmarks": {
+    "title": "Проверка",
+    "groups": [
+      {
+        "title": "IP и утечки",
+        "items": [
+          { "title": "2ip.io", "url": "https://2ip.io/" },
+          { "title": "BrowserLeaks: IP", "url": "https://browserleaks.com/ip" },
+          { "title": "BrowserLeaks: WebRTC", "url": "https://browserleaks.com/webrtc" },
+          { "title": "ipleak.net", "url": "https://ipleak.net/" },
+          { "title": "whoer.net", "url": "https://whoer.net/" },
+          { "title": "ipinfo.io", "url": "https://ipinfo.io/" },
+          { "title": "DNS leak test", "url": "https://www.dnsleaktest.com/" },
+          { "title": "Scamalytics: репутация IP", "url": "https://scamalytics.com/ip" },
+          { "title": "IPQualityScore: прокси и VPN", "url": "https://www.ipqualityscore.com/free-ip-lookup-proxy-vpn-test" }
+        ]
+      },
+      {
+        "title": "Отпечаток браузера",
+        "items": [
+          { "title": "BrowserScan", "url": "https://www.browserscan.net/" },
+          { "title": "Pixelscan", "url": "https://pixelscan.net/" },
+          { "title": "CreepJS", "url": "https://abrahamjuliot.github.io/creepjs/" },
+          { "title": "iphey", "url": "https://iphey.com/" },
+          { "title": "BrowserLeaks", "url": "https://browserleaks.com/" },
+          { "title": "AmIUnique", "url": "https://amiunique.org/fingerprint" },
+          { "title": "Cover Your Tracks (EFF)", "url": "https://coveryourtracks.eff.org/" },
+          { "title": "Fingerprint: демо", "url": "https://demo.fingerprint.com/playground" },
+          { "title": "bot.sannysoft.com", "url": "https://bot.sannysoft.com/" }
+        ]
+      }
+    ]
   },
   "countries": {
     "*": {

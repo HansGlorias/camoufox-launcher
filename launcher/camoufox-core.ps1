@@ -335,14 +335,17 @@ function Get-ProxyPrefs($Proxy) {
 # Копия расширения прокси с логином личности: нужна только при логине.
 function Get-ProxyAddonDir([string]$Name) { Join-Path $env:LOCALAPPDATA "Camoufox\ProxyAddons\$Name" }
 
-function Install-ProxyAddon([string]$Name, $Proxy, [bool]$SaveTraffic = $false) {
+$BookmarksMarker = 'launcher-addons\check-bookmarks.on'
+
+function Install-ProxyAddon([string]$Name, $Proxy, [bool]$SaveTraffic = $false, $Bookmarks = $null) {
     $dir = Get-ProxyAddonDir $Name
     $template = Join-Path $PSScriptRoot 'proxy-addon'
     [void][IO.Directory]::CreateDirectory($dir)
     foreach ($f in Get-ChildItem $template -File) { Copy-Item -LiteralPath $f.FullName (Join-Path $dir $f.Name) -Force }
     $cfg = if ($Proxy -and $Proxy.Username) { ConvertTo-Json ([ordered]@{ type = $Proxy.Type; host = $Proxy.Host; port = $Proxy.Port; username = $Proxy.Username; password = $Proxy.Password }) -Compress } else { 'null' }
     $saver = if ($SaveTraffic) { ConvertTo-Json ([ordered]@{ largeMediaKB = $SaveTrafficLargeMediaKB }) -Compress } else { 'null' }
-    $js = "// Пишет лаунчер при каждом запуске личности '$Name'. Не править.`nconst CAMOUFOX_PROXY = $cfg;`nconst CAMOUFOX_SAVER = $saver;`n"
+    $marks = if ($Bookmarks) { ConvertTo-Json $Bookmarks -Depth 6 -Compress } else { 'null' }
+    $js = "// Пишет лаунчер при каждом запуске личности '$Name'. Не править.`nconst CAMOUFOX_PROXY = $cfg;`nconst CAMOUFOX_SAVER = $saver;`nconst CAMOUFOX_BOOKMARKS = $marks;`n"
     [IO.File]::WriteAllText((Join-Path $dir 'config.js'), $js, (New-Object Text.UTF8Encoding($false)))
     return $dir
 }
@@ -464,9 +467,17 @@ function Test-IdentityProxy([string]$Name, [switch]$NewIp, [switch]$Repin, [scri
     }
     if ($summary.Tunnel -and -not $summary.Proxy) { throw "туннель личности '$Name': $($summary.ProxyRefError)" }
     if (-not $summary.Proxy) { throw "у личности '$Name' нет прокси (поле proxy)" }
-    $exit = Get-ProxyExitIp $summary.Proxy
-    $geo = $null; $geoError = $null
-    try { $geo = Invoke-CamoucoreBridge 'geo' @{ ip = $exit.Ip } 300 } catch { $geoError = $_.Exception.Message }
+    $kind = if ($summary.Tunnel) { 'tunnel' } else { 'proxy' }
+    try { $exit = Get-ProxyExitIp $summary.Proxy }
+    catch { [void](Add-IpLogEntry $Name $kind $summary.Tunnel $null $false $_.Exception.Message 'check'); throw }
+    # Страна, пояс, координаты (GeoIP), провайдер (DB-IP) и город (ip-api, если включён) —
+    # и для проверки, и для журнала IP.
+    $info = Get-ProxyIpInfo $summary.Proxy $exit.Ip (Read-ProxyAccounts).Options
+    [void](Add-IpLogEntry $Name $kind $summary.Tunnel $info $true '' 'check')
+    $geo = $null; $geoError = $info.GeoError
+    if ($info.Country -and $info.TimeZone -and (Test-Number $info.GeoLat)) {
+        $geo = [ordered]@{ country = $info.Country; timezone = $info.TimeZone; latitude = $info.GeoLat; longitude = $info.GeoLon }
+    }
     $config = $summary.Config
     $diff = @()
     if ($geo) {
@@ -480,8 +491,33 @@ function Test-IdentityProxy([string]$Name, [switch]$NewIp, [switch]$Repin, [scri
     if ($config[$key] -ne $exit.Ip) { $diff += "${key}: $($config[$key]) -> $($exit.Ip)" }
     return [pscustomobject]@{
         Name = $Name; Proxy = $summary.ProxyText; Ip = $exit.Ip; Ms = $exit.Ms; IPv6 = $exit.IPv6
-        Geo = $geo; GeoError = $geoError; Diff = $diff
+        Geo = $geo; GeoError = $geoError; Diff = $diff; Info = $info; Text = (Format-ProxyIpInfo $info)
     }
+}
+
+# Журнал IP при запуске браузера с постоянным прокси или туннелем: адрес выхода,
+# провайдер и город в этот момент (у учётной записи адрес записывает подбор сеанса).
+function Register-LaunchIp([string]$Name) {
+    $summary = Get-ProfileSummary (Get-IdentityPath $Name)
+    if (-not $summary.Proxy -or $summary.ProxyRef) { return $null }
+    $kind = if ($summary.Tunnel) { 'tunnel' } else { 'proxy' }
+    try { $exit = Get-ProxyExitIp $summary.Proxy }
+    catch { return Add-IpLogEntry $Name $kind $summary.Tunnel $null $false $_.Exception.Message 'launch' }
+    $info = Get-ProxyIpInfo $summary.Proxy $exit.Ip (Read-ProxyAccounts).Options
+    return Add-IpLogEntry $Name $kind $summary.Tunnel $info $true '' 'launch'
+}
+
+# То же в скрытом процессе (camoufox-task.ps1 -Kind ip-log): запуск браузера его не ждёт.
+# CAMOUFOX_NO_IP_LOG=1 — не записывать.
+function Start-LaunchIpLog([string]$Name) {
+    if ($env:CAMOUFOX_NO_IP_LOG -eq '1') { return }
+    $dir = Join-Path $env:LOCALAPPDATA 'Camoufox\tmp\tasks'
+    [void][IO.Directory]::CreateDirectory($dir)
+    $base = Join-Path $dir ('{0:yyyyMMdd-HHmmss}-iplog-{1}' -f (Get-Date), [guid]::NewGuid().ToString('N').Substring(0, 6))
+    [IO.File]::WriteAllText("$base.req.json", (ConvertTo-Json @{ name = $Name } -Compress), (New-Object Text.UTF8Encoding($false)))
+    Start-Process powershell.exe -WindowStyle Hidden -ArgumentList @('-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden',
+        '-File', ('"{0}"' -f (Join-Path $PSScriptRoot 'camoufox-task.ps1')), '-Kind', 'ip-log',
+        '-Request', "`"$base.req.json`"", '-Result', "`"$base.res.json`"", '-Log', "`"$base.log`"", '-Cleanup')
 }
 
 # Вписывает в личность результат проверки: пояс, координаты, WebRTC-адрес и
@@ -709,12 +745,22 @@ function Set-IdentityProxy([string]$Name, [string]$Text) {
 # выключил — и всё как было (например, сгенерированные медиа-устройства остаются
 # в файле). В файле хранятся только значения, отличные от умолчания.
 #   "switches": { "realMedia": true, "ublock": false }
+#
+# Group — блок в окне ($SwitchGroups): расширения, сеть, отрисовка, сеанс и закладки.
+$SwitchGroups = [ordered]@{
+    addons  = 'Расширения'
+    net     = 'Сеть и местоположение'
+    render  = 'Отрисовка и устройства'
+    session = 'Сеанс и закладки'
+}
 $IdentitySwitches = [ordered]@{
     realMedia = @{
+        Group = 'render'
         Default = $false; Title = 'Настоящие микрофон и камера'
         Hint = 'Подмена медиа-устройств выключается: сайт работает с настоящими микрофоном и камерой машины, но после разрешения видит их настоящие названия. Сгенерированные устройства остаются в файле личности.'
     }
     noWebRtc = @{
+        Group = 'net'
         Default = $false; Title = 'Выключить WebRTC'
         Hint = 'WebRTC выключен всегда, даже с прокси. Без прокси он выключен и так. Звонки в браузере не работают, а у обычного Firefox WebRTC включён.'
     }
@@ -722,6 +768,7 @@ $IdentitySwitches = [ordered]@{
     # set browser.startup.page = 3) и так восстанавливают сеанс у всех личностей.
     # Выключенный переключатель пишет в user.js 0 — пустая страница, как у Camoufox без правок.
     restoreSession = @{
+        Group = 'session'
         Default = $true; Title = 'Открывать вкладки прошлого сеанса'
         Hint = 'При запуске браузер восстанавливает вкладки, открытые при прошлом закрытии (browser.startup.page = 3). Выключено — открывается пустая страница.'
     }
@@ -729,6 +776,7 @@ $IdentitySwitches = [ordered]@{
     # (политика «блокировать новые запросы») сайт видел permissions = denied и
     # всё равно получал координаты — противоречие видно любой странице.
     geoAllow = @{
+        Group = 'net'
         Default = $false; Title = 'Передавать сайтам координаты личности'
         Hint = 'Выключено: местоположение запрещено, как в Firefox с «Блокировать новые запросы на доступ к местоположению» — сайт видит запрет и получает отказ. Включено: разрешение выдано (granted) и сайт без вопроса получает координаты личности (geolocation:*). Включайте только для сайтов, которым нужна геолокация.'
     }
@@ -739,6 +787,7 @@ $IdentitySwitches = [ordered]@{
     # шума canvas как у обычного Firefox: стабилен в сеансе, между запусками
     # меняется его собственной защитой от отпечатков (проверено на Firefox 161).
     canvasNoise = @{
+        Group = 'render'
         Default = $false; Title = 'Шум canvas (как Tor Browser / LibreWolf)'
         Hint = 'Включено: чтение canvas и WebGL возвращает случайные пиксели, если личность сгенерирована с шумом (camoucore включает его, когда видеокарта личности отличается от той, на которой выполняет отрисовку машина). Сайты видят «Firefox с защитой от отпечатков» — таких браузеров мало, сервисы проверки отмечают подмену. Выключено: пиксели настоящие, как у обычного Firefox.'
     }
@@ -748,18 +797,35 @@ $IdentitySwitches = [ordered]@{
     # базе, иначе выбирает другую. По умолчанию включено вне VM: в VM настоящая
     # отрисовка программная (Microsoft Basic Render Driver, как у серверов).
     realGpu = @{
+        Group = 'render'
         Default = -not $vmGpu; Title = 'Настоящая видеокарта и процессор'
         Hint = 'WebGL, WebGPU и вычисления процессора — как у этой машины: подмена видеокарты и процессора из личности не применяется, браузер сообщает настоящие значения, и они совпадают с отрисовкой canvas и WebGL. По умолчанию включено на обычном компьютере и выключено в VM, где отрисовка программная.'
     }
     ublock = @{
+        Group = 'addons'
         Default = $true; Title = 'uBlock Origin'
         Hint = 'Блокировщик рекламы в этой личности. Выключение удаляет uBlock из профиля вместе с его настройками.'
+    }
+    # Расширение с addons.mozilla.org ($ExtraAddons): скрипт в страницу оно внедряет
+    # только на сайтах, где его включили кнопкой, остальные страницы не меняются.
+    allowCopy = @{
+        Group = 'addons'
+        Default = $false; Title = 'Копирование на сайтах (Absolute Enable Right Click & Copy)'
+        Hint = 'Расширение снимает запрет выделения, копирования и правого клика. Включается на нужном сайте кнопкой расширения на панели браузера, на остальных сайтах страницы не изменяются. Загружается с addons.mozilla.org при первом включении (около 30 КБ, подпись Mozilla, контрольная сумма закреплена в лаунчере). Выключение удаляет расширение из профиля.'
     }
     # Для ротируемых прокси с оплатой за трафик. Картинки и шрифты не трогаются:
     # без них не работает капча, и антибот-системы это замечают.
     saveTraffic = @{
+        Group = 'net'
         Default = $false; Title = 'Экономия трафика (для повторных посещений, не для регистрации)'
         Hint = 'Видео и звук не воспроизводятся автоматически (media.autoplay.default = 5) и загружают только заголовок; видео и звук больше 50 КБ не загружаются (расширение лаунчера, как «большие медиаэлементы» в uBlock); браузер ничего не загружает заранее (prefetch, предварительные соединения). Картинки и шрифты загружаются как обычно. Сайт может обнаружить запрет автозапуска, поэтому режим предназначен для повторных посещений, а не для регистрации.'
+    }
+    # Закладки создаёт расширение лаунчера (bookmarks API) в профиле личности;
+    # страницам закладки не видны.
+    checkBookmarks = @{
+        Group = 'session'
+        Default = $false; Title = 'Закладки сайтов проверки IP и отпечатка'
+        Hint = 'Папка «Проверка» на панели закладок: сайты проверки IP, утечек и отпечатка браузера (BrowserLeaks, 2ip.io, BrowserScan, CreepJS и другие). Создаётся расширением лаунчера при запуске браузера; удалённую вручную закладку лаунчер повторно не добавляет. Выключение удаляет папку при следующем запуске. Список — раздел bookmarks в presets\warmup-sites.json, свои закладки — в presets\my-warmup-sites.json.'
     }
 }
 # prefs переключателя «Экономия трафика»: записываются в блок лаунчера в user.js,
@@ -787,6 +853,18 @@ $RealGpuPrefs = @('dom.webgpu.enabled', 'gfx.blacklist.webgpu', 'general.cpu_ide
 $CanvasPlaceholderTargets = @('+CanvasImageExtractionPrompt', '+CanvasExtractionBeforeUserInputIsBlocked', '+CanvasExtractionFromThirdPartiesIsBlocked')
 # Переключатели, которые убирают расширение из профиля: ключ -> gecko id.
 $SwitchAddonIds = @{ ublock = 'uBlock0@raymondhill.net' }
+# Расширения с addons.mozilla.org по переключателю (выключены по умолчанию): XPI с
+# подписью Mozilla загружается один раз в runtime\addons\ и копируется в профиль.
+# Сумма SHA256 закреплена: другой файл не устанавливается.
+$ExtraAddons = [ordered]@{
+    allowCopy = @{
+        Id = '{9350bc42-47fb-4598-ae0f-825e3dd9ceba}'; Title = 'Absolute Enable Right Click & Copy'; Version = '1.3.9resigned1'
+        Page = 'https://addons.mozilla.org/firefox/addon/absolute-enable-right-click/'
+        Url = 'https://addons.mozilla.org/firefox/downloads/file/4274207/absolute_enable_right_click-1.3.9resigned1.xpi'
+        Sha256 = '46CD0BE06EB1DECC2095B1AFD47FD11AEE80DB7D5576B59F8794246EF65301FF'
+    }
+}
+$ExtraAddonsDir = Join-Path $Root 'runtime\addons'
 
 # Значения переключателей с учётом умолчаний. Errors — неверные значения,
 # Warnings — неизвестные ключи (их нет в этой версии лаунчера).
@@ -1417,6 +1495,7 @@ function Get-ProfileSummary([string]$Path) {
         Generated = $null
         UaFrom   = $null
         Switches = $null
+        Mark     = $null          # цвет метки (marks.ps1): в списке и на значке в панели задач
         RenderNote = $null        # видеокарта личности не та, что выполняет отрисовку (Get-RenderMismatchNote)
     }
     try {
@@ -1433,13 +1512,15 @@ function Get-ProfileSummary([string]$Path) {
                 'registered' {
                     $registered = $binding['name']
                     if ($registered -isnot [string] -or $registered -notmatch '^[\w-][\w.-]*$') { throw 'Некорректное имя зарегистрированного профиля Firefox' }
-                    $summary.BrowserProfileArgs = @('-no-remote','-P',$registered)
+                    # -new-instance, а не -no-remote: браузер принимает адреса от второго
+                    # запуска с тем же профилем (прогрев на открытой личности, marks.ps1).
+                    $summary.BrowserProfileArgs = @('-new-instance','-P',$registered)
                 }
                 'isolated' {
                     $directory = if ($binding.Contains('directoryName')) { $binding['directoryName'] } else { $name }
                     if ($directory -isnot [string] -or !(Test-ProfileName $directory)) { throw 'Некорректное имя каталога профиля' }
                     $summary.BrowserDataDir = Join-Path $BrowserProfilesRoot $directory
-                    $summary.BrowserProfileArgs = @('-no-remote','-profile',$summary.BrowserDataDir)
+                    $summary.BrowserProfileArgs = @('-new-instance','-profile',$summary.BrowserDataDir)
                 }
                 default { throw 'browserProfile.mode: укажите registered или isolated' }
             }
@@ -1473,6 +1554,8 @@ function Get-ProfileSummary([string]$Path) {
         }
         $switchRead = Read-IdentitySwitches $document
         $summary.Switches = $switchRead.Values
+        $markRead = Read-IdentityMark $document
+        $summary.Mark = $markRead.Key
         $config = $merged.Config
         $prefs  = $merged.Prefs
         # UA — с версией движка (файл не меняется, меняется то, что передаётся браузеру).
@@ -1569,6 +1652,7 @@ function Get-ProfileSummary([string]$Path) {
         }
         if ($switchRead.Errors.Count) { $problems.Errors = @($problems.Errors) + $switchRead.Errors }
         if ($switchRead.Warnings.Count) { $problems.Warnings = @($problems.Warnings) + $switchRead.Warnings }
+        if ($markRead.Error) { $problems.Warnings = @($problems.Warnings) + $markRead.Error }
         $display = Get-DisplayScreen
         if ($display -and (Test-Number $config['screen.width']) -and (Test-Number $config['screen.height'])) {
             $w = [int]$config['screen.width']; $h = [int]$config['screen.height']
@@ -2644,6 +2728,84 @@ function Install-ProfileAddons([string]$ProfileDir, [string[]]$Disabled = @()) {
     }
 }
 
+function Get-ExtraAddonFile([string]$Key) {
+    $a = $ExtraAddons[$Key]
+    return Join-Path $ExtraAddonsDir ('{0}-{1}.xpi' -f $Key, $a.Version)
+}
+
+function Test-ExtraAddonFile([string]$Key) {
+    $file = Get-ExtraAddonFile $Key
+    if (-not (Test-Path -LiteralPath $file)) { return $false }
+    return (Get-FileHash -LiteralPath $file -Algorithm SHA256).Hash -eq $ExtraAddons[$Key].Sha256
+}
+
+# Загружает XPI расширения с addons.mozilla.org и сверяет SHA256. Итог — путь к файлу.
+function Save-ExtraAddon([string]$Key) {
+    if (-not $ExtraAddons.Contains($Key)) { throw "нет расширения '$Key'" }
+    if (Test-ExtraAddonFile $Key) { return Get-ExtraAddonFile $Key }
+    $a = $ExtraAddons[$Key]
+    $file = Get-ExtraAddonFile $Key
+    [void][IO.Directory]::CreateDirectory($ExtraAddonsDir)
+    $tmp = "$file.part"
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    $out = & $curl -sSL --fail --max-time 60 -o $tmp $a.Url 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw "не удалось скачать $($a.Title) с addons.mozilla.org (curl $LASTEXITCODE): $(@($out) -join ' ')"
+    }
+    $hash = (Get-FileHash -LiteralPath $tmp -Algorithm SHA256).Hash
+    if ($hash -ne $a.Sha256) {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        throw "$($a.Title): контрольная сумма не совпала ($hash), файл не установлен"
+    }
+    Move-Item -LiteralPath $tmp -Destination $file -Force
+    return $file
+}
+
+# Расширения по переключателям ($ExtraAddons): включено — XPI в extensions\<id>.xpi
+# профиля (Firefox устанавливает его сам), выключено — XPI убирается, Firefox удаляет
+# расширение. Нет файла и загрузка не удалась — предупреждение, запуск продолжается.
+function Install-ExtraProfileAddons([string]$ProfileDir, $Switches) {
+    $extDir = Join-Path $ProfileDir 'extensions'
+    foreach ($key in $ExtraAddons.Keys) {
+        $a = $ExtraAddons[$key]
+        $xpi = Join-Path $extDir "$($a.Id).xpi"
+        if (-not $Switches[$key]) {
+            if (Test-Path -LiteralPath $xpi) { Remove-Item -LiteralPath $xpi -Force }
+            continue
+        }
+        try { $src = Save-ExtraAddon $key } catch { Warn $_.Exception.Message; continue }
+        if ((Test-Path -LiteralPath $xpi) -and (Get-FileHash -LiteralPath $xpi -Algorithm SHA256).Hash -eq $a.Sha256) { continue }
+        [void][IO.Directory]::CreateDirectory($extDir)
+        Copy-Item -LiteralPath $src -Destination $xpi -Force
+    }
+}
+
+# Закладки сайтов проверки (переключатель checkBookmarks): раздел bookmarks в
+# presets\warmup-sites.json и своём файле. Итог — объект для расширения лаунчера:
+# { title, groups: [{ title, items: [{ title, url }] }] }.
+function Get-CheckBookmarks {
+    $out = [ordered]@{ title = 'Проверка'; groups = @() }
+    foreach ($path in @($WarmupBuiltinFile, $WarmupFile)) {
+        if (-not (Test-Path -LiteralPath $path)) { continue }
+        try { $doc = Read-ProfileDocument $path } catch { continue }
+        $b = $doc['bookmarks']
+        if ($b -isnot [System.Collections.IDictionary]) { continue }
+        if ([string]$b['title']) { $out.title = [string]$b['title'] }
+        foreach ($g in @($b['groups'] | Where-Object { $_ -is [System.Collections.IDictionary] })) {
+            $items = @(foreach ($i in @($g['items'])) {
+                if ($i -is [System.Collections.IDictionary] -and (Test-WarmupUrl ([string]$i['url']))) {
+                    [ordered]@{ title = $(if ([string]$i['title']) { [string]$i['title'] } else { [string]$i['url'] }); url = [string]$i['url'] }
+                }
+            })
+            if (-not $items.Count) { continue }
+            # Свой файл: группа с тем же названием заменяет готовую.
+            $out.groups = @(@($out.groups | Where-Object { $_.title -ne [string]$g['title'] }) + [ordered]@{ title = [string]$g['title']; items = $items })
+        }
+    }
+    return $out
+}
+
 # ---- движок и запуск ---------------------------------------------------
 
 # Компактный JSON -> отступы по 2 пробела. ConvertTo-Json в PowerShell 5.1
@@ -2741,7 +2903,7 @@ function Get-LaunchPlan([string]$Path, $ProxySession) {
     $summary = Get-ProfileSummary $Path
     $plan = [pscustomobject]@{
         Name = $summary.Name; Summary = $summary; Config = $summary.Config; Prefs = $summary.Prefs
-        ConfigJson = $null; PrefsJson = $null; UserPrefs = $null; ProxyAddon = $null; ProxySession = $null
+        ConfigJson = $null; PrefsJson = $null; UserPrefs = $null; ProxyAddon = $null; ProxySession = $null; Bookmarks = $null
     }
     if (-not $summary.Errors.Count) {
         if ($ProxySession -and $summary.ProxyRef) {
@@ -2794,8 +2956,12 @@ function Get-LaunchPlan([string]$Path, $ProxySession) {
             $plan.UserPrefs['intl.accept_languages'] = (($summary.Prefs['intl.accept_languages'] -split ',') | ForEach-Object { $_.Trim() } | Where-Object { $_ }) -join ', '
         }
         foreach ($k in $plan.UserPrefs.Keys) { $summary.Prefs[$k] = $plan.UserPrefs[$k] }
-        # Расширение лаунчера: логин прокси и/или отсечка больших медиа (экономия трафика).
-        if (($summary.Proxy -and $summary.Proxy.Username) -or $sw['saveTraffic']) {
+        # Закладки проверки: включено — расширение лаунчера создаёт папку; выключено, а
+        # папка была создана (отметка в профиле) — удаляет её при этом запуске.
+        if ($sw['checkBookmarks']) { $plan.Bookmarks = Get-CheckBookmarks }
+        elseif ($summary.BrowserDataDir -and (Test-Path -LiteralPath (Join-Path $summary.BrowserDataDir $BookmarksMarker))) { $plan.Bookmarks = [ordered]@{ remove = $true } }
+        # Расширение лаунчера: логин прокси, отсечка больших медиа (экономия трафика), закладки.
+        if (($summary.Proxy -and $summary.Proxy.Username) -or $sw['saveTraffic'] -or $plan.Bookmarks) {
             $plan.ProxyAddon = Get-ProxyAddonDir $summary.Name
             $addons = @($summary.Config['addons'] | Where-Object { $_ }) + $plan.ProxyAddon
             $summary.Config['addons'] = $addons
@@ -2865,21 +3031,39 @@ function Start-IdentityBrowser($Plan, [string[]]$BrowserArgs, [switch]$NoLast) {
             [void][IO.Directory]::CreateDirectory($summary.BrowserDataDir)
             $off = @(foreach ($k in $SwitchAddonIds.Keys) { if (-not $summary.Switches[$k]) { $SwitchAddonIds[$k] } })
             Install-ProfileAddons $summary.BrowserDataDir $off
+            Install-ExtraProfileAddons $summary.BrowserDataDir $summary.Switches
             # В Firefox 158 navigator.languages читает пользовательскую ветку prefs:
             # intl.accept_languages идёт в user.js вместе с прокси (Get-LaunchPlan).
             if ($Plan.UserPrefs) { Set-ManagedUserPrefs $summary.BrowserDataDir $Plan.UserPrefs }
         }
-        if ($Plan.ProxyAddon) { [void](Install-ProxyAddon $Plan.Name $summary.Proxy ([bool]$summary.Switches['saveTraffic'])) }
+        if ($Plan.ProxyAddon) { [void](Install-ProxyAddon $Plan.Name $summary.Proxy ([bool]$summary.Switches['saveTraffic']) $Plan.Bookmarks) }
         else { Remove-ProxyAddon $Plan.Name }
+        # Отметка «папка закладок создана»: по ней выключенный переключатель удаляет папку.
+        if ($summary.BrowserDataDir -and -not $NoLast) {
+            $marker = Join-Path $summary.BrowserDataDir $BookmarksMarker
+            if ($Plan.Bookmarks -and -not $Plan.Bookmarks['remove']) {
+                [void][IO.Directory]::CreateDirectory((Split-Path $marker))
+                [IO.File]::WriteAllText($marker, (Get-Date).ToString('yyyy-MM-dd HH:mm'))
+            } elseif (Test-Path -LiteralPath $marker) { Remove-Item -LiteralPath $marker -Force }
+        }
         $arguments = $summary.BrowserProfileArgs + $arguments
     }
     Set-CamouEnv 'CAMOU_CONFIG' $Plan.ConfigJson
     Set-CamouEnv 'CAMOU_PREFS'  $Plan.PrefsJson
 
+    # Своя кнопка и значок с меткой в панели задач (marks.ps1); служебным запускам
+    # на временном профиле (-NoLast: проверка браузером, замер отпечатка) не нужны.
+    if (-not $NoLast -and $summary.BrowserDataDir) {
+        try { Write-WindowMarkInfo $summary; Start-WindowMarksWatcher } catch { Warn "значок в панели задач не задан: $($_.Exception.Message)" }
+    }
     $start = @{ FilePath = $exe; WorkingDirectory = (Split-Path $exe); PassThru = $true }
     if ($arguments) { $start['ArgumentList'] = @($arguments | ForEach-Object { ConvertTo-ProcessArgument $_ }) }
     $process = Start-Process @start
     if (-not $NoLast) { Set-LastProfile $Plan.Name }
+    # Журнал IP: адрес выхода постоянного прокси или туннеля в момент запуска (в фоне).
+    if (-not $NoLast -and $summary.Proxy -and -not $summary.ProxyRef) {
+        try { Start-LaunchIpLog $Plan.Name } catch { Warn "журнал IP не записан: $($_.Exception.Message)" }
+    }
     return [pscustomobject]@{ Process = $process; Exe = $exe }
 }
 
@@ -3226,6 +3410,13 @@ function Set-ShortcutLook($Link, [string]$Name) {
     }
     $Link.WorkingDirectory = $Root
     $icon = Get-ShortcutIcon
+    # Ярлык личности с меткой — значок с цветной точкой, как в панели задач (marks.ps1).
+    if ($Name) {
+        try {
+            $mark = (Read-IdentityMark (Read-ProfileDocument (Get-IdentityPath $Name))).Key
+            if ($mark) { $markIcon = Get-MarkIconPath $mark; if ($markIcon) { $icon = "$markIcon,0" } }
+        } catch { }
+    }
     if ($icon) { $Link.IconLocation = $icon }
 }
 
@@ -3464,3 +3655,5 @@ function Restore-Identity([string]$TrashDir, [string]$NewName) {
 . (Join-Path $PSScriptRoot 'results.ps1')
 # Туннели: локальные прокси поверх ссылок VPN-сервисов (vless, vmess, trojan, ss, hysteria2, tuic) через sing-box.
 . (Join-Path $PSScriptRoot 'tunnels.ps1')
+# Цветные метки личностей, кнопка и значок окна браузера в панели задач, адреса в открытый браузер.
+. (Join-Path $PSScriptRoot 'marks.ps1')

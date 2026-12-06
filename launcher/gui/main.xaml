@@ -746,6 +746,9 @@
                     <Grid>
                     <TextBlock Text="пусто — перетащите сюда личности или создайте новую из меню папки" Visibility="{Binding HintVis}" Foreground="{StaticResource MutedBrush}"
                                FontSize="12" FontStyle="Italic" Margin="10,4,10,6" TextWrapping="Wrap"/>
+                    <!-- Цветная метка личности: полоса у левого края строки -->
+                    <Border Width="4" HorizontalAlignment="Left" Margin="1,5,0,5" CornerRadius="2" Background="{Binding MarkBrush}"
+                            Visibility="{Binding MarkVis}" ToolTip="{Binding MarkTitle}"/>
                     <Grid Margin="10,7,10,8" Visibility="{Binding RowVis}">
                       <Grid.ColumnDefinitions><ColumnDefinition Width="*"/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
                       <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
@@ -784,6 +787,12 @@
                     <TextBlock x:Name="DetRunning" Foreground="{StaticResource OkBrush}" Margin="12,3,0,0" VerticalAlignment="Center" FontSize="12.5"/>
                   </StackPanel>
                   <StackPanel Grid.Column="1" Orientation="Horizontal">
+                    <Button x:Name="BtnMark" Style="{StaticResource BtnGhost}" Padding="9,6" Margin="0,0,4,0" VerticalAlignment="Center"
+                            ToolTip="Цветная метка: полоса в списке и точка на значке браузера в панели задач">
+                      <Grid Width="15" Height="15">
+                        <Ellipse x:Name="BtnMarkDot" Width="13" Height="13" StrokeThickness="1.5"/>
+                      </Grid>
+                    </Button>
                     <Button x:Name="BtnFavorite" Style="{StaticResource BtnGhost}" Padding="9,6" Margin="0,0,4,0" VerticalAlignment="Center">
                       <TextBlock x:Name="BtnFavoriteGlyph" FontFamily="{StaticResource IconFont}" FontSize="15" Text="&#xE734;"/>
                     </Button>
@@ -1124,12 +1133,48 @@
 
         <!-- Раздел «Прокси»: учётные записи поставщиков, проверка, строки для копирования, пакет личностей -->
         <Border x:Name="PageProxy" Grid.Column="1" Visibility="Collapsed" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,1,0,0">
+          <DockPanel>
+          <!-- Блоки раздела: туннели, учётные записи (поставщики ротируемых прокси и пакеты
+               личностей), описания поставщиков, журнал IP. Список учётных записей виден
+               только в своём блоке. -->
+          <Border DockPanel.Dock="Top" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,0,1" Padding="16,8,16,8">
+            <StackPanel Orientation="Horizontal">
+              <RadioButton x:Name="ProxyTabTunnels" Style="{StaticResource Nav}" GroupName="pxtab" Margin="0,0,6,0"
+                           ToolTip="Локальные прокси поверх ссылок VPN-сервиса: у каждого туннеля свой порт и свой сервер">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE71B;" FontSize="12" Margin="0,2,8,0"/>
+                  <TextBlock x:Name="ProxyTabTunnelsText" Text="Туннели"/>
+                </StackPanel>
+              </RadioButton>
+              <RadioButton x:Name="ProxyTabAccounts" Style="{StaticResource Nav}" GroupName="pxtab" Margin="0,0,6,0"
+                           ToolTip="Учётные записи поставщиков ротируемых прокси: проверка, строки для программ, пакет личностей">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE77B;" FontSize="12" Margin="0,2,8,0"/>
+                  <TextBlock x:Name="ProxyTabAccountsText" Text="Учётные записи"/>
+                </StackPanel>
+              </RadioButton>
+              <RadioButton x:Name="ProxyTabProviders" Style="{StaticResource Nav}" GroupName="pxtab" Margin="0,0,6,0"
+                           ToolTip="Поставщики прокси: шлюз, порты и способ добавления к логину страны, региона, метки сеанса. Свой поставщик — по строке из личного кабинета">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE90F;" FontSize="12" Margin="0,2,8,0"/>
+                  <TextBlock Text="Поставщики"/>
+                </StackPanel>
+              </RadioButton>
+              <RadioButton x:Name="ProxyTabJournal" Style="{StaticResource Nav}" GroupName="pxtab"
+                           ToolTip="Журнал IP: какой адрес выхода, провайдер и город были у личностей и туннелей в каждый день">
+                <StackPanel Orientation="Horizontal">
+                  <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE81C;" FontSize="12" Margin="0,2,8,0"/>
+                  <TextBlock Text="Журнал IP"/>
+                </StackPanel>
+              </RadioButton>
+            </StackPanel>
+          </Border>
           <Grid>
             <Grid.ColumnDefinitions>
-              <ColumnDefinition Width="300"/>
+              <ColumnDefinition x:Name="ProxyLeftCol" Width="300"/>
               <ColumnDefinition Width="*"/>
             </Grid.ColumnDefinitions>
-            <Border BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,1,0">
+            <Border x:Name="ProxyLeft" BorderBrush="{StaticResource LineBrush}" BorderThickness="0,0,1,0">
               <DockPanel Margin="10,12,10,10">
                 <StackPanel DockPanel.Dock="Top" Margin="4,0,4,10">
                   <TextBlock Text="Учётные записи прокси" FontSize="16" FontWeight="SemiBold"/>
@@ -1140,20 +1185,6 @@
                   <StackPanel Orientation="Horizontal">
                     <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE710;" FontSize="12" Margin="0,2,8,0"/>
                     <TextBlock Text="Добавить учётную запись" FontWeight="SemiBold"/>
-                  </StackPanel>
-                </Button>
-                <Button x:Name="BtnProxyProviders" DockPanel.Dock="Bottom" Style="{StaticResource BtnGhost}" Margin="0,8,0,0" HorizontalAlignment="Stretch"
-                        ToolTip="Поставщики прокси: шлюз, порты и способ добавления к логину страны, региона, метки сеанса. Свой поставщик — по строке из личного кабинета">
-                  <StackPanel Orientation="Horizontal">
-                    <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE90F;" FontSize="12" Margin="0,2,8,0"/>
-                    <TextBlock Text="Поставщики…"/>
-                  </StackPanel>
-                </Button>
-                <Button x:Name="BtnProxyTunnels" DockPanel.Dock="Bottom" Style="{StaticResource BtnGhost}" Margin="0,8,0,0" HorizontalAlignment="Stretch"
-                        ToolTip="Туннели: локальные прокси поверх ссылок VPN-сервиса (vless://, vmess://, trojan://, ss://, hysteria2://, tuic://). Каждому туннелю — свой порт и свой сервер">
-                  <StackPanel Orientation="Horizontal">
-                    <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE71B;" FontSize="12" Margin="0,2,8,0"/>
-                    <TextBlock Text="Туннели…"/>
                   </StackPanel>
                 </Button>
                 <ListBox x:Name="ProxyAccList" Background="Transparent" BorderThickness="0" ItemContainerStyle="{StaticResource IdItem}"
@@ -1178,6 +1209,7 @@
               <StackPanel x:Name="ProxyPanel" Margin="22,16,28,16"/>
             </ScrollViewer>
           </Grid>
+          </DockPanel>
         </Border>
 
         <!-- Раздел «Движок»: версии Camoufox, архив релизов, генератор camoucore -->
@@ -1249,7 +1281,28 @@
           <!-- Длинная строка обрезается перед правой частью; целиком — во всплывающей подсказке -->
           <TextBlock x:Name="StatusText" Grid.Column="1" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource DimBrush}" TextTrimming="CharacterEllipsis" Margin="0,0,16,0"
                      Cursor="Hand" ToolTip="{Binding Text, RelativeSource={RelativeSource Self}}"/>
-          <TextBlock x:Name="StatusRight" Grid.Column="2" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource MutedBrush}"/>
+          <StackPanel Grid.Column="2" Orientation="Horizontal" VerticalAlignment="Center">
+            <!-- Фоновые операции: индикатор хода и число; щелчок — панель с журналом и «Прервать» -->
+            <Button x:Name="BtnTasks" Style="{StaticResource BtnGhost}" Padding="8,1,8,2" Margin="0,0,10,0" VerticalAlignment="Center" Visibility="Collapsed"
+                    ToolTip="Операции: ход, журнал, прервать">
+              <StackPanel Orientation="Horizontal">
+                <ProgressBar x:Name="TasksProgress" Width="54" Height="5" Margin="0,1,8,0" VerticalAlignment="Center" Minimum="0" Maximum="100"
+                             Background="{StaticResource LineBrush}" Foreground="{StaticResource AccentBrush}" BorderThickness="0"/>
+                <TextBlock x:Name="TasksText" FontSize="12" Text="Операции"/>
+              </StackPanel>
+            </Button>
+            <TextBlock x:Name="StatusRight" VerticalAlignment="Center" FontSize="12" Foreground="{StaticResource MutedBrush}"/>
+          </StackPanel>
+          <Popup x:Name="TasksPopup" PlacementTarget="{Binding ElementName=StatusBar}" Placement="Top" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
+            <Border Background="{StaticResource CardBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="8" Padding="14,10,14,12" Margin="0,0,0,6" Width="620">
+              <DockPanel>
+                <TextBlock DockPanel.Dock="Top" Text="Операции" FontSize="12" FontWeight="SemiBold" Foreground="{StaticResource DimBrush}" Margin="0,0,0,8"/>
+                <ScrollViewer MaxHeight="440" VerticalScrollBarVisibility="Auto">
+                  <StackPanel x:Name="TasksPanel"/>
+                </ScrollViewer>
+              </DockPanel>
+            </Border>
+          </Popup>
           <Popup x:Name="StatusPopup" PlacementTarget="{Binding ElementName=StatusBar}" Placement="Top" StaysOpen="False" AllowsTransparency="True" PopupAnimation="Fade">
             <Border Background="{StaticResource CardBrush}" BorderBrush="{StaticResource LineBrush}" BorderThickness="1" CornerRadius="8" Padding="14,10,14,12" Margin="0,0,0,6" Width="640">
               <DockPanel>

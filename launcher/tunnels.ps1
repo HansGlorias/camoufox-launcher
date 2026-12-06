@@ -880,8 +880,11 @@ function Test-TunnelLive([string]$Name) {
     try { $exit = Get-ProxyExitIp $spec ([int]$options['timeoutSec']) }
     catch {
         $tail = @(Get-SingBoxLogTail 2)
+        [void](Add-IpLogEntry '' 'tunnel' $Name $null $false $_.Exception.Message 'tunnel')
         return [pscustomobject]@{ Name = $Name; Ok = $false; Error = ($_.Exception.Message + $(if ($tail.Count) { ' · журнал sing-box: ' + ($tail -join ' | ') } else { '' })) }
     }
     $info = Get-ProxyIpInfo $spec $exit.Ip $options
+    # Журнал IP: какой адрес выхода был у туннеля в этот день.
+    [void](Add-IpLogEntry '' 'tunnel' $Name $info $true '' 'tunnel')
     return [pscustomobject]@{ Name = $Name; Ok = $true; Ip = $exit.Ip; Ms = $exit.Ms; Info = $info; Text = (Format-ProxyIpInfo $info) }
 }

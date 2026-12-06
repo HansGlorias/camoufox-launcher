@@ -391,6 +391,8 @@ function Update-List([string]$SelectName) {
             $visibility = if ($script:Running[$s.Name]) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
             [void]$rows.Add([pscustomobject]@{
                 Name = $s.Name; Label = $s.Name; Sub = ($sub -join ' · '); StateText = $s.StateText
+                MarkBrush = $(if ($s.Mark) { Get-MarkBrush $s.Mark } else { $null }); MarkVis = $(if ($s.Mark) { 'Visible' } else { 'Collapsed' })
+                MarkTitle = $(if ($s.Mark) { "метка: $($IdentityMarks[$s.Mark].Title)" } else { '' })
                 PillBg = (Get-Brush $style[0]); PillFg = (Get-Brush $style[1]); RunningVis = $visibility
                 StarGlyph = $(if ($favorite) { [string][char]0xE735 } else { [string][char]0xE734 })
                 StarBrush = (Get-Brush $(if ($favorite) { 'WarnBrush' } else { 'MutedBrush' }))
@@ -408,6 +410,7 @@ function Update-List([string]$SelectName) {
                 if ($filtered -and -not ($query -and $folder.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0)) { continue }
                 [void]$rows.Add([pscustomobject]@{
                     Name = ''; Label = "пустая папка $folder"; Sub = ''; StateText = ''; PillBg = $null; PillFg = $null; RunningVis = 'Collapsed'
+                    MarkBrush = $null; MarkVis = 'Collapsed'; MarkTitle = ''
                     StarGlyph = ''; StarBrush = $null; Folder = $folder; FolderOpen = -not $script:FolderCollapsed[$folder]
                     FolderCountText = '0'; IsPlaceholder = $true; RowVis = 'Collapsed'; HintVis = 'Visible'; RootHeaderVis = 'Collapsed'; Summary = $null
                 })
@@ -501,6 +504,16 @@ function Show-Selected {
     $ui.BtnFavoriteGlyph.Text = if ($favorite) { [string][char]0xE735 } else { [string][char]0xE734 }
     $ui.BtnFavoriteGlyph.Foreground = Get-Brush $(if ($favorite) { 'WarnBrush' } else { 'DimBrush' })
     $ui.BtnFavorite.ToolTip = if ($favorite) { 'Убрать из избранного' } else { 'В избранное: такие личности показываются в списке первыми' }
+    if ($s.Mark) {
+        $ui.BtnMarkDot.Fill = Get-MarkBrush $s.Mark
+        $ui.BtnMarkDot.Stroke = $ui.BtnMarkDot.Fill
+        $ui.BtnMark.ToolTip = "Метка: $($IdentityMarks[$s.Mark].Title). Полоса в списке и точка на значке браузера в панели задач"
+    } else {
+        $ui.BtnMarkDot.Fill = $null
+        $ui.BtnMarkDot.Stroke = Get-Brush 'DimBrush'
+        $ui.BtnMark.ToolTip = 'Цветная метка: полоса в списке и точка на значке браузера в панели задач'
+    }
+    $ui.BtnMark.IsEnabled = [bool]$s.Readable
 
     if ($s.Errors.Count) {
         $ui.BtnLaunch.IsEnabled = $false
@@ -515,7 +528,9 @@ function Show-Selected {
         $ui.BtnLaunchText.Text = 'Запустить'
         $ui.BtnLaunch.ToolTip = 'Запустить браузер с этой личностью (Enter, двойной клик)'
     }
-    $ui.BtnWarmup.IsEnabled = $ui.BtnLaunch.IsEnabled
+    $ui.BtnWarmup.IsEnabled = -not $s.Errors.Count
+    $ui.BtnWarmup.ToolTip = if ($running) { 'Браузер открыт: сайты набора прогрева откроются в нём новыми вкладками' }
+                            else { 'Прогрев профиля: запуск с набором обычных сайтов во вкладках (сайты страны, Google, Microsoft, Claude)' }
 
     $ui.TabCheck.Header = if ($s.Errors.Count) { "Проверка · $($s.Errors.Count) ош." }
                           elseif ($s.WarnCount -or $s.Missing.Count) { "Проверка · $($s.WarnCount + $s.Missing.Count)" }
@@ -1131,12 +1146,16 @@ function Open-ProxyCardUi {
 }
 
 function Add-SettingsSwitchesGroup {
-    $rows = @()
-    foreach ($key in $IdentitySwitches.Keys) {
-        $meta = $IdentitySwitches[$key]
-        $rows += New-SettingsRow @{ S = 'switches'; K = $key; T = 'bool'; L = $meta.Title; H = $meta.Hint; D = $(if ($meta.Default) { 'вкл' } else { 'выкл' }); Switch = $true; Default = [bool]$meta.Default }
+    # Переключатели по блокам ($SwitchGroups): расширения, сеть, отрисовка, сеанс.
+    foreach ($g in $SwitchGroups.Keys) {
+        $rows = @()
+        foreach ($key in $IdentitySwitches.Keys) {
+            $meta = $IdentitySwitches[$key]
+            if ($meta.Group -ne $g) { continue }
+            $rows += New-SettingsRow @{ S = 'switches'; K = $key; T = 'bool'; L = $meta.Title; H = $meta.Hint; D = $(if ($meta.Default) { 'вкл' } else { 'выкл' }); Switch = $true; Default = [bool]$meta.Default }
+        }
+        if ($rows.Count) { Add-SettingsGroup "switches-$g" $SwitchGroups[$g] $rows }
     }
-    Add-SettingsGroup 'switches' 'Переключатели' $rows
 }
 
 # Строка поля: подпись и ключ, редактор, подсказка, замечание, «вернуть».
@@ -1650,7 +1669,11 @@ function Start-CurrentIdentity([string[]]$WarmupSets, [switch]$Check) {
     $s = $script:Current
     if (-not $s) { return }
     $name = $s.Name
-    if ($script:Running[$name]) { Set-Status "'$name' уже запущена" 'warn'; return }
+    if ($script:Running[$name]) {
+        # Браузер открыт: прогрев и сайты проверки — новыми вкладками в нём.
+        if ($WarmupSets -or $Check) { Open-WarmupInRunning $s $WarmupSets -Check:$Check; return }
+        Set-Status "'$name' уже запущена" 'warn'; return
+    }
     $path = Get-IdentityPath $name
     if (-not (Test-Path -LiteralPath $path)) { Import-Summaries; Set-Status "Файл личности '$name' пропал с диска" 'err'; return }
 
@@ -1688,6 +1711,27 @@ function Start-CurrentIdentity([string[]]$WarmupSets, [switch]$Check) {
         return
     }
     Start-PlannedIdentity $plan
+}
+
+# Прогрев или сайты проверки на уже открытом браузере личности: адреса передаются
+# ему вкладками (marks.ps1, Open-IdentityUrlsInBrowser), прогрев записывается в журнал.
+function Open-WarmupInRunning($Summary, [string[]]$WarmupSets, [switch]$Check) {
+    $name = $Summary.Name
+    $warm = Get-WarmupPlan $Summary $WarmupSets -Check:$Check
+    if (-not $warm.Urls.Count) {
+        $why = if ($warm.Missing.Count) { $warm.Errors[-1] } elseif ($Check) { 'в наборе проверки нет адресов' } else { 'в наборе прогрева нет адресов' }
+        Set-Status "«$name»: $why" 'err'; return
+    }
+    $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
+    try { Open-IdentityUrlsInBrowser $Summary $warm.Urls }
+    catch { Set-Status "«$name»: адреса не открыты: $($_.Exception.Message)" 'err'; return }
+    finally { $script:Window.ClearValue([System.Windows.FrameworkElement]::CursorProperty) }
+    if ($Check) { Set-Status "«$name»: сайты проверки открыты в запущенном браузере: $($warm.Titles -join ', '), вкладок $($warm.Urls.Count)" 'ok'; return }
+    $notes = @()
+    try { Add-WarmupLogEntry $Summary $warm } catch { $notes += "журнал прогрева не записан: $($_.Exception.Message)" }
+    if (-not $warm.CountryListed) { $notes += $(if ($warm.Country) { "сайтов страны $($warm.Country) нет в списке прогрева, открыты общие" } else { 'страна личности не определена, открыты общие сайты' }) }
+    Set-Status ("«$name»: прогрев в запущенном браузере: $($warm.Titles -join ', '), вкладок $($warm.Urls.Count)" + $(if ($notes.Count) { ' · ' + ($notes -join '; ') })) $(if ($notes.Count) { 'warn' } else { 'ok' })
+    if ($script:Current -and $script:Current.Name -eq $name) { Show-Overview $script:Current }
 }
 
 # Запуск по готовому плану (после проверки прокси — тоже сюда).
@@ -2135,6 +2179,7 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
         $items = @(
             (New-MenuItem "Выбрано личностей: $($selected.Count)" 0xE762 { } -Enabled:$false)
             (New-MenuSeparator)
+            (New-MarkSubmenu $selected)
             (New-MoveToFolderMenu $selected)
             (New-MenuItem 'Убрать из папки' 0xE8B7 { param($n) Set-FolderUi $n '' } -Enabled:([bool]$inFolders) -Argument $selected)
             (New-MenuItem 'Новая папка с ними…' 0xE8F4 { param($n) [void](New-FolderUi $n) } -Argument $selected)
@@ -2156,6 +2201,7 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
         (New-MenuItem 'Запустить' 0xE768 { Start-CurrentIdentity } 'Enter' -Enabled:(-not $running -and -not $s.Errors.Count))
         (New-MenuSeparator)
         (New-MenuItem $(if ($favorite) { 'Убрать из избранного' } else { 'В избранное' }) $(if ($favorite) { 0xE735 } else { 0xE734 }) { Switch-Favorite $script:Current.Name })
+        (New-MarkSubmenu @($s.Name))
         (New-MenuItem 'Переименовать…' 0xE8AC { Rename-CurrentIdentity } 'F2')
         (New-MenuItem 'Новая личность на основе этой…' 0xE710 { Open-Generator $script:Current.Name '' '' } 'Ctrl+N' -Enabled:([bool]$s.Readable))
         (New-MenuItem 'Сохранить оборудование как пресет…' 0xE7F4 { Add-PresetFromIdentity $script:Current.Name } -Enabled:([bool]$s.Readable))
@@ -2189,6 +2235,72 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
     $menu.PlacementTarget = $Target
     $menu.Placement = if ($AtMouse) { 'MousePoint' } else { 'Bottom' }
     $menu.IsOpen = $true
+}
+
+# ---- цветные метки ----------------------------------------------------
+
+$script:MarkBrushes = @{}
+function Get-MarkBrush([string]$Key) {
+    if (-not $Key -or -not $IdentityMarks.Contains($Key)) { return $null }
+    if (-not $script:MarkBrushes.Contains($Key)) {
+        $b = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.ColorConverter]::ConvertFromString($IdentityMarks[$Key].Color))
+        $b.Freeze()
+        # Без обёртки PSObject: привязка WPF (полоса в списке) обёртку как кисть не принимает.
+        $script:MarkBrushes[$Key] = $b.PSObject.BaseObject
+    }
+    return $script:MarkBrushes[$Key]
+}
+
+# Пункты выбора цвета: кружок цвета, отмечен текущий; последний — «Без метки».
+function New-MarkMenuItems([string[]]$Names) {
+    $current = @($Names | ForEach-Object { $n = $_; @($script:Summaries | Where-Object { $_.Name -ceq $n })[0].Mark } | Select-Object -Unique)
+    $items = @()
+    foreach ($key in $IdentityMarks.Keys) {
+        $item = New-MenuItem $IdentityMarks[$key].Title 0xE91F { param($a) Set-MarkUi $a.Names $a.Key } -Argument @{ Names = $Names; Key = $key }
+        $dot = New-Object System.Windows.Shapes.Ellipse
+        $dot.Width = 12; $dot.Height = 12
+        $dot.Fill = Get-MarkBrush $key
+        $item.Icon = $dot
+        if ($current.Count -eq 1 -and $current[0] -eq $key) { $item.FontWeight = 'SemiBold'; $item.Header = "$($IdentityMarks[$key].Title) ✓" }
+        $items += $item
+    }
+    $items += New-MenuSeparator
+    $items += New-MenuItem 'Без метки' 0xE894 { param($a) Set-MarkUi $a.Names '' } -Enabled:([bool]@($current | Where-Object { $_ }).Count) -Argument @{ Names = $Names; Key = '' }
+    return $items
+}
+
+function New-MarkSubmenu([string[]]$Names) {
+    $menu = New-MenuItem 'Цветная метка' 0xE790 { }
+    foreach ($i in @(New-MarkMenuItems $Names)) { [void]$menu.Items.Add($i) }
+    return $menu
+}
+
+# Кнопка-кружок в заголовке карточки: меню цветов для выбранных личностей.
+function Show-MarkMenu($Target) {
+    $names = @(Get-SelectedNames)
+    if (-not $names.Count -and $script:Current) { $names = @($script:Current.Name) }
+    if (-not $names.Count) { return }
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('MenuDark')
+    foreach ($i in @(New-MarkMenuItems $names)) { [void]$menu.Items.Add($i) }
+    $menu.PlacementTarget = $Target
+    $menu.Placement = 'Bottom'
+    $menu.IsOpen = $true
+}
+
+function Set-MarkUi([string[]]$Names, [string]$Key) {
+    if ((Test-EditorDirty) -and $Names -ccontains $script:EditorName) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
+    $failed = @()
+    foreach ($n in $Names) {
+        try { $saved = Set-IdentityMark $n $Key; if (-not $saved.Saved) { $failed += "$n ($($saved.Summary.Errors[0]))" } }
+        catch { $failed += "$n ($($_.Exception.Message))" }
+    }
+    Import-Summaries $(if ($script:Current) { $script:Current.Name } else { $Names[0] })
+    if ($failed.Count) { Set-Status "Метка не записана: $($failed -join '; ')" 'err'; return }
+    $who = if ($Names.Count -eq 1) { "«$($Names[0])»" } else { "Личности ($($Names.Count))" }
+    $what = if ($Key) { "метка «$($IdentityMarks[$Key].Title)»" } else { 'метка снята' }
+    $running = @($Names | Where-Object { $script:Running[$_] }).Count
+    Set-Status ("${who}: $what" + $(if ($running) { ' · значок открытого браузера обновится в течение нескольких секунд' } else { '' })) 'ok'
 }
 
 # ---- папки ------------------------------------------------------------
@@ -2767,6 +2879,33 @@ function Update-GenPresets {
     }
     $ui.GenSeed.IsEnabled = -not [bool](Get-ComboTag $ui.GenPreset)
     $ui.GenSeedNew.IsEnabled = $ui.GenSeed.IsEnabled
+}
+
+# Первое свободное имя «префикс-N», N с 1.
+function Get-FreeIdentityName([string]$Stem) {
+    for ($i = 1; $i -lt 1000; $i++) {
+        $candidate = "$Stem-$i"
+        if (-not (Test-Path -LiteralPath (Get-IdentityPath $candidate))) { return $candidate }
+    }
+    return ''
+}
+
+# «Новая личность» по прокси: страна сменилась, а имя предложено окном (не правилось
+# вручную) или пусто — имя по стране: ph-1, ph-2…
+function Update-GenNameFromCountry {
+    $ui = $script:Ui
+    $c = Get-PxCountry $ui.GenCountry
+    if ($c -notmatch '^[A-Za-z]{2}$') { return }
+    $current = $ui.GenName.Text.Trim()
+    if ($current -and $ui.GenName.Text -cne $script:GenNameAuto) { return }
+    $stem = $c.ToLowerInvariant()
+    # Имя уже по этой стране (ph-3) — не перебирать номер заново.
+    if ($current -match "^$stem-\d+$") { return }
+    $name = Get-FreeIdentityName $stem
+    if (-not $name) { return }
+    $script:GenNameAuto = $name
+    $prev = $script:GenLoading; $script:GenLoading = $true
+    try { $ui.GenName.Text = $name } finally { $script:GenLoading = $prev }
 }
 
 function Get-GenSuggestedName([string]$Base) {
@@ -3467,7 +3606,14 @@ function Show-Page([string]$Name) {
     $ui.PageValidate.Visibility = if ($Name -eq 'validate') { 'Visible' } else { 'Collapsed' }
     $ui.PageEngine.Visibility = if ($Name -eq 'engine') { 'Visible' } else { 'Collapsed' }
     $ui.PageProxy.Visibility = if ($Name -eq 'proxy') { 'Visible' } else { 'Collapsed' }
-    if ($Name -eq 'proxy') { Update-ProxyAccountList }
+    if ($Name -eq 'proxy') {
+        # Первое открытие: учётных записей нет, а туннели есть — сразу вкладка «Туннели».
+        if (-not $script:ProxyOpened) {
+            $script:ProxyOpened = $true
+            if ($script:ProxyMode -eq 'view' -and -not (Read-ProxyAccounts).Accounts.Count -and (Read-Tunnels).Tunnels.Count) { $script:ProxyMode = 'tunnels' }
+        }
+        Update-ProxyAccountList
+    }
     if ($Name -eq 'validate' -and -not $script:Validated) { Invoke-ValidateAll }
     if ($Name -eq 'engine') { Show-EnginePage }
     if ($Name -eq 'generate' -and $script:GenMode -eq 'camou') { Show-CamouPanel }
@@ -3525,9 +3671,127 @@ function Start-BackgroundTask([string]$Key, [string]$Kind, $Request, [string]$On
     $psi.UseShellExecute = $false
     $psi.CreateNoWindow = $true
     $proc = [Diagnostics.Process]::Start($psi)
-    $script:Tasks[$Key] = @{ Key = $Key; Kind = $Kind; Base = $base; Proc = $proc; OnDone = $OnDone; Context = $Context; Started = Get-Date; Last = '' }
+    $script:Tasks[$Key] = @{ Key = $Key; Kind = $Kind; Base = $base; Proc = $proc; OnDone = $OnDone; Context = $Context; Started = Get-Date; Last = ''
+        Lines = @(); Title = (Get-TaskTitle $Key $Kind $Context $Request); Cancelled = $false }
     Update-TaskIndicators
     return $true
+}
+
+# Название операции для панели «Операции».
+function Get-TaskTitle([string]$Key, [string]$Kind, $Context, $Request) {
+    $n = if ($Request -is [System.Collections.IDictionary] -and $Request['name']) { [string]$Request['name'] } elseif ($Context -is [string]) { $Context } else { '' }
+    switch ($Kind) {
+        'proxy-check'    { if ($Request['repin']) { return "Перепривязка прокси «$n»" } elseif ($Request['newIp']) { return "Смена IP «$n»" } else { return "Проверка прокси «$n»" } }
+        'browser-check'  { return "Проверка браузером «$n»" }
+        'account-check'  { return "Проверка учётной записи «$n»" }
+        'provider-check' { return 'Проверка поставщика' }
+        'batch'          { return "Пакет личностей: $($Request['count']) по «$($Request['account'])»" }
+        'generate'       { return "Создание личности «$n»" }
+        'tunnel-check'   { if ($n) { return "Проверка туннеля «$n»" } else { return 'Проверка всех туннелей' } }
+        'tunnel-subscription' { return "Загрузка подписки «$n»" }
+        'releases'       { return 'Релизы движка на GitHub' }
+        'engine'         { if ($Context -is [System.Collections.IDictionary] -and $Context['Title']) { return [string]$Context['Title'] } else { return 'Движок' } }
+        'runtime'        { if ($Context -is [System.Collections.IDictionary] -and $Context['Title']) { return [string]$Context['Title'] } else { return 'Установка генератора' } }
+        'update-check'   { return 'Проверка обновлений лаунчера' }
+        'self-update'    { return 'Обновление лаунчера' }
+        default          { return $Kind }
+    }
+}
+
+# Ход по журналу задачи: «3/10», «3 из 10» или «45%» в последних строках. $null — неизвестен.
+function Get-TaskProgress($Task) {
+    foreach ($line in @($Task.Lines)[-1..-([math]::Min(6, @($Task.Lines).Count))]) {
+        if (-not $line) { continue }
+        if ($line -match '(\d+(?:[.,]\d+)?)\s*%') { $v = [double]($Matches[1] -replace ',', '.'); if ($v -le 100) { return $v } }
+        if ($line -match '\b(\d+)\s*(?:/|из)\s*(\d+)\b' -and [int]$Matches[2] -gt 0 -and [int]$Matches[1] -le [int]$Matches[2]) { return 100.0 * [int]$Matches[1] / [int]$Matches[2] }
+    }
+    return $null
+}
+
+# «Прервать»: пакет — сначала мягко (после текущей личности), повторно — сразу;
+# остальное — сразу, вместе с дочерними процессами. Обновление лаунчера не прерывается.
+function Stop-TaskUi([string]$Key) {
+    $t = $script:Tasks[$Key]
+    if (-not $t) { return }
+    if ($t.Kind -eq 'self-update') { Set-Status 'Обновление лаунчера прерывать нельзя: файлы заменяются' 'warn'; return }
+    if ($t.Kind -eq 'batch' -and -not $t.StopRequested) { Stop-ProxyBatchUi; Show-TasksPanel; return }
+    $t.Cancelled = $true
+    Stop-BackgroundTask $Key
+    Set-Status "$($t.Title): прервано" 'warn'
+}
+
+$script:TaskHistory = New-Object System.Collections.ArrayList   # завершённые за сеанс окна (новые сверху)
+
+function Format-TaskDuration([TimeSpan]$Span) {
+    if ($Span.TotalMinutes -ge 1) { return '{0} мин {1} с' -f [int][math]::Floor($Span.TotalMinutes), $Span.Seconds }
+    return '{0} с' -f [int]$Span.TotalSeconds
+}
+
+function Show-TasksPanel {
+    $panel = $script:Ui.TasksPanel
+    $panel.Children.Clear()
+    if (-not $script:Tasks.Count -and -not $script:TaskHistory.Count) { [void]$panel.Children.Add((New-Text 'Операций в этом сеансе окна не было.' 'DimBrush' 12.5)); return }
+    foreach ($t in @($script:Tasks.Values)) {
+        $rows = @()
+        $head = New-Object System.Windows.Controls.DockPanel
+        $btns = New-Object System.Windows.Controls.StackPanel
+        $btns.Orientation = 'Horizontal'
+        [System.Windows.Controls.DockPanel]::SetDock($btns, 'Right')
+        $log = New-Button 'Журнал' ([string][char]0xE8A5) { param($p) Open-TaskLog $p } "$($t.Base).log" 'BtnGhost'
+        $log.Margin = '0,0,4,0'
+        [void]$btns.Children.Add($log)
+        if ($t.Kind -ne 'self-update') {
+            $soft = $t.Kind -eq 'batch' -and -not $t.StopRequested
+            $stop = New-Button $(if ($soft) { 'Остановить' } else { 'Прервать' }) ([string][char]0xE71A) { param($k) Stop-TaskUi $k } $t.Key 'Btn'
+            $stop.ToolTip = if ($soft) { 'Текущая личность создаётся до конца, остальные — нет. Повторное нажатие прерывает сразу' } else { 'Остановить операцию сейчас (процесс завершается вместе с curl и браузером без окна)' }
+            [void]$btns.Children.Add($stop)
+        }
+        [void]$head.Children.Add($btns)
+        $title = New-Text ("$($t.Title) · $(Format-TaskDuration ((Get-Date) - $t.Started))") 'TextBrush' 13 -Bold
+        $title.VerticalAlignment = 'Center'
+        $title.TextTrimming = 'CharacterEllipsis'
+        [void]$head.Children.Add($title)
+        $rows += $head
+        $bar = New-Object System.Windows.Controls.ProgressBar
+        $bar.Height = 5; $bar.Margin = '0,8,0,6'; $bar.BorderThickness = 0
+        $bar.Background = Get-Brush 'LineBrush'; $bar.Foreground = Get-Brush 'AccentBrush'
+        $p = Get-TaskProgress $t
+        if ($null -ne $p) { $bar.Value = $p } else { $bar.IsIndeterminate = $true }
+        $rows += $bar
+        if ($t.StopRequested) { $rows += New-Text 'Остановка после текущего шага…' 'WarnBrush' 12 }
+        $lines = @($t.Lines | Select-Object -Last 8)
+        if ($lines.Count) { foreach ($l in $lines) { $x = New-Text $l 'DimBrush' 11.5 -Mono; $x.TextWrapping = 'Wrap'; $rows += $x } }
+        else { $rows += New-Text 'Запуск…' 'DimBrush' 12 }
+        [void]$panel.Children.Add((New-Card '' $rows))
+    }
+    if ($script:TaskHistory.Count) {
+        $h = New-Text 'Завершённые' 'DimBrush' 12 -Bold
+        $h.Margin = '0,4,0,6'
+        [void]$panel.Children.Add($h)
+        foreach ($e in @($script:TaskHistory | Select-Object -First 12)) {
+            $line = New-Object System.Windows.Controls.DockPanel
+            $line.Margin = '0,0,0,4'
+            $log = New-Button 'Журнал' ([string][char]0xE8A5) { param($p) Open-TaskLog $p } $e.Log 'BtnGhost'
+            $log.Padding = '6,1,6,2'
+            [System.Windows.Controls.DockPanel]::SetDock($log, 'Right')
+            [void]$line.Children.Add($log)
+            $mark = if ($e.Cancelled) { '■' } elseif ($e.Ok) { '✓' } else { '✕' }
+            $text = New-Text ('{0} {1} {2} · {3}{4}' -f $e.Finished.ToString('HH:mm:ss'), $mark, $e.Title, $e.Duration, $(if ($e.Error) { " · $($e.Error)" })) $(if ($e.Cancelled) { 'WarnBrush' } elseif ($e.Ok) { 'TextBrush' } else { 'ErrBrush' }) 12
+            $text.TextWrapping = 'NoWrap'
+            $text.TextTrimming = 'CharacterEllipsis'
+            $text.ToolTip = $text.Text
+            $text.VerticalAlignment = 'Center'
+            [void]$line.Children.Add($text)
+            [void]$panel.Children.Add($line)
+        }
+    }
+}
+
+function Open-TasksPanel {
+    Show-TasksPanel
+    # По правому краю строки состояния, над кнопкой «Операции» (ширина панели 620 + поля).
+    $script:Ui.TasksPopup.HorizontalOffset = [math]::Max(0, $script:Ui.StatusBar.ActualWidth - 640)
+    $script:Ui.TasksPopup.IsOpen = $true
 }
 
 function Test-TaskRunning([string]$Key) { return $script:Tasks.Contains($Key) }
@@ -3565,14 +3829,22 @@ function Update-BackgroundTasks {
         try {
             $lines = [IO.File]::ReadAllLines("$($t.Base).log", [Text.Encoding]::UTF8)
             $last = @($lines | Where-Object { $_.Trim() })
-            if ($last.Count -and $last[-1] -ne $t.Last) { $t.Last = $last[-1]; $changed = $true }
+            if ($last.Count -and $last[-1] -ne $t.Last) { $t.Last = $last[-1]; $t.Lines = @($last | Select-Object -Last 40); $changed = $true }
         } catch { }
         if (-not $t.Proc.HasExited) { continue }
         $script:Tasks.Remove($key)
         $result = $null
-        try { $result = ConvertTo-DeepHashtable (ConvertFrom-Json ([IO.File]::ReadAllText("$($t.Base).res.json", [Text.Encoding]::UTF8))) }
-        catch { $result = @{ ok = $false; error = $(if ($t.Last) { "прервано: $($t.Last)" } else { 'задача прервана' }) } }
+        if ($t.Cancelled) { $result = @{ ok = $false; error = 'прервано кнопкой «Прервать»' } }
+        else {
+            try { $result = ConvertTo-DeepHashtable (ConvertFrom-Json ([IO.File]::ReadAllText("$($t.Base).res.json", [Text.Encoding]::UTF8))) }
+            catch { $result = @{ ok = $false; error = $(if ($t.Last) { "прервано: $($t.Last)" } else { 'задача прервана' }) } }
+        }
         $result['log'] = "$($t.Base).log"
+        $script:TaskHistory.Insert(0, [pscustomobject]@{
+            Title = $t.Title; Ok = [bool]$result['ok']; Cancelled = [bool]$t.Cancelled; Error = $(if (-not $result['ok']) { (([string]$result['error']) -split "`r?`n")[0] } else { '' })
+            Duration = (Format-TaskDuration ((Get-Date) - $t.Started)); Finished = Get-Date; Log = "$($t.Base).log"
+        })
+        while ($script:TaskHistory.Count -gt 30) { $script:TaskHistory.RemoveAt($script:TaskHistory.Count - 1) }
         foreach ($ext in '.req.json', '.res.json', '.stop') { Remove-Item -LiteralPath "$($t.Base)$ext" -Force -ErrorAction SilentlyContinue }
         if ($t.OnDone) { Invoke-Safe { & $t.OnDone $result $t.Context } }
         $changed = $true
@@ -3583,6 +3855,24 @@ function Update-BackgroundTasks {
 # Что показать, пока задачи идут: карточки разделов перерисовываются.
 function Update-TaskIndicators {
     $ui = $script:Ui
+    # Строка состояния: индикатор и число операций; открытая панель — заново.
+    $count = $script:Tasks.Count
+    if ($count) {
+        $ui.BtnTasks.Visibility = 'Visible'
+        $first = @($script:Tasks.Values)[0]
+        $p = Get-TaskProgress $first
+        $ui.TasksProgress.Visibility = 'Visible'
+        if ($null -ne $p) { $ui.TasksProgress.IsIndeterminate = $false; $ui.TasksProgress.Value = $p } else { $ui.TasksProgress.IsIndeterminate = $true }
+        $ui.TasksText.Text = if ($count -eq 1) { $first.Title } else { "Операций: $count" }
+        $ui.BtnTasks.ToolTip = (@($script:Tasks.Values | ForEach-Object { "$($_.Title): $($_.Last)" }) -join "`n") + "`nЩелчок — ход, журнал и «Прервать»"
+    } elseif ($script:TaskHistory.Count) {
+        $ui.BtnTasks.Visibility = 'Visible'
+        $ui.TasksProgress.IsIndeterminate = $false
+        $ui.TasksProgress.Visibility = 'Collapsed'
+        $ui.TasksText.Text = 'Операции'
+        $ui.BtnTasks.ToolTip = 'Завершённые операции этого сеанса: итог и журнал'
+    } else { $ui.BtnTasks.Visibility = 'Collapsed' }
+    if ($ui.TasksPopup.IsOpen) { Show-TasksPanel }
     $engineBusy = @($script:Tasks.Keys | Where-Object { $_ -like 'engine*' -or $_ -eq 'runtime' }).Count
     $ui.NavEngineText.Text = if ($engineBusy) { 'Движок · идёт…' } else { 'Движок' }
     if ($ui.PageEngine.Visibility -eq 'Visible') { Show-EnginePage }
@@ -3688,6 +3978,21 @@ function New-ProxyCard($s) {
         $check = $s.ProxyCheck
         if ($check) { $rows += @{ K = 'Проверен'; V = ('{0} · выход {1}{2}' -f $check['checked'], $check['ip'], $(if ($check['country']) { ", $($check['country'])" } else { '' })) } }
         else { $rows += @{ K = 'Проверен'; V = 'ещё нет' } }
+        # Журнал IP: проверки и запуски браузера (новые сверху).
+        $journal = @(Get-IpLog $name '' 0 5)
+        if ($journal.Count) {
+            $head = New-Text 'Журнал IP (новые сверху)' 'DimBrush' 12
+            $head.Margin = '0,6,0,2'
+            $afterButtons += $head
+            foreach ($e in $journal) {
+                $place = (@($e.city, $e.cc) | Where-Object { $_ }) -join ', '
+                $line = '{0} {1} {2}{3}' -f ([string]$e.t).Substring(5, 11), $(if ($e.ok) { '+' } else { '−' }), $(if ($e.ip) { $e.ip } else { '—' }),
+                    $(if ($e.ok) { $(if ($e.asn) { " AS$($e.asn)" } else { '' }) + $(if ($place) { " · $place" } else { '' }) } else { " · $($e.why)" })
+                $t = New-Text $line $(if ($e.ok) { 'TextBrush' } else { 'DimBrush' }) 12 -Mono
+                $t.ToolTip = $(if ($e.ok) { [string]$e.org } else { [string]$e.why })
+                $afterButtons += $t
+            }
+        }
         $webrtc = if ($s.Config['webrtc:ipv4']) { $s.Config['webrtc:ipv4'] } elseif ($s.Config['webrtc:ipv6']) { $s.Config['webrtc:ipv6'] } else { $null }
         $rows += @{ K = 'WebRTC'; V = $(if ($webrtc) { "включён, адрес $webrtc" } else { 'включён, адрес не задан — проверьте прокси' }) }
         if (-not $webrtc) { $tone = 'warn' }
@@ -3737,13 +4042,27 @@ function New-ProxyCard($s) {
     $sitesBtn.Tag.Argument = $sitesBtn
     $sitesBtn.Margin = '0,0,8,6'
     if ($script:Running[$name]) {
-        $sitesBtn.IsEnabled = $false
-        $sitesBtn.ToolTip = 'Браузер с этой личностью уже открыт: откройте адреса в нём (2ip.io, browserleaks.com/ip, browserleaks.com/webrtc)'
+        $sitesBtn.IsEnabled = -not $s.Errors.Count
+        $sitesBtn.ToolTip = 'Браузер открыт: сайты проверки IP (2ip.io, BrowserLeaks) откроются в нём новыми вкладками'
     } else {
         $sitesBtn.IsEnabled = -not $s.Errors.Count -and -not $running
         $sitesBtn.ToolTip = 'Запустить личность, как кнопка «Запустить», с сайтами проверки IP во вкладках: адрес выхода, страна, провайдер и WebRTC так, как их видят сайты. В журнал прогрева не записывается.'
     }
     $buttons.Children.Insert([math]::Min($(if ($s.ProxyRef -or $s.Proxy) { 2 } else { 1 }), $buttons.Children.Count), $sitesBtn)
+    # Идёт проверка прокси или браузером — «Прервать» рядом.
+    foreach ($tk in "proxy:$name", "browser:$name") {
+        if (-not (Test-TaskRunning $tk)) { continue }
+        $stopBtn = New-Button 'Прервать проверку' ([string][char]0xE71A) { param($k) Stop-TaskUi $k } $tk 'BtnGhost'
+        $stopBtn.Margin = '0,0,8,6'
+        $stopBtn.ToolTip = 'Остановить проверку сейчас; ход и журнал — кнопка «Операции» в строке состояния'
+        $buttons.Children.Insert(0, $stopBtn)
+    }
+    if ($s.ProxyRef -or $s.Proxy -or $s.Tunnel) {
+        $logBtn = New-Button 'Журнал IP' ([string][char]0xE81C) { param($n) Open-IpJournal $n '' } $name 'BtnGhost'
+        $logBtn.ToolTip = 'Все адреса выхода этой личности по датам: провайдер, город, смена адреса (раздел «Прокси», вкладка «Журнал IP»)'
+        $logBtn.Margin = '0,0,8,6'
+        [void]$buttons.Children.Add($logBtn)
+    }
     $rows += $buttons
     $rows += $afterButtons
 
@@ -3958,25 +4277,45 @@ function Remove-IdentityProxyUi([string]$Name) {
 
 # ---- переключатели личности -------------------------------------------
 
+# Переключатели по блокам ($SwitchGroups): карточка на блок. Под флажком — короткое
+# пояснение; подробности — в подсказке.
 function New-SwitchesCard($s) {
-    $rows = @()
-    foreach ($key in $IdentitySwitches.Keys) {
-        $meta = $IdentitySwitches[$key]
-        $box = New-Object System.Windows.Controls.CheckBox
-        $box.IsChecked = [bool]$s.Switches[$key]
-        $box.Margin = '0,3,0,4'
-        $box.VerticalContentAlignment = 'Top'
-        $label = New-Text $meta.Title 'TextBrush' 13
-        $box.Content = $label
-        $box.ToolTip = $meta.Hint
-        $box.Tag = @{ Name = $s.Name; Key = $key }
-        $box.Add_Click({ $t = $this.Tag; $on = [bool]$this.IsChecked; Invoke-Safe { Set-IdentitySwitchUi $t.Name $t.Key $on } })
-        $rows += $box
+    $cards = @()
+    foreach ($g in $SwitchGroups.Keys) {
+        $rows = @()
+        foreach ($key in $IdentitySwitches.Keys) {
+            $meta = $IdentitySwitches[$key]
+            if ($meta.Group -ne $g) { continue }
+            $box = New-Object System.Windows.Controls.CheckBox
+            $box.IsChecked = [bool]$s.Switches[$key]
+            $box.Margin = '0,3,0,4'
+            $box.VerticalContentAlignment = 'Top'
+            $box.Content = New-Text $meta.Title 'TextBrush' 13
+            $box.ToolTip = $meta.Hint
+            $box.Tag = @{ Name = $s.Name; Key = $key }
+            [System.Windows.Automation.AutomationProperties]::SetName($box, $meta.Title)
+            $box.Add_Click({ $t = $this.Tag; $on = [bool]$this.IsChecked; Invoke-Safe { Set-IdentitySwitchUi $t.Name $t.Key $on } })
+            $rows += $box
+            # Расширение с addons.mozilla.org включено, а файла нет: загрузится при запуске.
+            if ($ExtraAddons.Contains($key) -and $s.Switches[$key] -and -not (Test-ExtraAddonFile $key)) {
+                $rows += New-Text '  файл расширения ещё не загружен: загрузится при запуске браузера' 'WarnBrush' 12
+            }
+            if ($key -eq 'checkBookmarks' -and $s.Switches[$key]) {
+                $b = Get-CheckBookmarks
+                $rows += New-Text ("  папка «$($b.title)»: " + (@($b.groups | ForEach-Object { "$($_.title) ($(@($_.items).Count))" }) -join ', ')) 'DimBrush' 12
+            }
+        }
+        if (-not $rows.Count) { continue }
+        if ($g -eq 'addons') {
+            $note = New-Text 'Расширения не видны страницам: сайт не может получить их список.' 'DimBrush' 12
+            $note.Margin = '0,4,0,0'
+            $rows += $note
+        }
+        $cards += New-Card $SwitchGroups[$g] $rows
     }
-    $note = New-Text 'Подробности — в подсказке у каждого пункта. Меняется файл личности, действует со следующего запуска браузера.' 'DimBrush' 12
-    $note.Margin = '0,4,0,0'
-    $rows += $note
-    return New-Card 'Переключатели' $rows
+    $note = New-Text 'Переключатели меняют файл личности и действуют со следующего запуска браузера. Подробности — в подсказке у каждого пункта.' 'DimBrush' 12
+    if ($cards.Count) { [void]$cards[-1].Child.Children.Add($note) }
+    return $cards
 }
 
 function Set-IdentitySwitchUi([string]$Name, [string]$Key, [bool]$On) {
@@ -3987,10 +4326,20 @@ function Set-IdentitySwitchUi([string]$Name, [string]$Key, [bool]$On) {
     }
     $saved = Set-IdentitySwitch $Name $Key $On
     if (-not $saved.Saved) { Set-Status ('Не записано: ' + ($saved.Summary.Errors -join '; ')) 'err'; Show-Selected; return }
+    $extra = ''
+    $tone = 'ok'
+    # Расширение с addons.mozilla.org: загрузить сразу, чтобы запуск не ждал сети.
+    if ($On -and $ExtraAddons.Contains($Key) -and -not (Test-ExtraAddonFile $Key)) {
+        Set-Status "Загрузка расширения $($ExtraAddons[$Key].Title) с addons.mozilla.org…"
+        $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
+        try { [void](Save-ExtraAddon $Key); $extra = ' · расширение загружено' }
+        catch { $extra = " · $($_.Exception.Message); будет повторено при запуске"; $tone = 'warn' }
+        finally { $script:Window.ClearValue([System.Windows.FrameworkElement]::CursorProperty) }
+    }
     Import-Summaries $Name
     $title = $IdentitySwitches[$Key].Title
     $when = if ($script:Running[$Name]) { ' · браузер открыт: подействует после перезапуска' } else { '' }
-    Set-Status ("«$Name»: $title — " + $(if ($On) { 'включено' } else { 'выключено' }) + $when) 'ok'
+    Set-Status ("«$Name»: $title — " + $(if ($On) { 'включено' } else { 'выключено' }) + $extra + $when) $tone
 }
 
 # Экран личности не совпадает с монитором этой машины — подогнать одной кнопкой.
@@ -4204,7 +4553,25 @@ function Show-CamouPanel {
     if (Test-TaskRunning 'generate') {
         $t = $script:Tasks['generate']
         $sec = [int]((Get-Date) - $t.Started).TotalSeconds
-        [void]$panel.Children.Add((New-Card "Создание «$($t.Context)» · $sec с" @((Get-TaskLastLine 'generate'), 'Обычно 20–60 секунд: camoucore один раз открывает движок без подмены, чтобы определить видеокарту, на которой выполняется отрисовка. С прокси — ещё 15–30 секунд: личность без окна открывает ipify и Google, чтобы убедиться, что браузер выходит в сеть.')))
+        # Ход создания: шаги из журнала задачи по мере выполнения, «Прервать».
+        $rows = @()
+        $steps = @($t.Lines | Select-Object -Last 8)
+        if ($steps.Count) { foreach ($l in $steps) { $x = New-Text "· $l" $(if ($l -ceq $t.Last) { 'TextBrush' } else { 'DimBrush' }) 12 -Mono; $x.TextWrapping = 'Wrap'; $rows += $x } }
+        else { $rows += New-Text 'Запуск…' 'DimBrush' 12 }
+        $bar = New-Object System.Windows.Controls.ProgressBar
+        $bar.Height = 5; $bar.Margin = '0,8,0,8'; $bar.BorderThickness = 0; $bar.IsIndeterminate = $true
+        $bar.Background = Get-Brush 'LineBrush'; $bar.Foreground = Get-Brush 'AccentBrush'
+        $rows += $bar
+        $rows += New-Text 'Обычно 20–60 секунд: camoucore один раз открывает движок без подмены, чтобы определить видеокарту, на которой выполняется отрисовка. С прокси — ещё 15–30 секунд: личность без окна открывает ipify и Google, чтобы убедиться, что браузер выходит в сеть.' 'DimBrush' 12
+        $btns = New-Object System.Windows.Controls.WrapPanel
+        $btns.Margin = '0,8,0,0'
+        $stop = New-Button 'Прервать' ([string][char]0xE71A) { Stop-TaskUi 'generate' } $null
+        $stop.Margin = '0,0,8,0'
+        $stop.ToolTip = 'Остановить создание: личность не записывается'
+        [void]$btns.Children.Add($stop)
+        [void]$btns.Children.Add((New-Button 'Журнал' ([string][char]0xE8A5) { param($p) Open-TaskLog $p } "$($t.Base).log" 'BtnGhost'))
+        $rows += $btns
+        [void]$panel.Children.Add((New-Card "Создание «$($t.Context)» · $sec с" $rows))
     }
     $last = $script:CamouLast
     if ($last) {
@@ -4717,21 +5084,45 @@ function Update-ProxyAccountList([string]$Select) {
     Show-ProxyPanel
 }
 
+# Вкладки раздела «Прокси» по режиму панели: отметка, счётчики, список учётных
+# записей слева — только во вкладке «Учётные записи».
+function Update-ProxyTabs {
+    $ui = $script:Ui
+    $tab = switch ($script:ProxyMode) { 'tunnels' { 'tunnels' } { $_ -in 'providers', 'pform' } { 'providers' } 'journal' { 'journal' } default { 'accounts' } }
+    $script:ProxyTabSync = $true
+    try {
+        $ui.ProxyTabTunnels.IsChecked = $tab -eq 'tunnels'
+        $ui.ProxyTabAccounts.IsChecked = $tab -eq 'accounts'
+        $ui.ProxyTabProviders.IsChecked = $tab -eq 'providers'
+        $ui.ProxyTabJournal.IsChecked = $tab -eq 'journal'
+    } finally { $script:ProxyTabSync = $false }
+    $tn = @((Read-Tunnels).Tunnels.Keys).Count
+    $ac = @((Read-ProxyAccounts).Accounts.Keys).Count
+    $ui.ProxyTabTunnelsText.Text = if ($tn) { "Туннели · $tn" } else { 'Туннели' }
+    $ui.ProxyTabAccountsText.Text = if ($ac) { "Учётные записи · $ac" } else { 'Учётные записи' }
+    $left = $tab -eq 'accounts'
+    $ui.ProxyLeft.Visibility = if ($left) { 'Visible' } else { 'Collapsed' }
+    $ui.ProxyLeftCol.Width = if ($left) { New-Object System.Windows.GridLength 300 } else { New-Object System.Windows.GridLength 0 }
+}
+
 function Show-ProxyPanel {
     $panel = $script:Ui.ProxyPanel
     $panel.Children.Clear()
     $script:PxBatchStatus = $null
+    Update-ProxyTabs
     if ($script:ProxyMode -eq 'form') { [void]$panel.Children.Add((New-ProxyFormCard)); return }
     if ($script:ProxyMode -eq 'providers') { foreach ($c in @(New-ProxyProvidersView)) { [void]$panel.Children.Add($c) }; return }
     if ($script:ProxyMode -eq 'pform') { foreach ($c in @(New-ProxyProviderForm)) { [void]$panel.Children.Add($c) }; return }
     if ($script:ProxyMode -eq 'tunnels') { foreach ($c in @(New-ProxyTunnelsView)) { [void]$panel.Children.Add($c) }; return }
+    if ($script:ProxyMode -eq 'journal') { foreach ($c in @(New-IpJournalView)) { [void]$panel.Children.Add($c) }; return }
     $all = Read-ProxyAccounts
     foreach ($e in $all.Errors) { [void]$panel.Children.Add((New-Card 'Файл учёток' @(New-Text $e 'ErrBrush' 12.5) 'err')) }
     $item = $script:Ui.ProxyAccList.SelectedItem
     if (-not $item) {
         $rows = @(
             'Учётных записей пока нет. «Добавить учётную запись» внизу слева: поставщик, логин, пароль и протокол из личного кабинета; остальные параметры лаунчер берёт из описания поставщика.'
-            'Шлюз, порт, синтаксис параметров в логине и срок липкого сеанса берутся у поставщика (DataImpulse проверен, NodeMaven — нет). Другой поставщик — «Поставщики…» → «Вставить строку из кабинета».'
+            'Шлюз, порт, синтаксис параметров в логине и срок липкого сеанса берутся у поставщика (DataImpulse проверен, NodeMaven — нет). Другой поставщик — вкладка «Поставщики» → «Вставить строку из кабинета».'
+            'Учётные записи нужны для ротируемых прокси: пакет личностей, строки для программ. Прокси из ссылок VPN-сервиса — вкладка «Туннели».'
         )
         [void]$panel.Children.Add((New-Card 'Прокси' $rows))
         return
@@ -4992,11 +5383,12 @@ function New-ProxyTunnelsView {
     $out += $intro
     $bar = New-Object System.Windows.Controls.WrapPanel
     $bar.Margin = '0,0,0,12'
-    $back = New-Button 'К учётным записям' ([string][char]0xE72B) { $script:ProxyMode = 'view'; Show-ProxyPanel } $null 'BtnGhost'
-    $back.Margin = '0,0,8,6'
-    [void]$bar.Children.Add($back)
     $all = Read-Tunnels
     if ($all.Tunnels.Count) {
+        $log = New-Button 'Журнал IP туннелей' ([string][char]0xE81C) { Open-IpJournal '' '*' } $null 'BtnGhost'
+        $log.Margin = '0,0,8,6'
+        $log.ToolTip = 'Адреса выхода туннелей по датам: проверки и запуски личностей на туннелях'
+        [void]$bar.Children.Add($log)
         $checkAll = New-Button 'Проверить все' ([string][char]0xE9D9) { Start-TunnelCheckUi '' } $null
         $checkAll.Margin = '0,0,8,6'
         $checkAll.IsEnabled = -not (Test-TaskRunning 'tunnel-check')
@@ -5128,6 +5520,8 @@ function New-TunnelCard($t, $Users) {
     if ($t.Subscription) { $rows += @{ K = 'Подписка'; V = $t.Subscription } }
     if ($t.Missing) { $rows += New-Text 'В подписке этого сервера больше нет: туннель оставлен, потому что на нём есть личности. Смените им прокси.' 'WarnBrush' 12.5; $tone = 'warn' }
     $rows += @{ K = 'Личности'; V = $(if ($users.Count) { "$($users.Count): $(Format-IdentityNameList $users)" } else { 'пока ни одной' }) }
+    $lastIp = @(Get-IpLog '' $t.Name 0 20 | Where-Object { $_.ok -and $_.ip }) | Select-Object -First 1
+    if ($lastIp) { $rows += @{ K = 'Последний IP'; V = ('{0}{1}{2} · {3}' -f $lastIp.ip, $(if ($lastIp.asn) { " AS$($lastIp.asn)" }), $(if ($lastIp.city) { " · $($lastIp.city)" }), ([string]$lastIp.t).Substring(0, 16)) } }
     if ($users.Count -gt 1) { $rows += New-Text 'У личностей на одном туннеле один IP выхода: сайты могут связать их между собой.' 'WarnBrush' 12.5; if (-not $tone) { $tone = 'warn' } }
     foreach ($e in $t.Errors) { $rows += New-Text "! $e" 'ErrBrush' 12.5; $tone = 'err' }
     $running = (Test-TaskRunning "tunnel:$($t.Name)") -or (Test-TaskRunning 'tunnel-check')
@@ -5153,6 +5547,10 @@ function New-TunnelCard($t, $Users) {
     $ren = New-Button 'Переименовать…' ([string][char]0xE8AC) { param($n) Rename-TunnelUi $n } $t.Name
     $ren.Margin = '0,0,8,6'
     [void]$bar.Children.Add($ren)
+    $log = New-Button 'Журнал IP' ([string][char]0xE81C) { param($n) Open-IpJournal '' $n } $t.Name 'BtnGhost'
+    $log.Margin = '0,0,8,6'
+    $log.ToolTip = 'Адреса выхода этого туннеля по датам'
+    [void]$bar.Children.Add($log)
     $del = New-Button 'Удалить' ([string][char]0xE74D) { param($n) Remove-TunnelUi $n } $t.Name 'BtnGhost'
     $del.Margin = '0,0,8,6'
     [void]$bar.Children.Add($del)
@@ -5305,6 +5703,146 @@ function Open-ProxyProviders {
     Show-ProxyPanel
 }
 
+# ---- журнал IP ----
+#
+# identities\.proxy-journal.log: подбор IP учётной записи, проверки постоянного прокси
+# и туннелей, запуски браузера. Фильтр: личность или туннель ('*' — все туннели), период.
+
+$script:IpLogFilter = @{ Subject = ''; Days = 30; OnlyOk = $false }
+
+function Open-IpJournal([string]$Name, [string]$Tunnel) {
+    $script:IpLogFilter.Subject = if ($Name) { "id:$Name" } elseif ($Tunnel) { "tn:$Tunnel" } else { $script:IpLogFilter.Subject }
+    $script:ProxyMode = 'journal'
+    if ($script:Ui.NavProxy.IsChecked) { Show-ProxyPanel } else { $script:Ui.NavProxy.IsChecked = $true }
+}
+
+function Get-IpLogSubjectKey($e) { if ($e.name) { "id:$($e.name)" } elseif ($e.tunnel) { "tn:$($e.tunnel)" } else { '' } }
+
+function New-IpJournalView {
+    $out = @()
+    $f = $script:IpLogFilter
+    $head = New-Text 'Журнал IP' 'TextBrush' 20 -Bold
+    $head.Margin = '0,0,0,6'
+    $out += $head
+    $intro = New-Text ('Адрес выхода, провайдер и город на момент подключения: подбор IP учётной записи, «Проверить прокси», проверка туннеля и каждый запуск браузера ' +
+        'с постоянным прокси или туннелем. Город — по ip-api (если включена онлайн-проверка), провайдер — по базе DB-IP. Смена адреса у той же личности или туннеля отмечена точкой.') 'DimBrush' 12.5
+    $intro.Margin = '0,0,0,10'
+    $out += $intro
+
+    $all = @(Read-ProxyJournal 0)
+    $subjects = [ordered]@{}
+    foreach ($e in $all) { $k = Get-IpLogSubjectKey $e; if ($k -and -not $subjects.Contains($k)) { $subjects[$k] = $true } }
+    $items = @(@{ Text = 'Все личности и туннели'; Tag = '' }, @{ Text = 'Все туннели'; Tag = 'tn:*' })
+    foreach ($k in @($subjects.Keys | Sort-Object)) { $items += @{ Text = $(if ($k -like 'id:*') { "личность $($k.Substring(3))" } else { "туннель $($k.Substring(3))" }); Tag = $k } }
+    if ($f.Subject -and -not $subjects.Contains($f.Subject) -and $f.Subject -ne 'tn:*') {
+        $items += @{ Text = $(if ($f.Subject -like 'id:*') { "личность $($f.Subject.Substring(3))" } else { "туннель $($f.Subject.Substring(3))" }); Tag = $f.Subject }
+    }
+    $who = New-PxCombo $items $f.Subject 280
+    $who.Add_SelectionChanged({ $script:IpLogFilter.Subject = [string](Get-ComboTag $this); Invoke-Safe { Show-ProxyPanel } })
+    $period = New-PxCombo @(@{ Text = '7 дней'; Tag = '7' }, @{ Text = '30 дней'; Tag = '30' }, @{ Text = '90 дней'; Tag = '90' }, @{ Text = 'всё время'; Tag = '0' }) ([string]$f.Days) 120
+    $period.Add_SelectionChanged({ $script:IpLogFilter.Days = [int](Get-ComboTag $this); Invoke-Safe { Show-ProxyPanel } })
+    $okOnly = New-Object System.Windows.Controls.CheckBox
+    $okOnly.Content = New-Text 'только удачные' 'TextBrush' 13
+    $okOnly.IsChecked = $f.OnlyOk
+    $okOnly.VerticalAlignment = 'Bottom'; $okOnly.Margin = '0,0,12,8'
+    $okOnly.Add_Click({ $script:IpLogFilter.OnlyOk = [bool]$this.IsChecked; Invoke-Safe { Show-ProxyPanel } })
+    $row = New-PxRow @(@('Чей журнал', $who), @('Период', $period))
+    [void]$row.Children.Add($okOnly)
+    $file = New-Button 'Файл журнала' ([string][char]0xE8A5) { if (Test-Path -LiteralPath $ProxyJournalPath) { Start-Process notepad.exe -ArgumentList ('"' + $ProxyJournalPath + '"') } } $null 'BtnGhost'
+    $file.VerticalAlignment = 'Bottom'; $file.Margin = '0,0,0,2'
+    $file.ToolTip = $ProxyJournalPath
+    [void]$row.Children.Add($file)
+    $out += $row
+
+    # Отбор и отметка смены адреса (по каждой личности или туннелю — от старых к новым).
+    $cutoff = if ($f.Days -gt 0) { (Get-Date).AddDays(-$f.Days).ToString('yyyy-MM-dd HH:mm:ss') } else { '' }
+    $last = @{}
+    $rows = New-Object System.Collections.ArrayList
+    foreach ($e in $all) {
+        $key = Get-IpLogSubjectKey $e
+        $changed = $false
+        if ($e.ok -and $e.ip) {
+            if ($last.Contains($key) -and $last[$key] -ne $e.ip) { $changed = $true }
+            $last[$key] = $e.ip
+        }
+        if ($cutoff -and [string]$e.t -lt $cutoff) { continue }
+        if ($f.Subject -eq 'tn:*') { if (-not $e.tunnel) { continue } }
+        elseif ($f.Subject -like 'tn:*') { if ($e.tunnel -ne $f.Subject.Substring(3)) { continue } }
+        elseif ($f.Subject -like 'id:*') { if ($e.name -ne $f.Subject.Substring(3)) { continue } }
+        if ($f.OnlyOk -and -not $e.ok) { continue }
+        [void]$rows.Add([pscustomobject]@{ E = $e; Changed = $changed })
+    }
+    $rows.Reverse()
+
+    # Сводка: адреса, провайдеры, города за период.
+    $ok = @($rows | Where-Object { $_.E.ok -and $_.E.ip })
+    if ($ok.Count) {
+        $ips = @($ok | ForEach-Object { $_.E.ip } | Select-Object -Unique)
+        $asns = @($ok | Where-Object { $_.E.asn } | ForEach-Object { "AS$($_.E.asn)" } | Select-Object -Unique)
+        $cities = @($ok | Where-Object { $_.E.city } | ForEach-Object { $_.E.city } | Select-Object -Unique)
+        $changes = @($rows | Where-Object { $_.Changed }).Count
+        $sum = @()
+        $sum += @{ K = 'Подключений'; V = "$($rows.Count), удачных $($ok.Count)" }
+        $sum += @{ K = 'Разных IP'; V = "$($ips.Count)$(if ($changes) { ", смен адреса $changes" })" }
+        $sum += @{ K = 'Провайдеры'; V = $(if ($asns.Count) { ($asns | Select-Object -First 6) -join ', ' } else { 'не определены' }) }
+        if ($cities.Count) { $sum += @{ K = 'Города'; V = (($cities | Select-Object -First 8) -join ', ') } }
+        $out += New-Card 'За период' $sum
+    }
+    if (-not $rows.Count) {
+        $out += New-Card 'Записей нет' @('За этот период записей нет. Журнал пополняется при проверке прокси и туннелей, подборе IP учётной записи и запуске браузера с прокси.')
+        return $out
+    }
+
+    # Таблица: дата, IP, провайдер, место, чей адрес.
+    $table = New-Object System.Windows.Controls.StackPanel
+    $widths = @(118, 14, 132, 230, 0, 200)
+    $newRow = {
+        param($cells, [string]$brush, [bool]$mono, [string]$tip)
+        $g = New-Object System.Windows.Controls.Grid
+        $g.Margin = '0,1,0,2'
+        foreach ($w in $widths) {
+            $c = New-Object System.Windows.Controls.ColumnDefinition
+            $c.Width = if ($w) { New-Object System.Windows.GridLength $w } else { New-Object System.Windows.GridLength(1, 'Star') }
+            [void]$g.ColumnDefinitions.Add($c)
+        }
+        for ($i = 0; $i -lt $cells.Count; $i++) {
+            $cell = $cells[$i]
+            if ($cell -is [System.Windows.UIElement]) { $t = $cell }
+            else {
+                $t = New-Text ([string]$cell) $brush 12.5 -Mono:($mono -and $i -in 0, 2)
+                $t.TextWrapping = 'NoWrap'
+                $t.TextTrimming = 'CharacterEllipsis'
+                $t.ToolTip = [string]$cell
+            }
+            $t.Margin = '0,0,8,0'
+            [System.Windows.Controls.Grid]::SetColumn($t, $i)
+            [void]$g.Children.Add($t)
+        }
+        if ($tip) { $g.ToolTip = $tip }
+        return $g
+    }
+    [void]$table.Children.Add((& $newRow @('Дата', '', 'IP', 'Провайдер', 'Место', 'Чей адрес') 'MutedBrush' $false ''))
+    foreach ($r in @($rows | Select-Object -First 300)) {
+        $e = $r.E
+        $when = $(try { ([datetime]::ParseExact([string]$e.t, 'yyyy-MM-dd HH:mm:ss', $null)).ToString('dd.MM.yy HH:mm') } catch { [string]$e.t })
+        $dot = New-Text $(if ($r.Changed) { '●' } else { '' }) 'AccentBrush' 11
+        $dot.ToolTip = 'адрес сменился по сравнению с прошлым подключением'
+        $src = switch ($e.src) { 'launch' { 'запуск' } 'check' { 'проверка' } 'tunnel' { 'проверка туннеля' } default { $(if ($e.account) { 'подбор IP' } else { '' }) } }
+        $whoText = (Format-IpLogSubject $e) + $(if ($src) { " · $src" })
+        if ($e.ok) {
+            $prov = if ($e.asn) { "AS$($e.asn) $($e.org)" } else { '—' }
+            $place = (@($e.city, $e.region, $e.cc) | Where-Object { $_ } | Select-Object -Unique) -join ', '
+            [void]$table.Children.Add((& $newRow @($when, $dot, [string]$e.ip, $prov, $(if ($place) { $place } else { '—' }), $whoText) 'TextBrush' $true ''))
+        } else {
+            $why = [string]$e.why
+            [void]$table.Children.Add((& $newRow @($when, $dot, $(if ($e.ip) { [string]$e.ip } else { '—' }), "не подошёл: $why", '', $whoText) 'DimBrush' $true $why))
+        }
+    }
+    if ($rows.Count -gt 300) { [void]$table.Children.Add((New-Text "Показаны последние 300 из $($rows.Count): остальные — в файле журнала." 'DimBrush' 12)) }
+    $out += New-Card "Подключения · $($rows.Count)" @($table)
+    return $out
+}
+
 function Get-ProxyProviderSourceText($p) {
     switch ($p.Source) { 'builtin' { 'готовый' } 'override' { 'готовый, поправлен у вас' } default { 'свой' } }
 }
@@ -5327,9 +5865,6 @@ function New-ProxyProvidersView {
     $new = New-Button 'Новый поставщик…' ([string][char]0xE710) { Open-ProxyProviderForm } $null
     $new.Margin = '0,0,8,6'
     [void]$bar.Children.Add($new)
-    $back = New-Button 'К учётным записям' ([string][char]0xE72B) { $script:ProxyMode = 'view'; Show-ProxyPanel } $null 'BtnGhost'
-    $back.Margin = '0,0,8,6'
-    [void]$bar.Children.Add($back)
     $out += $bar
     $all = Read-ProxyProviders
     foreach ($e in $all.Errors) { $out += New-Card 'Файл поставщиков' @(New-Text $e 'ErrBrush' 12.5) 'err' }
@@ -5730,7 +6265,12 @@ function New-ProxyBatchCard($a) {
     $b.Country = New-PxCountry $last.Country
     $b.Count = New-PxField $last.Count 'Field' 60
     $b.Prefix = New-PxField $(if ($last.Prefix) { $last.Prefix } else { $last.Country.ToLowerInvariant() }) 'Field' 150
-    $b.Prefix.ToolTip = 'id-test → id-test-1, id-test-2, … (номера — после уже занятых)'
+    $b.Prefix.ToolTip = 'id-test → id-test-1, id-test-2, … (номера — после уже занятых). Пока префикс не изменён вручную, он следует за страной'
+    # Префикс по стране: меняется вместе со страной, пока его не правили вручную.
+    $b.PrefixAuto = if (-not $last.Prefix) { $b.Prefix.Text } else { $null }
+    $b.Country.AddHandler([System.Windows.Controls.Primitives.TextBoxBase]::TextChangedEvent,
+        [System.Windows.Controls.TextChangedEventHandler]{ Invoke-Safe { Update-PxBatchPrefix } })
+    $b.Country.Add_SelectionChanged({ Invoke-Safe { Update-PxBatchPrefix } })
     $folders = @(Get-FolderNames)
     $b.Folder = New-Object System.Windows.Controls.ComboBox
     $b.Folder.IsEditable = $true
@@ -5798,6 +6338,17 @@ function New-ProxyBatchCard($a) {
     return New-Card 'Пакет личностей' $rows
 }
 
+function Update-PxBatchPrefix {
+    $b = $script:PxB
+    if (-not $b.Prefix) { return }
+    $c = Get-PxCountry $b.Country
+    if ($c -notmatch '^[A-Za-z]{2}$') { return }
+    $text = $b.Prefix.Text.Trim()
+    if ($text -and $b.Prefix.Text -cne $b.PrefixAuto) { return }
+    $b.PrefixAuto = $c.ToLowerInvariant()
+    $b.Prefix.Text = $b.PrefixAuto
+}
+
 function New-ProxyBatchReport($Res) {
     $out = @()
     $r = $Res.Result
@@ -5842,7 +6393,9 @@ function Start-ProxyBatch {
         foreach ($k in 'State', 'City', 'Asn') { $v = $b[$k].Text.Trim(); if ($v) { $values[$k.ToLowerInvariant()] = $v } }
         if (-not $values.Count) { $b.Error.Text = 'вручную: задайте регион, город или ASN (или выберите «Авто»)'; return }
     }
-    $script:ProxyBatchLast = @{ Country = $country.ToUpperInvariant(); Auto = [bool]$b.Auto.IsChecked; Count = [string]$count; Prefix = $prefix; Folder = $folder
+    # Префикс по стране запоминается пустым: в следующий раз он снова следует за страной.
+    $script:ProxyBatchLast = @{ Country = $country.ToUpperInvariant(); Auto = [bool]$b.Auto.IsChecked; Count = [string]$count
+        Prefix = $(if ($b.Prefix.Text -ceq $b.PrefixAuto) { '' } else { $prefix }); Folder = $folder
         Os = (Get-ComboTag $b.Os); State = $b.State.Text.Trim(); City = $b.City.Text.Trim(); Asn = $b.Asn.Text.Trim() }
     $english = [bool]$b.English.IsChecked
     Set-LauncherSetting 'englishFirst' $english
@@ -6037,14 +6590,16 @@ try {
     [void]$ui.GenCountry.Items.Add('')
     foreach ($k in $PxCountries.Keys) { [void]$ui.GenCountry.Items.Add("$($PxCountries[$k]) ($k)") }
     $ui.GenCountry.AddHandler([System.Windows.Controls.Primitives.TextBoxBase]::TextChangedEvent,
-        [System.Windows.Controls.TextChangedEventHandler]{ if ($script:GenMode -eq 'camou') { Invoke-Safe { Update-GenCreateState } } })
+        [System.Windows.Controls.TextChangedEventHandler]{ if ($script:GenMode -eq 'camou') { Invoke-Safe { Update-GenNameFromCountry; Update-GenCreateState } } })
 
     # Движок.
     $ui.NavEngine.Add_Checked({ Invoke-Safe { Show-Page 'engine' } })
     $ui.NavProxy.Add_Checked({ Invoke-Safe { Show-Page 'proxy' } })
     $ui.BtnProxyAdd.Add_Click({ Invoke-Safe { Open-ProxyForm '' } })
-    $ui.BtnProxyProviders.Add_Click({ Invoke-Safe { Open-ProxyProviders } })
-    $ui.BtnProxyTunnels.Add_Click({ Invoke-Safe { Open-ProxyTunnels } })
+    $ui.ProxyTabTunnels.Add_Checked({ if (-not $script:ProxyTabSync) { Invoke-Safe { Open-ProxyTunnels } } })
+    $ui.ProxyTabAccounts.Add_Checked({ if (-not $script:ProxyTabSync) { Invoke-Safe { $script:ProxyMode = 'view'; Show-ProxyPanel } } })
+    $ui.ProxyTabProviders.Add_Checked({ if (-not $script:ProxyTabSync) { Invoke-Safe { Open-ProxyProviders } } })
+    $ui.ProxyTabJournal.Add_Checked({ if (-not $script:ProxyTabSync) { Invoke-Safe { Open-IpJournal '' '' } } })
     $ui.ProxyAccList.Add_SelectionChanged({
         if ($script:ProxyListLoading) { return }
         Invoke-Safe { $script:ProxyMode = 'view'; Show-ProxyPanel }
@@ -6213,6 +6768,8 @@ try {
     $ui.BtnNewFolder.Add_Click({ Invoke-Safe { [void](New-FolderUi @()) } })
     $ui.BtnFavorite.Add_Click({ Invoke-Safe { if ($script:Current) { Switch-Favorite $script:Current.Name } } })
     $ui.BtnMore.Add_Click({ Invoke-Safe { Show-ActionsMenu $script:Ui.BtnMore } })
+    $ui.BtnMark.Add_Click({ Invoke-Safe { Show-MarkMenu $script:Ui.BtnMark } })
+    $ui.BtnTasks.Add_Click({ Invoke-Safe { Open-TasksPanel } })
     $ui.BtnWarmup.Add_Click({ Invoke-Safe { Show-WarmupMenu $script:Ui.BtnWarmup } })
     $ui.OnlyFavorites.Add_Click({ Invoke-Safe { Update-List } })
 

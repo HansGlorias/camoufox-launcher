@@ -3515,6 +3515,7 @@ function Rename-Identity([string]$Name, [string]$NewName) {
     if ((Get-LastProfile) -ceq $Name) { Set-LastProfile $NewName }
     $resultsNote = ''
     try { [void](Rename-IdentityResults $Name $NewName $ResultsPath) } catch { $resultsNote = "; записи журнала результатов не перенесены: $($_.Exception.Message)" }
+    try { [void](Rename-IdentityTotp $Name $NewName $TotpPath) } catch { $resultsNote += "; записи 2FA не перенесены: $($_.Exception.Message)" }
     $shortcuts = 0
     foreach ($shortcut in @(Get-IdentityShortcuts $Name)) {
         $target = $shortcut.Path
@@ -3563,6 +3564,8 @@ function Remove-Identity([string]$Name) {
     Remove-Item -LiteralPath $path -Force
     # Записи журнала результатов остаются в общей сводке и вернутся при восстановлении.
     try { [void](Set-IdentityResultsDeleted $Name (Split-Path $trash -Leaf) $ResultsPath) } catch { }
+    # Записи 2FA тоже помечаются и возвращаются вместе с личностью.
+    try { [void](Set-IdentityTotpDeleted $Name (Split-Path $trash -Leaf) $TotpPath) } catch { }
 
     Set-Favorite $Name $false
     Set-IdentityFolder @($Name) ''
@@ -3636,6 +3639,7 @@ function Restore-Identity([string]$TrashDir, [string]$NewName) {
     if ($item.Folder) { try { Set-IdentityFolder @($name) $item.Folder } catch { } }
     if ($item.Favorite) { Set-Favorite $name $true }
     try { [void](Restore-IdentityResults (Split-Path $item.Dir -Leaf) $name $ResultsPath) } catch { }
+    try { [void](Restore-IdentityTotp (Split-Path $item.Dir -Leaf) $name $TotpPath) } catch { }
     Remove-Item -LiteralPath $item.Dir -Recurse -Force -ErrorAction SilentlyContinue
     return [pscustomobject]@{ Name = $name; ProfileRestored = $profileRestored; Folder = $item.Folder; Favorite = $item.Favorite }
 }
@@ -3657,3 +3661,7 @@ function Restore-Identity([string]$TrashDir, [string]$NewName) {
 . (Join-Path $PSScriptRoot 'tunnels.ps1')
 # Цветные метки личностей, кнопка и значок окна браузера в панели задач, адреса в открытый браузер.
 . (Join-Path $PSScriptRoot 'marks.ps1')
+# Сохранённые пароли браузера по личностям: просмотр и экспорт (xlsx, csv, json).
+. (Join-Path $PSScriptRoot 'passwords.ps1')
+# 2FA: коды TOTP по секретам, сохранённым для личности, QR для приложения, файл кодов на срок.
+. (Join-Path $PSScriptRoot 'totp.ps1')

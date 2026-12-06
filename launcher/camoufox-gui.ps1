@@ -87,6 +87,9 @@ $script:LastSaveOk     = $false
 $script:LeaveOk        = $false
 $script:Prompting      = $false   # идёт вопрос о несохранённой правке
 $script:Dlg            = $null    # открытый диалог (Show-Dialog, Show-PresetEditor)
+$script:PanelDlg       = $null    # открытый Show-PanelDialog (пароли, 2FA)
+$script:PwView         = $null    # окно паролей: строки, отбор, «Показать пароли»
+$script:TotpAdd        = $null    # диалог «Добавить 2FA»
 $script:GenOpening     = $false
 
 # ---- оформление -------------------------------------------------------
@@ -599,6 +602,8 @@ function Show-Overview($s) {
     $cards += New-SwitchesCard $s
     $cards += New-WarmupCard $s
     $cards += New-ResultsCard $s
+    $cards += New-PasswordsCard $s
+    $cards += New-TotpCard $s
 
     $system = @()
     if ($s.OS -eq 'хост') {
@@ -2167,6 +2172,500 @@ function Show-ResultDialog([string]$Name) {
     Show-Selected
 }
 
+# ---- пароли и 2FA -------------------------------------------------------
+
+# Модальное окно в стиле диалогов: заголовок, содержимое ($Content — элемент WPF),
+# кнопки справа (первая — основная, последняя — отмена). $OnClick { param($index) }
+# вызывается при нажатии; вернул $true — окно остаётся открытым. Итог — индекс кнопки
+# (-1 — закрыли). Состояние — в $script:PanelDlg (обработчики событий не видят
+# локальных переменных функции).
+function Show-PanelDialog([string]$Title, $Content, [string[]]$Buttons, [scriptblock]$OnClick, [int]$Width = 520, [switch]$Danger) {
+    $xaml = @'
+<Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        WindowStyle="None" AllowsTransparency="True" Background="Transparent" SizeToContent="Height"
+        WindowStartupLocation="CenterOwner" ShowInTaskbar="False" ResizeMode="NoResize"
+        FontFamily="Segoe UI" FontSize="13" UseLayoutRounding="True" TextOptions.TextFormattingMode="Display">
+  <Border x:Name="PFrame" Background="#1E2126" BorderBrush="#3A404A" BorderThickness="1" CornerRadius="10" Padding="22,18,22,18" Margin="14">
+    <Border.Effect><DropShadowEffect BlurRadius="20" ShadowDepth="0" Opacity="0.55"/></Border.Effect>
+    <StackPanel>
+      <TextBlock x:Name="PTitle" FontSize="16" FontWeight="SemiBold" Foreground="#E7E9EC" TextWrapping="Wrap"/>
+      <ContentControl x:Name="PBody" Margin="0,12,0,0" Focusable="False"/>
+      <StackPanel x:Name="PButtons" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,14,0,0"/>
+    </StackPanel>
+  </Border>
+</Window>
+'@
+    $dialog = [System.Windows.Markup.XamlReader]::Parse($xaml)
+    $dialog.Width = $Width + 28
+    foreach ($key in [System.Windows.Controls.Primitives.ScrollBar], [System.Windows.Controls.ComboBox], [System.Windows.Controls.ComboBoxItem],
+                     [System.Windows.Controls.CheckBox], [System.Windows.Controls.ToolTip], [System.Windows.SystemColors]::ControlBrushKey) {
+        try { $dialog.Resources[$key] = $script:Window.FindResource($key) } catch { }
+    }
+    $prev = $script:PanelDlg
+    $script:PanelDlg = @{ Window = $dialog; Choice = -1; OnClick = $OnClick; Prev = $prev }
+    $dialog.FindName('PTitle').Text = $Title
+    $dialog.FindName('PBody').Content = $Content
+    $dialog.FindName('PFrame').Add_MouseLeftButtonDown({ param($sender, $e) if ($e.OriginalSource -is [System.Windows.Controls.Border] -or $e.OriginalSource -is [System.Windows.Controls.StackPanel]) { try { $script:PanelDlg.Window.DragMove() } catch { } } })
+    $panel = $dialog.FindName('PButtons')
+    for ($i = 0; $i -lt $Buttons.Count; $i++) {
+        $button = New-Object System.Windows.Controls.Button
+        $button.Style = $script:Window.FindResource($(if ($i -eq 0 -and $Buttons.Count -gt 1) { 'BtnPrimary' } else { 'Btn' }))
+        if ($i -eq 0 -and $Danger) {
+            $button.Background = New-Object System.Windows.Media.SolidColorBrush ([System.Windows.Media.Color]::FromRgb(0xD9, 0x48, 0x4D))
+            $button.BorderBrush = $button.Background
+        }
+        $button.Content = $Buttons[$i]
+        $button.Margin = '8,0,0,0'
+        $button.MinWidth = 96
+        $button.Tag = $i
+        if ($i -eq $Buttons.Count - 1) { $button.IsCancel = $true }
+        $button.Add_Click({
+            $index = [int]$this.Tag
+            $dlg = $script:PanelDlg
+            $keep = $false
+            if ($dlg.OnClick -and $index -ne ($this.Parent.Children.Count - 1)) {
+                try { $keep = [bool](& $dlg.OnClick $index) }
+                catch { Write-GuiLog ('ERROR ' + $_.Exception.Message); Set-Status ('Ошибка: ' + $_.Exception.Message) 'err'; $keep = $true }
+            }
+            if ($keep) { return }
+            $dlg.Choice = $index
+            $dlg.Window.Close()
+        })
+        [void]$panel.Children.Add($button)
+    }
+    if ($script:Window.IsLoaded) { $dialog.Owner = $script:Window } else { $dialog.WindowStartupLocation = 'CenterScreen' }
+    [void]$dialog.ShowDialog()
+    $choice = $script:PanelDlg.Choice
+    $script:PanelDlg = $prev
+    return $choice
+}
+
+# $Done — сообщение в строке состояния после копирования.
+function Copy-ToClipboardUi([string]$Text, [string]$Done) {
+    if (-not $Text) { Set-Status 'Копировать нечего: значение пустое' 'warn'; return }
+    [System.Windows.Clipboard]::SetText($Text)
+    Set-Status $Done 'ok'
+}
+
+$PasswordsCardHosts = 8
+
+# Карточка «Пароли» в обзоре: сколько сохранено и на каких сайтах (без расшифровки),
+# кнопка — таблица с логинами и паролями.
+function New-PasswordsCard($s) {
+    $rows = @()
+    if (-not $s.BrowserDataDir) {
+        $rows += New-Text 'Пароли читаются только из собственного профиля личности.' 'DimBrush' 12.5
+        return New-Card 'Пароли' $rows
+    }
+    $info = Get-LoginsFileInfo $s.BrowserDataDir
+    if ($info.Error) { $rows += New-Text $info.Error 'ErrBrush' 12.5 }
+    elseif ($info.Count) {
+        $rows += @{ K = 'Сохранено'; V = [string]$info.Count }
+        $hosts = @($info.Hosts | Select-Object -First $PasswordsCardHosts)
+        $rows += @{ K = 'Сайты'; V = ($hosts -join ', ') + $(if ($info.Hosts.Count -gt $PasswordsCardHosts) { " и ещё $($info.Hosts.Count - $PasswordsCardHosts)" } else { '' }) }
+    } else {
+        $rows += New-Text 'Паролей нет. Браузер сохраняет пароль после входа на сайт, если подтвердить сохранение в запросе браузера; затем пароль подставляется по щелчку в поле входа.' 'DimBrush' 12.5
+    }
+    $show = New-Button 'Показать пароли…' ([string][char]0xE8D7) { param($n) Show-PasswordsWindow @($n) "личность «$n»" } $s.Name
+    $show.HorizontalAlignment = 'Left'
+    $show.Margin = '0,8,0,0'
+    $show.IsEnabled = [bool]$info.Count
+    $show.ToolTip = 'Логины и пароли этой личности, копирование и экспорт в Excel, CSV или JSON. Пароли всех личностей папки — правый клик по заголовку папки'
+    $rows += $show
+    return New-Card 'Пароли' $rows
+}
+
+# Окно паролей: личность, выбранные, папка или все. Пароли расшифровываются при
+# открытии (отдельным процессом, около секунды), в памяти окна — до закрытия.
+function Show-PasswordsWindow([string[]]$Names, [string]$ScopeText) {
+    $Names = @($Names | Where-Object { $_ })
+    if (-not $Names.Count) { Set-Status 'Личностей для просмотра паролей нет' 'warn'; return }
+    Set-Status "Расшифровка паролей ($ScopeText)…"
+    $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
+    try { $res = Get-IdentityLogins (Get-LoginTargets $Names) }
+    finally { $script:Window.Cursor = $null }
+    $multi = $Names.Count -gt 1
+    $script:PwView = @{ Rows = @($res.Rows); Names = $Names; Scope = $ScopeText; Multi = $multi; Show = $false; Filter = ''; Table = $null; Count = $null }
+
+    $body = New-Object System.Windows.Controls.StackPanel
+    foreach ($e in $res.Errors) { $t = New-Text $e 'ErrBrush' 12.5; $t.Margin = '0,0,0,6'; [void]$body.Children.Add($t) }
+    $bar = New-Object System.Windows.Controls.Grid
+    foreach ($w in @('*', 'Auto')) { $c = New-Object System.Windows.Controls.ColumnDefinition; $c.Width = $w; [void]$bar.ColumnDefinitions.Add($c) }
+    $filter = New-Object System.Windows.Controls.TextBox
+    $filter.Style = $script:Window.FindResource('Field')
+    $filter.ToolTip = 'Отбор по личности, папке, сайту или логину'
+    $filter.Add_TextChanged({ $script:PwView.Filter = $this.Text; Invoke-Safe { Update-PasswordsTable } })
+    [void]$bar.Children.Add($filter)
+    $showBox = New-Object System.Windows.Controls.CheckBox
+    $showBox.Content = New-Text 'Показать пароли' 'TextBrush' 13
+    $showBox.VerticalAlignment = 'Center'
+    $showBox.Margin = '14,0,0,0'
+    $showBox.Add_Click({ $script:PwView.Show = [bool]$this.IsChecked; Invoke-Safe { Update-PasswordsTable } })
+    [System.Windows.Controls.Grid]::SetColumn($showBox, 1)
+    [void]$bar.Children.Add($showBox)
+    $hint = New-Text 'Отбор по личности, папке, сайту или логину' 'MutedBrush' 11.5
+    $hint.Margin = '2,0,0,4'
+    [void]$body.Children.Add($hint)
+    [void]$body.Children.Add($bar)
+    $count = New-Text '' 'DimBrush' 12
+    $count.Margin = '0,8,0,6'
+    [void]$body.Children.Add($count)
+    $scroll = New-Object System.Windows.Controls.ScrollViewer
+    $scroll.VerticalScrollBarVisibility = 'Auto'
+    $scroll.MaxHeight = [Math]::Max(240, [System.Windows.SystemParameters]::WorkArea.Height - 330)
+    $table = New-Object System.Windows.Controls.StackPanel
+    $scroll.Content = $table
+    [void]$body.Children.Add($scroll)
+    $note = New-Text 'Щелчок по логину или паролю копирует его. Экспорт — всё, что показано в таблице; в Excel и JSON добавляются записи 2FA этих личностей (лист «2FA»). Файл экспорта содержит пароли открытым текстом.' 'MutedBrush' 11.5
+    $note.Margin = '0,10,0,0'
+    [void]$body.Children.Add($note)
+    $script:PwView.Table = $table
+    $script:PwView.Count = $count
+    Update-PasswordsTable
+    Set-Status ("Пароли ($ScopeText): $($res.Rows.Count)" + $(if ($res.Errors.Count) { ", ошибок: $($res.Errors.Count)" } else { '' })) $(if ($res.Errors.Count) { 'warn' } else { 'ok' })
+    $width = if ($multi) { 940 } else { 820 }
+    [void](Show-PanelDialog "Пароли: $ScopeText" $body @('Экспорт…', 'Закрыть') { param($i) Export-PasswordsUi; return $true } $width)
+    $script:PwView = $null
+}
+
+function Get-PasswordsFiltered {
+    $v = $script:PwView
+    $f = ([string]$v.Filter).Trim()
+    if (-not $f) { return @($v.Rows) }
+    return @($v.Rows | Where-Object { $_.Identity -like "*$f*" -or $_.Folder -like "*$f*" -or $_.Host -like "*$f*" -or $_.Url -like "*$f*" -or $_.Username -like "*$f*" })
+}
+
+function Update-PasswordsTable {
+    $v = $script:PwView
+    if (-not $v) { return }
+    $rows = @(Get-PasswordsFiltered)
+    $v.Count.Text = if ($rows.Count -eq $v.Rows.Count) { "Записей: $($rows.Count)" } else { "Показано $($rows.Count) из $($v.Rows.Count)" }
+    $table = $v.Table
+    $table.Children.Clear()
+    if (-not $v.Rows.Count) { [void]$table.Children.Add((New-Text 'Сохранённых паролей нет.' 'DimBrush' 12.5)); return }
+    $widths = if ($v.Multi) { @(150, 170, 0, 170, 112) } else { @(190, 0, 190, 112) }
+    $newRow = {
+        param($cells, [string]$brush)
+        $g = New-Object System.Windows.Controls.Grid
+        $g.Margin = '0,1,0,3'
+        foreach ($w in $widths) {
+            $c = New-Object System.Windows.Controls.ColumnDefinition
+            $c.Width = if ($w) { New-Object System.Windows.GridLength $w } else { New-Object System.Windows.GridLength(1, 'Star') }
+            [void]$g.ColumnDefinitions.Add($c)
+        }
+        for ($i = 0; $i -lt $cells.Count; $i++) {
+            $cell = $cells[$i]
+            if ($cell -is [System.Windows.UIElement]) { $t = $cell }
+            else { $t = New-Text ([string]$cell) $brush 12.5; $t.TextWrapping = 'NoWrap'; $t.TextTrimming = 'CharacterEllipsis'; $t.ToolTip = [string]$cell }
+            $t.Margin = '0,0,10,0'
+            [System.Windows.Controls.Grid]::SetColumn($t, $i)
+            [void]$g.Children.Add($t)
+        }
+        return $g
+    }
+    $head = if ($v.Multi) { @('Личность', 'Сайт', 'Логин', 'Пароль', 'Изменён') } else { @('Сайт', 'Логин', 'Пароль', 'Изменён') }
+    [void]$table.Children.Add((& $newRow $head 'MutedBrush'))
+    foreach ($r in @($rows | Select-Object -First 1000)) {
+        $login = New-Text $(if ($r.Username) { $r.Username } else { '(без логина)' }) $(if ($r.Username) { 'TextBrush' } else { 'MutedBrush' }) 12.5
+        $login.TextWrapping = 'NoWrap'; $login.TextTrimming = 'CharacterEllipsis'
+        $login.Cursor = [System.Windows.Input.Cursors]::Hand
+        $login.Tag = @{ Text = $r.Username; What = "Логин ($($r.Host)) скопирован в буфер обмена" }
+        $login.ToolTip = "$($r.Username)`nЩелчок — скопировать логин"
+        $login.Add_MouseLeftButtonUp({ $tag = $this.Tag; Invoke-Safe { Copy-ToClipboardUi $tag.Text $tag.What } })
+        $pw = New-Text $(if ($v.Show) { $r.Password } else { '•' * [Math]::Min(12, [Math]::Max(6, $r.Password.Length)) }) 'TextBrush' 12.5 -Mono:$v.Show
+        $pw.TextWrapping = 'NoWrap'; $pw.TextTrimming = 'CharacterEllipsis'
+        $pw.Cursor = [System.Windows.Input.Cursors]::Hand
+        $pw.Tag = @{ Text = $r.Password; What = "Пароль ($($r.Host)) скопирован в буфер обмена" }
+        $pw.ToolTip = 'Щелчок — скопировать пароль'
+        $pw.Add_MouseLeftButtonUp({ $tag = $this.Tag; Invoke-Safe { Copy-ToClipboardUi $tag.Text $tag.What } })
+        $site = $r.Host + $(if ($r.HttpRealm) { " ($($r.HttpRealm))" } else { '' })
+        $changed = if ($r.Changed) { $r.Changed.ToString('dd.MM.yy HH:mm') } else { '' }
+        $cells = if ($v.Multi) { @($r.Identity, $site, $login, $pw, $changed) } else { @($site, $login, $pw, $changed) }
+        $g = & $newRow $cells 'TextBrush'
+        $g.ToolTip = $r.Url + $(if ($r.Folder) { "`nпапка: $($r.Folder)" } else { '' }) + $(if ($r.LastUsed) { "`nпоследнее использование: $($r.LastUsed.ToString('dd.MM.yyyy HH:mm'))" } else { '' })
+        [void]$table.Children.Add($g)
+    }
+    if ($rows.Count -gt 1000) { [void]$table.Children.Add((New-Text "Показаны первые 1000 из $($rows.Count): уточните отбор или используйте экспорт." 'DimBrush' 12)) }
+}
+
+function Export-PasswordsUi {
+    $v = $script:PwView
+    $rows = @(Get-PasswordsFiltered)
+    $f = ([string]$v.Filter).Trim()
+    $totp = @()
+    try {
+        $tx = Get-TotpExportRows $v.Names
+        $totp = @($tx.Rows | Where-Object { -not $f -or $_.Identity -like "*$f*" -or $_.Folder -like "*$f*" -or $_.Site -like "*$f*" -or $_.Account -like "*$f*" })
+        foreach ($e in $tx.Errors) { Set-Status "2FA: $e" 'warn' }
+    } catch { Set-Status "2FA: $($_.Exception.Message)" 'warn' }
+    if (-not $rows.Count -and -not $totp.Count) { Set-Status 'Экспортировать нечего: в таблице нет паролей' 'warn'; return }
+    $dlg = New-Object Microsoft.Win32.SaveFileDialog
+    $dlg.Title = 'Экспорт паролей'
+    $dlg.Filter = @($LoginExportFormats.Values) -join '|'
+    $dlg.InitialDirectory = [Environment]::GetFolderPath('MyDocuments')
+    $safe = ($v.Scope -replace '[\\/:*?"<>|«»]', '').Trim()
+    $dlg.FileName = "Пароли - $safe - $((Get-Date).ToString('yyyy-MM-dd'))"
+    $dlg.OverwritePrompt = $true
+    if (-not $dlg.ShowDialog($script:PanelDlg.Window)) { return }
+    $path = $dlg.FileName
+    $isCsv = [IO.Path]::GetExtension($path) -ieq '.csv'
+    $n = Export-IdentityLogins $rows $path $(if ($isCsv) { $null } else { $totp })
+    $t = if ($totp.Count -and -not $isCsv) { ", записей 2FA: $($totp.Count)" } else { '' }
+    Set-Status "Экспортировано паролей: $n$t → $path. Файл содержит пароли открытым текстом: храните его в надёжном месте или удалите после использования" 'ok'
+    Start-Process explorer.exe -ArgumentList ('/select,"' + $path + '"')
+}
+
+# ---- 2FA ------------------------------------------------------------------
+
+$script:TotpLive = New-Object System.Collections.ArrayList   # строки карточки 2FA: Entry, Key, Code, Left
+$script:TotpTimer = $null
+
+# Карточка «2FA» в обзоре: текущие коды с обратным отсчётом, щелчок по коду копирует его.
+function New-TotpCard($s) {
+    $script:TotpLive.Clear()
+    $rows = @()
+    $entries = @()
+    $err = $null
+    try { $entries = @(Get-IdentityTotp $s.Name) } catch { $err = $_.Exception.Message }
+    if ($err) { $rows += New-Text $err 'ErrBrush' 12.5 }
+    foreach ($e in $entries) { $rows += New-TotpRow $e }
+    if (-not $err -and -not $entries.Count) {
+        $rows += New-Text ('Записей нет. Добавьте ключ 2FA: сайт показывает его при включении двухфакторной защиты через приложение-аутентификатор ' +
+            '(QR-код и строка «ввести ключ вручную»). Коды будут здесь, а QR для телефона и файл кодов для другого устройства — в меню записи.') 'DimBrush' 12.5
+    }
+    $add = New-Button 'Добавить 2FA…' ([string][char]0xE710) { param($n) Show-AddTotpDialog $n } $s.Name
+    $add.HorizontalAlignment = 'Left'
+    $add.Margin = '0,8,0,0'
+    $add.IsEnabled = -not $err
+    $add.ToolTip = 'Ключ из настроек 2FA сайта или ссылка otpauth:// из приложения-аутентификатора'
+    $rows += $add
+    if ($script:TotpLive.Count) { Start-TotpTimer }
+    return New-Card '2FA' $rows
+}
+
+function New-TotpRow($Entry) {
+    $g = New-Object System.Windows.Controls.Grid
+    $g.Margin = '0,0,0,8'
+    foreach ($w in @('*', 'Auto')) { $c = New-Object System.Windows.Controls.ColumnDefinition; $c.Width = $w; [void]$g.ColumnDefinitions.Add($c) }
+    $left = New-Object System.Windows.Controls.StackPanel
+    $title = New-Text (Format-TotpTitle $Entry) 'DimBrush' 12.5
+    [void]$left.Children.Add($title)
+    $line = New-Object System.Windows.Controls.StackPanel
+    $line.Orientation = 'Horizontal'
+    $code = New-Text '' 'TextBrush' 20 -Bold -Mono
+    $code.Cursor = [System.Windows.Input.Cursors]::Hand
+    $code.ToolTip = 'Щелчок — скопировать код'
+    $code.Tag = [string]$Entry['id']
+    $code.Add_MouseLeftButtonUp({ $id = $this.Tag; Invoke-Safe { Copy-TotpCodeUi $id } })
+    $sec = New-Text '' 'MutedBrush' 12
+    $sec.VerticalAlignment = 'Bottom'
+    $sec.Margin = '10,0,0,4'
+    [void]$line.Children.Add($code); [void]$line.Children.Add($sec)
+    [void]$left.Children.Add($line)
+    [void]$g.Children.Add($left)
+    $more = New-Button '' ([string][char]0xE712) { param($id) Show-TotpMenu $id } ([string]$Entry['id']) 'BtnGhost'
+    $more.VerticalAlignment = 'Center'
+    $more.ToolTip = 'QR для телефона, файл кодов на срок, удаление'
+    [System.Windows.Controls.Grid]::SetColumn($more, 1)
+    [void]$g.Children.Add($more)
+    $key = $null; $keyError = $null
+    try { $key = ConvertFrom-Base32 (Get-TotpSecret $Entry) } catch { $keyError = $_.Exception.Message }
+    if ($keyError) { $code.Text = 'нет кода'; $code.Foreground = Get-Brush 'ErrBrush'; $code.FontSize = 13; $sec.Text = $keyError; $sec.TextWrapping = 'Wrap'; return $g }
+    [void]$script:TotpLive.Add(@{ Entry = $Entry; Key = $key; Code = $code; Left = $sec })
+    Update-TotpLiveRow $script:TotpLive[$script:TotpLive.Count - 1]
+    return $g
+}
+
+function Update-TotpLiveRow($Item) {
+    $e = $Item.Entry
+    $period = [int]$e['period']; if ($period -le 0) { $period = 30 }
+    $digits = [int]$e['digits']; if ($digits -le 0) { $digits = 6 }
+    $unix = Get-UnixSeconds ([datetime]::UtcNow)
+    $code = Get-TotpCode $Item.Key -Digits $digits -Period $period -Algorithm ([string]$e['algorithm']) -Step ([long][Math]::Floor($unix / $period))
+    $rest = [int]($period - ($unix % $period))
+    $Item.Code.Text = Format-TotpCode $code
+    $Item.Left.Text = "ещё $rest с"
+    $Item.Left.Foreground = Get-Brush $(if ($rest -le 5) { 'WarnBrush' } else { 'MutedBrush' })
+}
+
+function Start-TotpTimer {
+    if (-not $script:TotpTimer) {
+        $script:TotpTimer = New-Object System.Windows.Threading.DispatcherTimer
+        $script:TotpTimer.Interval = [TimeSpan]::FromSeconds(1)
+        $script:TotpTimer.Add_Tick({
+            if (-not $script:TotpLive.Count) { $script:TotpTimer.Stop(); return }
+            foreach ($item in @($script:TotpLive)) { try { Update-TotpLiveRow $item } catch { } }
+        })
+    }
+    if (-not $script:TotpTimer.IsEnabled) { $script:TotpTimer.Start() }
+}
+
+function Copy-TotpCodeUi([string]$Id) {
+    $e = Get-TotpEntry $Id
+    $now = Get-TotpNow $e
+    if ($now.Error) { Set-Status $now.Error 'err'; return }
+    [System.Windows.Clipboard]::SetText($now.Code)
+    Set-Status ("Код 2FA {0} скопирован, действует ещё {1} с" -f (Format-TotpTitle $e), $now.Remaining) 'ok'
+}
+
+function Show-TotpMenu([string]$Id) {
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('MenuDark')
+    $items = @(
+        (New-MenuItem 'Копировать код' 0xE8C8 { param($i) Copy-TotpCodeUi $i } -Argument $Id)
+        (New-MenuItem 'QR для приложения на телефоне…' 0xED14 { param($i) Show-TotpQrDialog $i } -Argument $Id)
+        (New-MenuItem 'Файл кодов на срок…' 0xE8A5 { param($i) New-TotpCodesFileUi $i } -Argument $Id)
+        (New-MenuItem 'Копировать ссылку otpauth' 0xE71B { param($i) Copy-ToClipboardUi (Get-TotpUri (Get-TotpEntry $i)) 'Ссылка otpauth скопирована в буфер обмена; она содержит секрет 2FA' } -Argument $Id)
+        (New-MenuSeparator)
+        (New-MenuItem 'Удалить…' 0xE74D { param($i) Remove-TotpUi $i } -Danger -Argument $Id)
+    )
+    foreach ($it in $items) { [void]$menu.Items.Add($it) }
+    $menu.Placement = 'MousePoint'
+    $menu.IsOpen = $true
+}
+
+function Remove-TotpUi([string]$Id) {
+    $e = Get-TotpEntry $Id
+    $answer = Show-Dialog -Title "Удалить 2FA «$(Format-TotpTitle $e)»?" -Buttons @('Удалить', 'Отмена') -Danger `
+        -Message 'Секрет будет удалён из лаунчера. Если его нет в приложении-аутентификаторе на телефоне, вход на сайт с 2FA будет возможен только по резервным кодам сайта.'
+    if ($answer.Index -ne 0) { return }
+    Remove-IdentityTotp $Id
+    Set-Status "2FA удалена: $($e['identity']) · $(Format-TotpTitle $e)" 'ok'
+    Show-Selected
+}
+
+# Диалог «Добавить 2FA»: ключ или ссылка otpauth, сайт, учётная запись; код считается
+# сразу, чтобы сверить его с сайтом или приложением до сохранения.
+function Show-AddTotpDialog([string]$Name) {
+    $body = New-Object System.Windows.Controls.StackPanel
+    $label = { param($t) $x = New-Text $t 'DimBrush' 13; $x.Margin = '0,10,0,4'; $x }
+    $intro = New-Text ('Ключ показывает сайт при включении 2FA через приложение-аутентификатор: строка под QR-кодом или пункт «ввести ключ вручную». ' +
+        'Из приложения на телефоне подойдёт ссылка otpauth://totp/… (экспорт кодов открытым текстом). Чтобы коды были и в лаунчере, и на телефоне, отсканируйте тот же QR телефоном или откройте потом «QR для приложения на телефоне».') 'DimBrush' 12.5
+    [void]$body.Children.Add($intro)
+    [void]$body.Children.Add((& $label 'Ключ или ссылка otpauth'))
+    $secret = New-Object System.Windows.Controls.TextBox
+    $secret.Style = $script:Window.FindResource('Field')
+    $secret.FontFamily = 'Consolas'
+    [void]$body.Children.Add($secret)
+    [void]$body.Children.Add((& $label 'Сайт или сервис'))
+    $site = New-Object System.Windows.Controls.TextBox
+    $site.Style = $script:Window.FindResource('Field')
+    $site.MaxLength = $TotpSiteMax
+    [void]$body.Children.Add($site)
+    [void]$body.Children.Add((& $label 'Учётная запись (логин на сайте, необязательно)'))
+    $account = New-Object System.Windows.Controls.TextBox
+    $account.Style = $script:Window.FindResource('Field')
+    [void]$body.Children.Add($account)
+    $preview = New-Text '' 'DimBrush' 12.5
+    $preview.Margin = '0,12,0,0'
+    [void]$body.Children.Add($preview)
+    $script:TotpAdd = @{ Name = $Name; Secret = $secret; Site = $site; Account = $account; Preview = $preview; SiteAuto = $true; AccountAuto = $true; Filling = $false }
+    $site.Add_TextChanged({ if (-not $script:TotpAdd.Filling) { $script:TotpAdd.SiteAuto = -not $this.Text } })
+    $account.Add_TextChanged({ if (-not $script:TotpAdd.Filling) { $script:TotpAdd.AccountAuto = -not $this.Text } })
+    $secret.Add_TextChanged({ Invoke-Safe { Update-AddTotpPreview } })
+    # Сайт по умолчанию — из сохранённых паролей личности, если сайт один.
+    $s = @($script:Summaries | Where-Object { $_.Name -ceq $Name }) | Select-Object -First 1
+    if ($s -and $s.BrowserDataDir) {
+        $hosts = @((Get-LoginsFileInfo $s.BrowserDataDir).Hosts)
+        if ($hosts.Count -eq 1) { $script:TotpAdd.Filling = $true; $site.Text = $hosts[0]; $script:TotpAdd.Filling = $false }
+    }
+    $secret.Add_Loaded({ [void]$this.Focus() })
+    $choice = Show-PanelDialog "2FA для «$Name»" $body @('Добавить', 'Отмена') {
+        param($i)
+        $a = $script:TotpAdd
+        try { $entry = Add-IdentityTotp $a.Name $a.Secret.Text $a.Site.Text $a.Account.Text }
+        catch { $a.Preview.Text = $_.Exception.Message; $a.Preview.Foreground = Get-Brush 'ErrBrush'; return $true }
+        $a.Entry = $entry
+        return $false
+    } 560
+    $entry = $script:TotpAdd.Entry
+    $script:TotpAdd = $null
+    if ($choice -ne 0 -or -not $entry) { return }
+    Set-Status "2FA добавлена: $Name · $(Format-TotpTitle $entry). Сверьте код в карточке с сайтом или приложением" 'ok'
+    Show-Selected
+}
+
+function Update-AddTotpPreview {
+    $a = $script:TotpAdd
+    if (-not $a) { return }
+    $text = $a.Secret.Text
+    if (-not $text.Trim()) { $a.Preview.Text = ''; return }
+    try { $p = ConvertFrom-OtpAuthText $text }
+    catch { $a.Preview.Text = $_.Exception.Message; $a.Preview.Foreground = Get-Brush 'ErrBrush'; return }
+    $a.Filling = $true
+    try {
+        if ($a.SiteAuto -and $p.Issuer) { $a.Site.Text = $p.Issuer }
+        if ($a.AccountAuto -and $p.Account) { $a.Account.Text = $p.Account }
+    } finally { $a.Filling = $false }
+    $code = Get-TotpCode (ConvertFrom-Base32 $p.Secret) -Digits $p.Digits -Period $p.Period -Algorithm $p.Algorithm
+    $extra = if ($p.Digits -ne 6 -or $p.Period -ne 30 -or $p.Algorithm -ne 'SHA1') { " ($($p.Digits) цифр, $($p.Period) с, $($p.Algorithm))" } else { '' }
+    $a.Preview.Text = "Текущий код: $(Format-TotpCode $code)$extra — сверьте с сайтом или приложением"
+    $a.Preview.Foreground = Get-Brush 'OkBrush'
+}
+
+# QR для приложения-аутентификатора: модули — прямоугольники в DrawingImage, без сглаживания.
+function New-QrImage([string]$Text, [double]$Size = 260) {
+    $m = New-QrMatrix $Text
+    $n = $m.GetLength(0)
+    $group = New-Object System.Windows.Media.GeometryGroup
+    for ($y = 0; $y -lt $n; $y++) {
+        for ($x = 0; $x -lt $n; $x++) {
+            if ($m[$y, $x]) { [void]$group.Children.Add((New-Object System.Windows.Media.RectangleGeometry (New-Object System.Windows.Rect($x, $y, 1, 1)))) }
+        }
+    }
+    # Поле в 4 модуля: прозрачная рамка задаёт границы рисунка.
+    [void]$group.Children.Add((New-Object System.Windows.Media.RectangleGeometry (New-Object System.Windows.Rect(-4, -4, 0.001, 0.001))))
+    [void]$group.Children.Add((New-Object System.Windows.Media.RectangleGeometry (New-Object System.Windows.Rect(($n + 4), ($n + 4), 0.001, 0.001))))
+    $drawing = New-Object System.Windows.Media.GeometryDrawing ([System.Windows.Media.Brushes]::Black), $null, $group
+    $img = New-Object System.Windows.Controls.Image
+    $img.Source = New-Object System.Windows.Media.DrawingImage $drawing
+    $img.Width = $Size; $img.Height = $Size
+    [System.Windows.Media.RenderOptions]::SetEdgeMode($img, 'Aliased')
+    $frame = New-Object System.Windows.Controls.Border
+    $frame.Background = [System.Windows.Media.Brushes]::White
+    $frame.CornerRadius = 6
+    $frame.HorizontalAlignment = 'Center'
+    $frame.Child = $img
+    return $frame
+}
+
+function Show-TotpQrDialog([string]$Id) {
+    $e = Get-TotpEntry $Id
+    $uri = Get-TotpUri $e
+    $body = New-Object System.Windows.Controls.StackPanel
+    $t = New-Text 'Отсканируйте в приложении-аутентификаторе на телефоне (Ente Auth, Google Authenticator, Aegis и др.: добавить запись → сканировать QR-код). Коды в приложении и в лаунчере будут одинаковыми.' 'DimBrush' 12.5
+    $t.Margin = '0,0,0,12'
+    [void]$body.Children.Add($t)
+    [void]$body.Children.Add((New-QrImage $uri 280))
+    $w = New-Text 'QR содержит секрет 2FA: не показывайте его посторонним, не сохраняйте снимок экрана.' 'WarnBrush' 12
+    $w.Margin = '0,12,0,0'
+    [void]$body.Children.Add($w)
+    $script:TotpQrUri = $uri
+    [void](Show-PanelDialog "QR: $($e['identity']) · $(Format-TotpTitle $e)" $body @('Копировать ссылку', 'Закрыть') { param($i) Copy-ToClipboardUi $script:TotpQrUri 'Ссылка otpauth скопирована в буфер обмена; она содержит секрет 2FA'; return $true } 420)
+    $script:TotpQrUri = $null
+}
+
+# Файл кодов на срок: срок в часах, затем место сохранения.
+function New-TotpCodesFileUi([string]$Id) {
+    $e = Get-TotpEntry $Id
+    $answer = Show-Dialog -Title "Файл кодов: $(Format-TotpTitle $e)" -WithInput -InputText '24' -Buttons @('Далее', 'Отмена') `
+        -Message ("Файл HTML с кодами, вычисленными заранее на заданное число часов (1–$TotpCodesMaxHours). Его можно отправить на другое устройство и открыть в любом браузере: " +
+            'он показывает текущий код. Секрета 2FA в файле нет, после срока коды кончаются. Пока срок не истёк, файл даёт коды любому, у кого он есть.') `
+        -Validate { param($text) $h = 0; if (-not [int]::TryParse($text.Trim(), [ref]$h)) { return '' }; if ($h -lt 1 -or $h -gt $TotpCodesMaxHours) { return "Срок — от 1 до $TotpCodesMaxHours ч" }; return $null }
+    if ($answer.Index -ne 0) { return }
+    $hours = [int]$answer.Text.Trim()
+    $dlg = New-Object Microsoft.Win32.SaveFileDialog
+    $dlg.Title = 'Файл кодов 2FA'
+    $dlg.Filter = 'Страница HTML (*.html)|*.html'
+    $dlg.InitialDirectory = [Environment]::GetFolderPath('MyDocuments')
+    $dlg.FileName = ("Коды 2FA - $($e['identity']) - $(Format-TotpTitle $e)" -replace '[\\/:*?"<>|]', '_')
+    if (-not $dlg.ShowDialog($script:Window)) { return }
+    $until = New-TotpCodesFile $e $hours $dlg.FileName
+    Set-Status ("Файл кодов сохранён: {0}, действует до {1:dd.MM.yyyy HH:mm}" -f $dlg.FileName, $until) 'ok'
+    Start-Process explorer.exe -ArgumentList ('/select,"' + $dlg.FileName + '"')
+}
+
 function Show-ActionsMenu($Target, [switch]$AtMouse) {
     $s = $script:Current
     if (-not $s) { return }
@@ -2184,6 +2683,8 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
             (New-MenuItem 'Убрать из папки' 0xE8B7 { param($n) Set-FolderUi $n '' } -Enabled:([bool]$inFolders) -Argument $selected)
             (New-MenuItem 'Новая папка с ними…' 0xE8F4 { param($n) [void](New-FolderUi $n) } -Argument $selected)
             (New-MenuItem 'Перетащите выделенные на заголовок папки' 0xE7C2 { } -Enabled:$false)
+            (New-MenuSeparator)
+            (New-MenuItem 'Пароли выбранных…' 0xE8D7 { param($n) Show-PasswordsWindow $n "выбранные личности ($($n.Count))" } -Argument $selected)
         )
         foreach ($item in $items) { [void]$menu.Items.Add($item) }
         $menu.PlacementTarget = $Target
@@ -2221,6 +2722,8 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
     $items += New-MenuItem 'Новая папка…' 0xE8F4 { [void](New-FolderUi @()) } 'Ctrl+Shift+N'
     $items += @(
         (New-MenuSeparator)
+        (New-MenuItem 'Пароли…' 0xE8D7 { Show-PasswordsWindow @($script:Current.Name) "личность «$($script:Current.Name)»" } -Enabled:([bool]$dir))
+        (New-MenuItem 'Добавить 2FA…' 0xE72E { Show-AddTotpDialog $script:Current.Name })
         (New-MenuItem 'Папка профиля браузера' 0xE8B7 { Start-Process explorer.exe -ArgumentList ('"' + $script:Current.BrowserDataDir + '"') } -Enabled:([bool]($dir -and (Test-Path -LiteralPath $dir))))
         (New-MenuItem 'Показать файл личности' 0xE8A5 { Start-Process explorer.exe -ArgumentList ('/select,"' + (Get-IdentityPath $script:Current.Name) + '"') })
         $(
@@ -2433,6 +2936,7 @@ function Show-FolderMenu([string]$Folder, $Target) {
         $items += New-MenuSeparator
         $items += New-MenuItem 'Новая личность в папке…' 0xE710 { param($f) Open-Generator '' '' '' $f } -Argument $Folder
         $items += New-MenuItem 'Пакет личностей в папку…' 0xE8F4 { param($f) Open-ProxyBatch $f } -Argument $Folder
+        $items += New-MenuItem 'Пароли папки…' 0xE8D7 { param($f) Show-PasswordsWindow @(Get-ScopeIdentityNames '' $f) "папка «$f»" } -Enabled:([bool]$count) -Argument $Folder
         $items += New-MenuItem 'Переименовать папку…' 0xE8AC { param($f) Rename-FolderUi $f } -Argument $Folder
         $items += New-MenuItem 'Удалить папку…' 0xE74D { param($f) Remove-FolderUi $f } -Danger -Argument $Folder
         $items += New-MenuSeparator
@@ -2443,6 +2947,8 @@ function Show-FolderMenu([string]$Folder, $Target) {
         $items += New-MenuItem 'Развернуть все папки' 0xE70D { Set-AllFoldersCollapsedUi $false }
     }
     if (-not $Folder) { $items += New-MenuItem 'Новая личность…' 0xE710 { Open-Generator '' '' '' '' } 'Ctrl+N' }
+    $items += New-MenuSeparator
+    $items += New-MenuItem 'Пароли всех личностей…' 0xE8D7 { Show-PasswordsWindow @(Get-ScopeIdentityNames '' $null) 'все личности' } -Enabled:([bool]$script:Summaries.Count)
     foreach ($item in $items) { [void]$menu.Items.Add($item) }
     $menu.PlacementTarget = $Target
     $menu.Placement = 'MousePoint'

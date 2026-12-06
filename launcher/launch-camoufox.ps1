@@ -84,6 +84,21 @@
                           условия: машина, IP прокси, возраст профиля, прогрев, uBlock, видеокарта
       -Results [-Profile x] [-Service y]  журнал результатов (identities\.results) и сводка по
                           сервисам: попытки, регистрации, телефон, отказы, живые через 7 дней
+      -Passwords [-Profile x | -Folder y] [-ShowPasswords]  сохранённые в браузере пароли личности,
+                          папки или всех личностей (пароли скрыты без -ShowPasswords)
+      -Passwords ... -Export файл.xlsx|.csv|.json  экспорт паролей; в xlsx и json — и записи 2FA этих
+                          личностей с секретами. Файл содержит пароли открытым текстом
+      2FA — коды TOTP по секретам, сохранённым для личности (identities\.2fa, секреты зашифрованы
+      для этого пользователя Windows):
+      -Totp [-Profile x] [-Service y]  записи 2FA и текущие коды
+      -AddTotp "otpauth://totp/...|КЛЮЧ" -Profile x [-Service сайт] [-Account логин]  добавить 2FA:
+                          ссылка из приложения-аутентификатора или ключ из настроек 2FA сайта
+      -RemoveTotp <id>    удалить запись 2FA
+      -TotpQr <id> [-Out файл.png]  QR для приложения-аутентификатора на телефоне (в консоли или PNG)
+      -TotpCodes <id> [-Hours 24] [-Out файл.html]  файл с кодами на срок (1–168 ч) для другого
+                          устройства: секрета в нём нет, после срока коды кончаются
+      -TotpExport файл.txt [-Profile x | -Folder y]  ссылки otpauth по строке — импорт в Ente Auth,
+                          Aegis и др.; файл содержит секреты открытым текстом
       Туннели — локальные прокси поверх ссылок VPN-сервисов (presets\tunnels.json, ядро sing-box:
       install-runtime.cmd -SingBox). Личности задаётся -Proxy tunnel:имя (в окне — так же):
       -Tunnels            туннели, их порты 127.0.0.1:N и состояние ядра
@@ -197,6 +212,18 @@ param(
     [string]$Service,
     [string]$Note,
     [switch]$Results,
+    [switch]$Passwords,
+    [switch]$ShowPasswords,
+    [string]$Export,
+    [switch]$Totp,
+    [string]$AddTotp,
+    [string]$Account,
+    [string]$RemoveTotp,
+    [string]$TotpQr,
+    [string]$TotpCodes,
+    [int]$Hours = 24,
+    [string]$Out,
+    [string]$TotpExport,
     [AllowEmptyString()][string]$Mark,
     [switch]$IpLog,
     [int]$Days = 0,
@@ -737,6 +764,12 @@ function Show-ProfileInfo([string]$Path) {
     $res = Get-IdentityResultsState $s
     Write-Host ('Результаты: ' + $res.Text) -ForegroundColor $(if ($res.Error) { 'Red' } else { 'Gray' })
     foreach ($r in $res.Reminders) { Write-Host ('  ' + (Format-ResultReminder $r)) -ForegroundColor $(if ($r.IsDue) { 'Yellow' } else { 'DarkGray' }) }
+    if ($s.BrowserDataDir) {
+        $li = Get-LoginsFileInfo $s.BrowserDataDir
+        Write-Host ('Пароли   : ' + $(if ($li.Error) { $li.Error } elseif ($li.Count) { "$($li.Count): $($li.Hosts -join ', ') (-Passwords -Profile $($s.Name))" } else { 'не сохранены' }))
+    }
+    try { $tf = @(Get-IdentityTotp $s.Name) } catch { $tf = @() }
+    if ($tf.Count) { Write-Host ('2FA      : ' + (@($tf | ForEach-Object { "$(Format-TotpTitle $_) (id $($_['id']))" }) -join ', ') + ' (коды: -Totp)') }
 
     $renderer = [string]$s.Config['webGl:renderer']
     $vendor   = [string]$s.Config['webGl:vendor']
@@ -839,8 +872,14 @@ if ($ApplyProxy -and !$CheckProxy) { Fail 'используйте -ApplyProxy т
 if (($Proxy -or $Country -or $Locale) -and !$New -and !$ProxyLines) { Fail '-Proxy, -Country и -Locale — только для -New' }
 if ($EnglishFirst -and !$New) { Fail '-EnglishFirst — только для -New' }
 # -Profile x -Folder y без других режимов — переложить личность в папку.
-$folderMove = $PSBoundParameters.ContainsKey('Folder') -and $Profile -and !$New -and !$List -and !$Generate
-if ($PSBoundParameters.ContainsKey('Folder') -and !$New -and !$List -and !$Generate -and !$folderMove) { Fail '-Folder — с -New, -Generate, -List или с -Profile (переложить личность в папку)' }
+$folderScoped = $Passwords -or $TotpExport
+$folderMove = $PSBoundParameters.ContainsKey('Folder') -and $Profile -and !$New -and !$List -and !$Generate -and !$folderScoped
+if ($PSBoundParameters.ContainsKey('Folder') -and !$New -and !$List -and !$Generate -and !$folderMove -and !$folderScoped) { Fail '-Folder — с -New, -Generate, -List, -Passwords, -TotpExport или с -Profile (переложить личность в папку)' }
+if ($folderScoped -and $Profile -and $PSBoundParameters.ContainsKey('Folder')) { Fail '-Profile и -Folder — по одному: личность или папка' }
+if (($ShowPasswords -or $Export) -and !$Passwords) { Fail '-ShowPasswords и -Export — только с -Passwords' }
+if ($Account -and !$AddTotp) { Fail '-Account — только с -AddTotp' }
+if (($PSBoundParameters.ContainsKey('Hours')) -and !$TotpCodes) { Fail '-Hours — только с -TotpCodes' }
+if ($Out -and !$TotpQr -and !$TotpCodes) { Fail '-Out — только с -TotpQr и -TotpCodes' }
 if ($NewFolder -and $RemoveFolder) { Fail '-NewFolder и -RemoveFolder — по одному' }
 if ($Count -and !$New -and !$ProxyLines) { Fail '-Count — только с -New (пакет) и -ProxyLines' }
 if ($NoBrowserCheck -and !$New) { Fail '-NoBrowserCheck — только с -New' }
@@ -853,6 +892,7 @@ if (($NewIp -or $Repin) -and ($List -or $Presets -or $Validate -or $New -or $Gen
     Fail '-NewIp и -Repin — только с -CheckProxy или при запуске личности'
 }
 $modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'IpLog', 'Mark', 'AddResult', 'Results',
+    'Passwords', 'Totp', 'AddTotp', 'RemoveTotp', 'TotpQr', 'TotpCodes', 'TotpExport',
     'Tunnels', 'AddTunnel', 'RemoveTunnel', 'RenameTunnel', 'CheckTunnel', 'TunnelStart', 'TunnelStop', 'Subscription', 'CheckProxy', 'CheckBrowser', 'New', 'Generate', 'Edit', 'Info', 'Menu'
 $given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
 if ($given.Count -gt 1) {
@@ -969,6 +1009,107 @@ if ($Results) {
     foreach ($st in @(Get-ResultStats $shown)) {
         Write-Host ('{0}: попыток {1}, зарегистрировано {2}, телефон {3}, капча {4}, отказ {5}, заблокировано после регистрации {6}, вход работает через 7 дней {7}' -f
             $st.Service, $st.Attempts, $st.Registered, $st.Phone, $st.Captcha, $st.Blocked, $st.Suspended, $st.Alive7)
+    }
+    return
+}
+
+if ($Passwords -or $TotpExport) {
+    try { $names = @(Get-ScopeIdentityNames $Profile $(if ($PSBoundParameters.ContainsKey('Folder')) { $Folder } else { $null })) } catch { Fail $_.Exception.Message }
+    if (-not $names.Count) { Fail $(if ($PSBoundParameters.ContainsKey('Folder')) { "в папке «$(ConvertTo-FolderName $Folder)» личностей нет" } else { "в каталоге $ProfilesDir нет личностей" }) }
+    $scope = if ($Profile) { "личность $Profile" } elseif ($PSBoundParameters.ContainsKey('Folder')) { $(if (ConvertTo-FolderName $Folder) { "папка «$(ConvertTo-FolderName $Folder)»" } else { 'личности без папки' }) } else { 'все личности' }
+    $totpRows = @()
+    try {
+        $tx = Get-TotpExportRows $names
+        $totpRows = @($tx.Rows)
+        foreach ($e in $tx.Errors) { Warn "2FA: $e" }
+    } catch { if ($TotpExport) { Fail $_.Exception.Message } else { Warn "2FA: $($_.Exception.Message)" } }
+    if ($TotpExport) {
+        if (-not $totpRows.Count) { Fail "записей 2FA нет ($scope)" }
+        $n = Export-TotpUris $totpRows $TotpExport
+        Write-Host "экспортировано ссылок otpauth: $n ($scope) → $TotpExport" -ForegroundColor Green
+        Write-Host 'Файл содержит секреты 2FA открытым текстом: после импорта в приложение удалите его.' -ForegroundColor Yellow
+        return
+    }
+    try { $res = Get-IdentityLogins (Get-LoginTargets $names) } catch { Fail $_.Exception.Message }
+    foreach ($e in $res.Errors) { Warn $e }
+    if ($Export) {
+        try { $n = Export-IdentityLogins $res.Rows $Export $totpRows } catch { Fail $_.Exception.Message }
+        $ext = ([IO.Path]::GetExtension($Export)).ToLowerInvariant()
+        $t = if ($totpRows.Count -and $ext -ne '.csv') { ", записей 2FA: $($totpRows.Count)" } else { '' }
+        Write-Host "экспортировано паролей: $n$t ($scope) → $Export" -ForegroundColor Green
+        Write-Host 'Файл содержит пароли открытым текстом: храните его в надёжном месте или удалите после использования.' -ForegroundColor Yellow
+        return
+    }
+    if ($Json) {
+        @($res.Rows | Select-Object Identity, Folder, Url, Username, @{ n = 'Password'; e = { if ($ShowPasswords) { $_.Password } else { $null } } },
+            HttpRealm, FormAction, @{ n = 'Changed'; e = { Format-LoginTime $_.Changed } }, @{ n = 'LastUsed'; e = { Format-LoginTime $_.LastUsed } }, TimesUsed) | ConvertTo-Json -Depth 3
+        return
+    }
+    if (-not $res.Rows.Count) { Write-Host "сохранённых паролей нет ($scope, профилей просмотрено: $($res.Checked))"; return }
+    $prev = ''
+    foreach ($r in $res.Rows) {
+        if ($r.Identity -cne $prev) { Write-Host ''; Write-Host ($r.Identity + $(if ($r.Folder) { "  ($($r.Folder))" } else { '' })) -ForegroundColor Cyan; $prev = $r.Identity }
+        $pw = if ($ShowPasswords) { $r.Password } else { '•' * [Math]::Min(10, [Math]::Max(6, $r.Password.Length)) }
+        Write-Host ('  {0,-28} {1,-32} {2,-20} {3}' -f $r.Host, $r.Username, $pw, (Format-LoginTime $r.Changed))
+    }
+    Write-Host ''
+    Write-Host ("паролей: $($res.Rows.Count), личностей с паролями: $(@($res.Rows | Select-Object -ExpandProperty Identity -Unique).Count) ($scope)" + $(if (-not $ShowPasswords) { '; показать пароли: -ShowPasswords' } else { '' })) -ForegroundColor DarkGray
+    return
+}
+
+if ($AddTotp) {
+    if (-not $Profile) { Fail 'укажите -Profile <имя>' }
+    if (-not (Test-Path -LiteralPath (Get-IdentityPath $Profile))) { Fail "личности '$Profile' нет" }
+    try { $entry = Add-IdentityTotp $Profile $AddTotp $Service $Account } catch { Fail $_.Exception.Message }
+    $now = Get-TotpNow $entry
+    Write-Host ("2FA добавлена: {0} · {1} (id {2}), текущий код {3}" -f $Profile, (Format-TotpTitle $entry), $entry.id, (Format-TotpCode $now.Code)) -ForegroundColor Green
+    Write-Host 'Сверьте код с приложением-аутентификатором или сайтом.' -ForegroundColor DarkGray
+    return
+}
+
+if ($RemoveTotp) {
+    try { $entry = Get-TotpEntry $RemoveTotp; Remove-IdentityTotp $RemoveTotp } catch { Fail $_.Exception.Message }
+    Write-Host ("запись 2FA удалена: {0} · {1}" -f $entry['identity'], (Format-TotpTitle $entry)) -ForegroundColor Green
+    return
+}
+
+if ($TotpQr) {
+    try { $entry = Get-TotpEntry $TotpQr; $uri = Get-TotpUri $entry } catch { Fail $_.Exception.Message }
+    $matrix = New-QrMatrix $uri
+    if ($Out) {
+        Save-QrPng $matrix $Out
+        Write-Host "QR сохранён: $Out" -ForegroundColor Green
+        Write-Host 'Изображение содержит секрет 2FA: после сканирования удалите файл.' -ForegroundColor Yellow
+        return
+    }
+    Write-Host ("{0} · {1} — отсканируйте в приложении-аутентификаторе:" -f $entry['identity'], (Format-TotpTitle $entry))
+    Format-QrText $matrix | ForEach-Object { Write-Host $_ }
+    Write-Host 'Если телефон не распознаёт код в консоли — -Out файл.png' -ForegroundColor DarkGray
+    return
+}
+
+if ($TotpCodes) {
+    try { $entry = Get-TotpEntry $TotpCodes } catch { Fail $_.Exception.Message }
+    $path = if ($Out) { $Out } else {
+        $safe = ((Format-TotpTitle $entry) -replace '[\\/:*?"<>|]', '_')
+        Join-Path ([Environment]::GetFolderPath('MyDocuments')) ("Коды 2FA - $($entry['identity']) - $safe.html")
+    }
+    try { $until = New-TotpCodesFile $entry $Hours $path } catch { Fail $_.Exception.Message }
+    Write-Host ("файл кодов: $path`nдействует до {0:dd.MM.yyyy HH:mm} ({1} ч); секрета в файле нет" -f $until, $Hours) -ForegroundColor Green
+    return
+}
+
+if ($Totp) {
+    try { $all = Read-TotpStore } catch { Fail $_.Exception.Message }
+    $shown = @($all | Where-Object { -not $_['deleted'] -and (-not $Profile -or [string]$_['identity'] -ceq $Profile) -and (-not $Service -or [string]$_['site'] -ieq $Service) } |
+        Sort-Object { [string]$_['identity'] }, { [string]$_['site'] })
+    $items = @(foreach ($e in $shown) { $now = Get-TotpNow $e; [pscustomobject]@{ Id = $e['id']; Identity = $e['identity']; Site = $e['site']; Account = $e['account']; Code = $now.Code; Remaining = $now.Remaining; Error = $now.Error; Added = $e['added'] } })
+    if ($Json) { ConvertTo-Json -InputObject $items -Depth 3; return }
+    if (-not $items.Count) { Write-Host "записей 2FA нет ($TotpPath)"; return }
+    foreach ($i in $items) {
+        $what = $i.Site + $(if ($i.Account) { " · $($i.Account)" } else { '' })
+        if ($i.Error) { Write-Host ('{0}  {1,-16} {2,-40} {3}' -f $i.Id, $i.Identity, $what, $i.Error) -ForegroundColor Red; continue }
+        Write-Host ('{0}  {1,-16} {2,-40} {3}  ещё {4} с' -f $i.Id, $i.Identity, $what, (Format-TotpCode $i.Code), $i.Remaining)
     }
     return
 }

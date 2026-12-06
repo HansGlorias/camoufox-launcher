@@ -854,6 +854,12 @@
                       </ScrollViewer>
                     </DockPanel>
                   </TabItem>
+                  <!-- Пароли браузера личности (logins.db профиля) и коды 2FA (identities\.2fa) -->
+                  <TabItem x:Name="TabSecrets" Header="Пароли и 2FA">
+                    <ScrollViewer x:Name="SecretsScroll" VerticalScrollBarVisibility="Auto">
+                      <StackPanel x:Name="SecretsPanel" Margin="0,0,6,0"/>
+                    </ScrollViewer>
+                  </TabItem>
                   <TabItem x:Name="TabCheck" Header="Проверка">
                     <ScrollViewer VerticalScrollBarVisibility="Auto">
                       <StackPanel x:Name="CheckPanel" Margin="0,0,6,0"/>

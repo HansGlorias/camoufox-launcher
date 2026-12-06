@@ -1,6 +1,8 @@
 ﻿#Requires -Version 5.1
 <#
-    Сохранённые пароли браузера по личностям: просмотр и экспорт.
+    Сохранённые пароли браузера по личностям: просмотр, добавление, правка, удаление
+    и экспорт. Изменение — только при закрытом браузере личности, через read-logins.ps1
+    -Write (тот же формат logins.db, что у браузера).
 
     Браузер личности сохраняет пароли в своём профиле, как Firefox: logins.db (Firefox
     13x и новее) или logins.json (прежние версии), ключ — в key4.db. Расшифровка —
@@ -88,6 +90,157 @@ function Read-BrowserLogins([string[]]$Dirs) {
         $r.Error = $item.error
     }
     return $result
+}
+
+# ---- изменение паролей ----------------------------------------------------
+
+# Изменения в logins.db профиля: @( @{ op = 'add'|'update'|'remove'; guid; origin; httpRealm;
+# username; password } ). Пароли передаются дочернему процессу через stdin.
+# Возвращает { keyCreated; results }; ошибка — исключение с текстом.
+function Invoke-LoginsWriter([string]$Dir, $Ops) {
+    $engine = Get-LoginsEngineDir
+    $dirs = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($Dir) -Compress)))
+    $payload = [Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject @($Ops) -Compress -Depth 4)))
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = Get-Powershell64
+    $psi.Arguments = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Engine "{1}" -Dirs {2} -Write' -f $LoginsReaderScript, $engine, $dirs
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardInput = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
+    $p = [System.Diagnostics.Process]::Start($psi)
+    $errTask = $p.StandardError.ReadToEndAsync()
+    $outTask = $p.StandardOutput.ReadToEndAsync()
+    $p.StandardInput.Write($payload)
+    $p.StandardInput.Close()
+    if (-not $p.WaitForExit($LoginsReaderTimeoutSec * 1000)) {
+        try { $p.Kill() } catch { }
+        throw "запись пароля не завершилась за $LoginsReaderTimeoutSec с"
+    }
+    $text = $outTask.Result
+    if (-not $text) {
+        $err = ($errTask.Result -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 3) -join ' '
+        throw "запись пароля завершилась без результата (код $($p.ExitCode)): $err"
+    }
+    $res = ConvertFrom-Json $text
+    if ($res.error) { throw [string]$res.error }
+    return $res
+}
+
+# Адрес сайта для записи пароля: «outlook.com», «https://login.live.com/login.srf» ->
+# «https://outlook.com», «https://login.live.com». Браузер подставляет пароль на страницах
+# с тем же адресом (схема, домен и порт).
+function ConvertTo-LoginOrigin([string]$Text) {
+    $t = ([string]$Text).Trim()
+    if (-not $t) { throw 'укажите сайт: адрес страницы входа или домен, например login.live.com' }
+    if ($t -notmatch '^[a-zA-Z][a-zA-Z0-9+.-]*://') { $t = 'https://' + $t }
+    $u = $null
+    if (-not [Uri]::TryCreate($t, [UriKind]::Absolute, [ref]$u) -or -not $u.Host -or $u.Scheme -notin @('http', 'https')) {
+        throw "«$Text» — не адрес сайта: нужен домен или адрес вида https://example.com"
+    }
+    if ($u.Host -notmatch '\.' -and $u.Host -ne 'localhost') { throw "«$Text» — не адрес сайта: в домене нет точки" }
+    $origin = $u.Scheme + '://' + $u.IdnHost.ToLowerInvariant()
+    if (-not $u.IsDefaultPort) { $origin += ':' + $u.Port }
+    return $origin
+}
+
+# Папка профиля браузера личности для изменения паролей; браузер должен быть закрыт.
+function Get-LoginsEditDir([string]$Name) {
+    if (-not (Test-Path -LiteralPath (Get-IdentityPath $Name))) { throw "личности '$Name' нет" }
+    $b = Get-IdentityBrowserDir $Name
+    if (-not $b.Path) { throw "у личности «$Name» нет собственного профиля браузера: пароли изменяются только в нём" }
+    if (-not (Test-Path -LiteralPath $b.Path)) { throw "профиль браузера личности «$Name» ещё не создан: запустите браузер один раз и закройте его" }
+    if (Test-BrowserProfileInUse $b.Path) { throw "браузер личности «$Name» открыт: закройте его, затем повторите. Просмотр и копирование паролей работают и при открытом браузере" }
+    return $b.Path
+}
+
+# Новая запись пароля в профиле личности. Возвращает guid записи.
+function Add-IdentityLogin([string]$Name, [string]$Site, [string]$Username, [string]$Password, [string]$HttpRealm) {
+    $origin = ConvertTo-LoginOrigin $Site
+    if (-not $Password) { throw 'пароль пуст: браузер не сохраняет записи без пароля' }
+    $dir = Get-LoginsEditDir $Name
+    $op = @{ op = 'add'; origin = $origin; username = [string]$Username; password = $Password }
+    if ($HttpRealm) { $op.httpRealm = $HttpRealm }
+    $res = Invoke-LoginsWriter $dir @($op)
+    return [string]@($res.results)[0].guid
+}
+
+# Правка записи: $Site, $Username, $Password — $null оставляет прежнее значение
+# (пустой логин — допустим, пустой пароль — нет).
+function Set-IdentityLogin([string]$Name, [string]$Guid, $Site, $Username, $Password) {
+    if (-not $Guid) { throw 'не указана запись (guid)' }
+    $op = @{ op = 'update'; guid = $Guid }
+    if ($null -ne $Site) { $op.origin = ConvertTo-LoginOrigin $Site }
+    if ($null -ne $Username) { $op.username = [string]$Username }
+    if ($null -ne $Password) {
+        if (-not $Password) { throw 'пароль пуст: браузер не сохраняет записи без пароля' }
+        $op.password = [string]$Password
+    }
+    $dir = Get-LoginsEditDir $Name
+    [void](Invoke-LoginsWriter $dir @($op))
+}
+
+function Remove-IdentityLogin([string]$Name, [string]$Guid) {
+    if (-not $Guid) { throw 'не указана запись (guid)' }
+    $dir = Get-LoginsEditDir $Name
+    [void](Invoke-LoginsWriter $dir @(@{ op = 'remove'; guid = $Guid }))
+}
+
+# Короткий номер записи для командной строки: первые 8 знаков guid.
+function Format-LoginId([string]$Guid) { $g = $Guid.Trim('{', '}'); if ($g.Length -gt 8) { return $g.Substring(0, 8) }; return $g }
+
+# Запись пароля личности по ссылке из командной строки: guid, его начало (от 4 знаков,
+# как в -Passwords) или сайт, если на нём одна запись.
+function Resolve-IdentityLogin([string]$Name, [string]$Ref) {
+    $ref = ([string]$Ref).Trim()
+    if (-not $ref) { throw 'укажите запись: номер из -Passwords -Profile или сайт' }
+    $res = Get-IdentityLogins (Get-LoginTargets @($Name))
+    if ($res.Errors.Count) { throw ($res.Errors -join '; ') }
+    $rows = @($res.Rows)
+    $id = $ref.Trim('{', '}')
+    $hit = @($rows | Where-Object { $_.Guid.Trim('{', '}') -ieq $id })
+    if (-not $hit.Count -and $id.Length -ge 4 -and $id -match '^[0-9a-fA-F-]+$') { $hit = @($rows | Where-Object { $_.Guid.Trim('{', '}').StartsWith($id, [StringComparison]::OrdinalIgnoreCase) }) }
+    if (-not $hit.Count) {
+        $siteHost = $null
+        try { $siteHost = Get-LoginHost (ConvertTo-LoginOrigin $ref) } catch { }
+        if ($siteHost) { $hit = @($rows | Where-Object { $_.Host -ieq $siteHost }) }
+    }
+    if (-not $hit.Count) { throw "у личности «$Name» нет записи «$ref» (список: -Passwords -Profile $Name)" }
+    if ($hit.Count -gt 1) {
+        throw ("«$ref» — записей несколько, укажите номер: " + (@($hit | ForEach-Object { "$(Format-LoginId $_.Guid) ($($_.Host)$(if ($_.Username) { ' · ' + $_.Username }))" }) -join ', '))
+    }
+    return $hit[0]
+}
+
+# Случайный пароль: буквы обоих регистров, цифры и знаки, хотя бы по одному из каждой
+# группы (требование большинства сайтов). Без похожих знаков (0/O, 1/l/I).
+function New-RandomPassword([int]$Length = 16) {
+    if ($Length -lt 8) { $Length = 8 }
+    $groups = @('ABCDEFGHJKLMNPQRSTUVWXYZ', 'abcdefghijkmnopqrstuvwxyz', '23456789', '!#$%&*+-=?@_')
+    $all = -join $groups
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    # Случайное число 0..n-1 без смещения: значения за последним полным кругом отбрасываются.
+    $below = {
+        param([int]$n)
+        $b = New-Object byte[] 4
+        $limit = [uint32]::MaxValue - ([uint32]::MaxValue % [uint32]$n)
+        do { $rng.GetBytes($b); $v = [BitConverter]::ToUInt32($b, 0) } while ($v -ge $limit)
+        [int]($v % [uint32]$n)
+    }
+    try {
+        $chars = New-Object System.Collections.Generic.List[char]
+        foreach ($g in $groups) { $chars.Add($g[(& $below $g.Length)]) }
+        while ($chars.Count -lt $Length) { $chars.Add($all[(& $below $all.Length)]) }
+        # Перемешивание (Фишер — Йетс), чтобы группы не стояли в начале.
+        for ($i = $chars.Count - 1; $i -gt 0; $i--) {
+            $j = & $below ($i + 1)
+            $tmp = $chars[$i]; $chars[$i] = $chars[$j]; $chars[$j] = $tmp
+        }
+        return -join $chars
+    } finally { $rng.Dispose() }
 }
 
 # Зашифровать строки ключом профиля (создаётся, если его нет). Для тестов:

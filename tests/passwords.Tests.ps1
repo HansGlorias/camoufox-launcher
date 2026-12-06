@@ -116,6 +116,33 @@ Describe 'Пароли: адреса и xlsx' {
         (Get-LoginsFileInfo $bad).Error | Should Not BeNullOrEmpty
     }
 
+    It 'адрес сайта для записи: домен или страница входа -> схема, домен, порт' {
+        ConvertTo-LoginOrigin 'outlook.com' | Should Be 'https://outlook.com'
+        ConvertTo-LoginOrigin ' https://Login.Live.com/login.srf?x=1 ' | Should Be 'https://login.live.com'
+        ConvertTo-LoginOrigin 'http://127.0.0.1:8080/a' | Should Be 'http://127.0.0.1:8080'
+        ConvertTo-LoginOrigin 'https://пример.рф/' | Should Be 'https://xn--e1afmkfd.xn--p1ai'
+        { ConvertTo-LoginOrigin '' } | Should Throw 'укажите сайт'
+        { ConvertTo-LoginOrigin 'intranet' } | Should Throw 'нет точки'
+        { ConvertTo-LoginOrigin 'ftp://x.com' } | Should Throw 'не адрес сайта'
+    }
+
+    It 'случайный пароль: длина, все группы знаков, без похожих знаков' {
+        foreach ($i in 1..20) {
+            $p = New-RandomPassword 16
+            $p.Length | Should Be 16
+            $p | Should MatchExactly '[A-Z]'
+            $p | Should MatchExactly '[a-z]'
+            $p | Should Match '[0-9]'
+            $p | Should Match '[^A-Za-z0-9]'
+            $p | Should Not MatchExactly '[0O1lI]'
+        }
+        (New-RandomPassword 4).Length | Should Be 8
+    }
+
+    It 'короткий номер записи — первые 8 знаков guid' {
+        Format-LoginId '{3d0b726b-7b70-42d6-a5d7-147211da2840}' | Should Be '3d0b726b'
+    }
+
     It 'личности по охвату: одна, папка, без папки, все' {
         $ids = Join-Path $TestDrive 'ids'
         [void](New-Item -ItemType Directory -Force $ids)
@@ -176,6 +203,68 @@ Describe 'Пароли: расшифровка через nss3.dll' {
         Copy-Item (Join-Path $b 'key4.db') (Join-Path $a 'key4.db') -Force
         $r = (Read-BrowserLogins @($a))[$a]
         $r.Error | Should Match 'ключ|key4'
+    }
+
+    It 'запись в logins.db: добавление, правка, удаление; повтор и пустой пароль — отказ' -Skip:(-not $HasEngine) {
+        $d = Join-Path $TestDrive 'fx-w'
+        [IO.Compression.ZipFile]::ExtractToDirectory($FixtureZip, $d)
+        # Образец — профиль после переноса в logins.db (как настоящие профили 159).
+        [IO.File]::WriteAllText((Join-Path $d 'prefs.js'), "user_pref(`"signon.storage.rust.active`", true);`n")
+        $p = 'Па"роль\' + [char]::ConvertFromUtf32(0x1F600)
+        $r = Invoke-LoginsWriter $d @(@{ op = 'add'; origin = 'https://login.live.com'; username = 'тест@outlook.com'; password = $p })
+        $r.keyCreated | Should Be $false
+        $guid = [string]@($r.results)[0].guid
+        $guid | Should Match '^\{[0-9a-f-]{36}\}$'
+        Test-Path (Join-Path $d 'logins.db.launcher-backup') | Should Be $true
+        { Invoke-LoginsWriter $d @(@{ op = 'add'; origin = 'https://login.live.com'; username = 'тест@outlook.com'; password = 'x' }) } | Should Throw 'уже сохранён'
+        { Invoke-LoginsWriter $d @(@{ op = 'add'; origin = 'https://login.live.com'; username = 'u2'; password = '' }) } | Should Throw 'пароль пуст'
+        $l = @((Read-BrowserLogins @($d))[$d].Logins | Where-Object { $_.guid -eq $guid })
+        $l[0].password | Should Be $p
+        $l[0].formSubmitURL | Should Be 'https://login.live.com'
+        [void](Invoke-LoginsWriter $d @(@{ op = 'update'; guid = $guid; origin = 'https://account.live.com'; username = 'new' }))
+        [void](Invoke-LoginsWriter $d @(@{ op = 'remove'; guid = '{0a4c1ccf-1a51-4788-9e4c-e63d295a961b}' }))
+        { Invoke-LoginsWriter $d @(@{ op = 'remove'; guid = '{00000000-0000-0000-0000-000000000000}' }) } | Should Throw 'не найдена'
+        $all = @((Read-BrowserLogins @($d))[$d].Logins | Sort-Object hostname)
+        $all.Count | Should Be 2
+        $all[0].hostname | Should Be 'https://account.live.com'
+        $all[0].formSubmitURL | Should Be 'https://account.live.com'
+        $all[0].username | Should Be 'new'
+        $all[0].password | Should Be $p
+        $all[1].username | Should Be 'bob@example.com'
+    }
+
+    It 'запись: перенос не выполнен — без logins.json лаунчер завершает его, с записями в logins.json — отказ' -Skip:(-not $HasEngine) {
+        $d = Join-Path $TestDrive 'fx-m'
+        [IO.Compression.ZipFile]::ExtractToDirectory($FixtureZip, $d)
+        $r = Invoke-LoginsWriter $d @(@{ op = 'add'; origin = 'https://a.example.com'; username = 'a'; password = 'b' })
+        $r.migrated | Should Be $true
+        [IO.File]::ReadAllText((Join-Path $d 'prefs.js')) | Should Match 'user_pref\("signon\.storage\.rust\.active", true\)'
+        $j = Join-Path $TestDrive 'fx-j'
+        [IO.Compression.ZipFile]::ExtractToDirectory($FixtureZip, $j)
+        [IO.File]::WriteAllText((Join-Path $j 'logins.json'), '{"nextId":2,"logins":[{"id":1,"hostname":"https://x.example.com"}]}')
+        (Get-Item (Join-Path $j 'logins.json')).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddDays(-1)
+        { Invoke-LoginsWriter $j @(@{ op = 'add'; origin = 'https://y.example.com'; username = 'y'; password = 'y' }) } | Should Throw 'about:logins'
+    }
+
+    It 'запись: новый профиль без ключа — ключ создаётся; браузер открыт — отказ' -Skip:(-not $HasEngine) {
+        $d = Join-Path $TestDrive 'fx-k'
+        [IO.Compression.ZipFile]::ExtractToDirectory($FixtureZip, $d)
+        [IO.File]::WriteAllText((Join-Path $d 'prefs.js'), "user_pref(`"signon.storage.rust.active`", true);`n")
+        # Пустой logins.db и чужой key4.db без ключа паролей.
+        [void](Invoke-LoginsWriter $d @(@{ op = 'remove'; guid = '{3d0b726b-7b70-42d6-a5d7-147211da2840}' }, @{ op = 'remove'; guid = '{0a4c1ccf-1a51-4788-9e4c-e63d295a961b}' }))
+        $b = Join-Path $TestDrive 'fx-k-other'
+        [void](New-Item -ItemType Directory -Force $b)
+        [void](Protect-BrowserStrings $b @('x'))
+        Copy-Item (Join-Path $b 'key4.db') (Join-Path $d 'key4.db') -Force
+        $r = Invoke-LoginsWriter $d @(@{ op = 'add'; origin = 'https://k.example.com'; username = 'k'; password = 'пароль' })
+        $r.keyCreated | Should Be $true
+        Test-Path (Join-Path $d 'key4.db.launcher-backup') | Should Be $true
+        $l = @((Read-BrowserLogins @($d))[$d].Logins)
+        $l.Count | Should Be 1
+        $l[0].password | Should Be 'пароль'
+        $lock = [IO.File]::Open((Join-Path $d 'parent.lock'), 'OpenOrCreate', 'ReadWrite', 'None')
+        try { { Invoke-LoginsWriter $d @(@{ op = 'add'; origin = 'https://z.example.com'; username = 'z'; password = 'z' }) } | Should Throw 'браузер личности открыт' }
+        finally { $lock.Dispose() }
     }
 
     It 'движка нет — понятная ошибка для каждого профиля' {

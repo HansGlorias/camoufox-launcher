@@ -88,6 +88,13 @@
                           папки или всех личностей (пароли скрыты без -ShowPasswords)
       -Passwords ... -Export файл.xlsx|.csv|.json  экспорт паролей; в xlsx и json — и записи 2FA этих
                           личностей с секретами. Файл содержит пароли открытым текстом
+      Изменение паролей в профиле браузера личности (браузер должен быть закрыт; копия базы до
+      изменения — logins.db.launcher-backup в папке профиля):
+      -AddLogin <сайт> -Profile x [-Login логин] [-Password пароль | -RandomPassword]  новая запись;
+                          без -Password пароль запрашивается (ввод скрыт)
+      -SetLogin <номер|сайт> -Profile x [-Site сайт] [-Login логин] [-Password пароль | -RandomPassword]
+                          изменить запись; номер — из -Passwords -Profile x, сайт — если запись одна
+      -RemoveLogin <номер|сайт> -Profile x  удалить запись
       2FA — коды TOTP по секретам, сохранённым для личности (identities\.2fa, секреты зашифрованы
       для этого пользователя Windows):
       -Totp [-Profile x] [-Service y]  записи 2FA и текущие коды
@@ -215,6 +222,13 @@ param(
     [switch]$Passwords,
     [switch]$ShowPasswords,
     [string]$Export,
+    [string]$AddLogin,
+    [string]$SetLogin,
+    [string]$RemoveLogin,
+    [string]$Site,
+    [AllowEmptyString()][string]$Login,
+    [string]$Password,
+    [switch]$RandomPassword,
     [switch]$Totp,
     [string]$AddTotp,
     [string]$Account,
@@ -878,6 +892,10 @@ if ($PSBoundParameters.ContainsKey('Folder') -and !$New -and !$List -and !$Gener
 if ($folderScoped -and $Profile -and $PSBoundParameters.ContainsKey('Folder')) { Fail '-Profile и -Folder — по одному: личность или папка' }
 if (($ShowPasswords -or $Export) -and !$Passwords) { Fail '-ShowPasswords и -Export — только с -Passwords' }
 if ($Account -and !$AddTotp) { Fail '-Account — только с -AddTotp' }
+$loginEdit = $AddLogin -or $SetLogin -or $RemoveLogin
+if (($PSBoundParameters.ContainsKey('Login') -or $Password -or $RandomPassword) -and -not ($AddLogin -or $SetLogin)) { Fail '-Login, -Password и -RandomPassword — только с -AddLogin и -SetLogin' }
+if ($Site -and !$SetLogin) { Fail '-Site — только с -SetLogin (новый адрес сайта записи)' }
+if ($Password -and $RandomPassword) { Fail '-Password и -RandomPassword — по одному' }
 if (($PSBoundParameters.ContainsKey('Hours')) -and !$TotpCodes) { Fail '-Hours — только с -TotpCodes' }
 if ($Out -and !$TotpQr -and !$TotpCodes) { Fail '-Out — только с -TotpQr и -TotpCodes' }
 if ($NewFolder -and $RemoveFolder) { Fail '-NewFolder и -RemoveFolder — по одному' }
@@ -892,7 +910,7 @@ if (($NewIp -or $Repin) -and ($List -or $Presets -or $Validate -or $New -or $Gen
     Fail '-NewIp и -Repin — только с -CheckProxy или при запуске личности'
 }
 $modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'IpLog', 'Mark', 'AddResult', 'Results',
-    'Passwords', 'Totp', 'AddTotp', 'RemoveTotp', 'TotpQr', 'TotpCodes', 'TotpExport',
+    'Passwords', 'AddLogin', 'SetLogin', 'RemoveLogin', 'Totp', 'AddTotp', 'RemoveTotp', 'TotpQr', 'TotpCodes', 'TotpExport',
     'Tunnels', 'AddTunnel', 'RemoveTunnel', 'RenameTunnel', 'CheckTunnel', 'TunnelStart', 'TunnelStop', 'Subscription', 'CheckProxy', 'CheckBrowser', 'New', 'Generate', 'Edit', 'Info', 'Menu'
 $given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
 if ($given.Count -gt 1) {
@@ -1042,7 +1060,7 @@ if ($Passwords -or $TotpExport) {
     }
     if ($Json) {
         @($res.Rows | Select-Object Identity, Folder, Url, Username, @{ n = 'Password'; e = { if ($ShowPasswords) { $_.Password } else { $null } } },
-            HttpRealm, FormAction, @{ n = 'Changed'; e = { Format-LoginTime $_.Changed } }, @{ n = 'LastUsed'; e = { Format-LoginTime $_.LastUsed } }, TimesUsed) | ConvertTo-Json -Depth 3
+            HttpRealm, FormAction, Guid, @{ n = 'Changed'; e = { Format-LoginTime $_.Changed } }, @{ n = 'LastUsed'; e = { Format-LoginTime $_.LastUsed } }, TimesUsed) | ConvertTo-Json -Depth 3
         return
     }
     if (-not $res.Rows.Count) { Write-Host "сохранённых паролей нет ($scope, профилей просмотрено: $($res.Checked))"; return }
@@ -1050,10 +1068,43 @@ if ($Passwords -or $TotpExport) {
     foreach ($r in $res.Rows) {
         if ($r.Identity -cne $prev) { Write-Host ''; Write-Host ($r.Identity + $(if ($r.Folder) { "  ($($r.Folder))" } else { '' })) -ForegroundColor Cyan; $prev = $r.Identity }
         $pw = if ($ShowPasswords) { $r.Password } else { '•' * [Math]::Min(10, [Math]::Max(6, $r.Password.Length)) }
-        Write-Host ('  {0,-28} {1,-32} {2,-20} {3}' -f $r.Host, $r.Username, $pw, (Format-LoginTime $r.Changed))
+        Write-Host ('  {0}  {1,-28} {2,-32} {3,-20} {4}' -f (Format-LoginId $r.Guid), $r.Host, $r.Username, $pw, (Format-LoginTime $r.Changed))
     }
     Write-Host ''
-    Write-Host ("паролей: $($res.Rows.Count), личностей с паролями: $(@($res.Rows | Select-Object -ExpandProperty Identity -Unique).Count) ($scope)" + $(if (-not $ShowPasswords) { '; показать пароли: -ShowPasswords' } else { '' })) -ForegroundColor DarkGray
+    Write-Host ("паролей: $($res.Rows.Count), личностей с паролями: $(@($res.Rows | Select-Object -ExpandProperty Identity -Unique).Count) ($scope)" + $(if (-not $ShowPasswords) { '; показать пароли: -ShowPasswords' } else { '' }) + '; изменить запись: -SetLogin <номер> -Profile <имя>') -ForegroundColor DarkGray
+    return
+}
+
+if ($loginEdit) {
+    if (-not $Profile) { Fail 'укажите -Profile <имя>' }
+    if (-not (Test-Path -LiteralPath (Get-IdentityPath $Profile))) { Fail "личности '$Profile' нет" }
+    # Пароль: -Password, -RandomPassword или скрытый ввод (для -AddLogin обязателен).
+    $newPass = $null
+    if ($RandomPassword) { $newPass = New-RandomPassword 16 }
+    elseif ($Password) { $newPass = $Password }
+    elseif ($AddLogin) {
+        if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected) { Fail 'укажите -Password <пароль> или -RandomPassword' }
+        $sec = Read-Host -AsSecureString "пароль для $AddLogin"
+        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+        try { $newPass = [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+    }
+    try {
+        if ($AddLogin) {
+            $guid = Add-IdentityLogin $Profile $AddLogin $Login $newPass
+            Write-Host ("пароль сохранён: {0} · {1}{2} (номер {3})" -f $Profile, (Get-LoginHost (ConvertTo-LoginOrigin $AddLogin)), $(if ($Login) { " · $Login" } else { '' }), (Format-LoginId $guid)) -ForegroundColor Green
+        } elseif ($SetLogin) {
+            $row = Resolve-IdentityLogin $Profile $SetLogin
+            $newUser = if ($PSBoundParameters.ContainsKey('Login')) { $Login } else { $null }
+            if (-not $Site -and $null -eq $newUser -and -not $newPass) { Fail 'нечего менять: укажите -Site, -Login, -Password или -RandomPassword' }
+            Set-IdentityLogin $Profile $row.Guid $(if ($Site) { $Site } else { $null }) $newUser $newPass
+            Write-Host ("запись изменена: {0} · {1}{2}" -f $Profile, $row.Host, $(if ($row.Username) { " · $($row.Username)" } else { '' })) -ForegroundColor Green
+        } else {
+            $row = Resolve-IdentityLogin $Profile $RemoveLogin
+            Remove-IdentityLogin $Profile $row.Guid
+            Write-Host ("запись удалена: {0} · {1}{2}" -f $Profile, $row.Host, $(if ($row.Username) { " · $($row.Username)" } else { '' })) -ForegroundColor Green
+        }
+    } catch { Fail $_.Exception.Message }
+    if ($RandomPassword) { Write-Host "новый пароль: $newPass" }
     return
 }
 

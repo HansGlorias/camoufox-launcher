@@ -10,7 +10,8 @@
     Окно: список личностей по папкам (избранные сверху, пустые папки живут,
     перетаскивание строк на заголовок папки), карточка с вкладками Обзор,
     Настройки (правка полями без JSON, каталог — identity-fields.ps1),
-    Проверка, JSON (номера строк, проверка на лету, с ошибками не сохраняет),
+    Пароли и 2FA (пароли браузера личности: просмотр, добавление, правка, удаление;
+    коды 2FA), Проверка, JSON (номера строк, проверка на лету, с ошибками не сохраняет),
     Итоговый конфиг; меню действий (⋯ или правый клик): переименовать,
     ярлык на рабочем столе, удалить (в %LOCALAPPDATA%\Camoufox\Trash; вернуть —
     «Удалённые личности» под списком). Журнал сообщений — кнопка слева в строке состояния.
@@ -28,7 +29,7 @@
       -Select <имя>        какую личность выбрать при открытии (иначе последняя запущенная)
       -Page <раздел>       открыть раздел: identities, generate, presets, validate, proxy, engine
       -GenMode <режим>     режим «Новой личности»: camou, preset (по умолчанию camou, если генератор установлен)
-      -Tab <0..4>          вкладка карточки: Обзор, Настройки, Проверка, JSON, Итоговый конфиг
+      -Tab <0..5>          вкладка карточки: Обзор, Настройки, Пароли и 2FA, Проверка, JSON, Итоговый конфиг
       -Screenshot <png>    самопроверка: снимок окна в PNG и выход
 #>
 [CmdletBinding()]
@@ -38,7 +39,7 @@ param(
     [ValidateSet('identities', 'generate', 'presets', 'validate', 'proxy', 'engine')][string]$Page = 'identities',
     # Для самопроверки: режим «Новой личности» при открытии (camou, preset).
     [Alias('GenMode')][ValidateSet('', 'camou', 'preset')][string]$StartGenMode = '',
-    [ValidateRange(0, 4)][int]$Tab = 0,
+    [ValidateRange(0, 5)][int]$Tab = 0,
     [string]$Screenshot
 )
 
@@ -95,6 +96,9 @@ $script:GenOpening     = $false
 # ---- оформление -------------------------------------------------------
 
 function Get-Brush([string]$Key) { return $script:Window.FindResource($Key) }
+
+# Вкладки карточки личности (порядок — как в main.xaml).
+$TabIx = @{ Overview = 0; Settings = 1; Secrets = 2; Check = 3; Json = 4; Merged = 5 }
 
 $StateStyles = @{
     ok      = @('OkBgBrush', 'OkBrush')
@@ -602,8 +606,6 @@ function Show-Overview($s) {
     $cards += New-SwitchesCard $s
     $cards += New-WarmupCard $s
     $cards += New-ResultsCard $s
-    $cards += New-PasswordsCard $s
-    $cards += New-TotpCard $s
 
     $system = @()
     if ($s.OS -eq 'хост') {
@@ -738,14 +740,16 @@ function Show-CurrentTab {
     if (-not $s) { return }
     $index = $script:Ui.Tabs.SelectedIndex
     # Ушли с «Настроек» — недопечатанное внести в текст.
-    if ($index -ne 1) { Push-SettingsPending }
-    # Вкладки: 0 Обзор, 1 Настройки, 2 Проверка, 3 JSON, 4 Итоговый конфиг.
+    if ($index -ne $TabIx.Settings) { Push-SettingsPending }
     # «Настройки» — каждый раз: текст мог поменяться на вкладке JSON (без перемен перестройки нет).
-    if ($index -eq 1) { Show-Settings $s; return }
+    if ($index -eq $TabIx.Settings) { Show-Settings $s; return }
+    # «Пароли и 2FA» — каждый раз: пароли могли измениться в браузере (перечитываются,
+    # только если logins.db изменился).
+    if ($index -eq $TabIx.Secrets) { Show-SecretsTab $s; return }
     if ($script:Rendered[$index]) { return }
     $script:Rendered[$index] = $true
-    if ($index -eq 3) { Show-Json $s; Update-JsonGutter }
-    elseif ($index -eq 4) { Show-Merged $s }
+    if ($index -eq $TabIx.Json) { Show-Json $s; Update-JsonGutter }
+    elseif ($index -eq $TabIx.Merged) { Show-Merged $s }
 }
 
 # ---- редактор JSON ----------------------------------------------------
@@ -801,7 +805,7 @@ function Update-JsonGutter {
 # Курсор на строку и столбец текста JSON.
 function Select-JsonPosition([int]$Line, [int]$Column) {
     $box = $script:Ui.JsonText
-    $script:Ui.Tabs.SelectedIndex = 3
+    $script:Ui.Tabs.SelectedIndex = $TabIx.Json
     try {
         $index = $box.GetCharacterIndexFromLineIndex([math]::Max(0, $Line - 1)) + [math]::Max(0, $Column - 1)
         [void]$box.Focus()
@@ -897,7 +901,7 @@ function Save-Editor([switch]$NoReload) {
         Set-Status ("«$name» не сохранена: " + $result.Summary.Errors[0]) 'err'
         $ui.NavIdentities.IsChecked = $true
         # Ошибки видны у полей «Настроек» и под текстом JSON — остаёмся там, где правили.
-        if ($ui.Tabs.SelectedIndex -ne 1) { $ui.Tabs.SelectedIndex = 3 }
+        if ($ui.Tabs.SelectedIndex -ne $TabIx.Settings) { $ui.Tabs.SelectedIndex = $TabIx.Json }
         return
     }
     $script:EditorOriginal = $ui.JsonText.Text
@@ -916,7 +920,7 @@ function Undo-Editor {
     $disk = Read-IdentityText $script:EditorName
     $script:Set = $null
     Set-EditorText $script:EditorName $(if ($null -eq $disk) { '' } else { $disk })
-    if ($script:Ui.Tabs.SelectedIndex -eq 1 -and $script:Current) { Show-Settings $script:Current }
+    if ($script:Ui.Tabs.SelectedIndex -eq $TabIx.Settings -and $script:Current) { Show-Settings $script:Current }
     Set-Status 'Правка отменена'
 }
 
@@ -1046,7 +1050,7 @@ function Build-Settings([string]$Name, [string]$Text) {
     if (-not $doc) {
         $at = Get-JsonSyntaxError $Text
         $where = if ($at) { "строка $($at.Line), столбец $($at.Column): $($at.Message)" } else { 'текст не разбирается как объект JSON' }
-        $go = New-Button 'Открыть JSON' ([string][char]0xE943) { $script:Ui.Tabs.SelectedIndex = 3 } $null 'BtnPrimary'
+        $go = New-Button 'Открыть JSON' ([string][char]0xE943) { $script:Ui.Tabs.SelectedIndex = $TabIx.Json } $null 'BtnPrimary'
         $go.HorizontalAlignment = 'Left'; $go.Margin = '0,8,0,0'
         [void]$panel.Children.Add((New-Card 'Текст личности не разбирается' @("Поля показать нельзя: $where. Исправьте на вкладке JSON — там видна строка с ошибкой.", $go) 'err'))
         $ui.SetCheck.Visibility = 'Collapsed'
@@ -1146,7 +1150,7 @@ function Add-SettingsProxyGroup {
 
 # На вкладку «Обзор», к карточке прокси.
 function Open-ProxyCardUi {
-    $script:Ui.Tabs.SelectedIndex = 0
+    $script:Ui.Tabs.SelectedIndex = $TabIx.Overview
     if ($script:ProxyCardEl) { [void]$script:Window.Dispatcher.BeginInvoke([Action]{ try { $script:ProxyCardEl.BringIntoView() } catch { } }, [System.Windows.Threading.DispatcherPriority]::Loaded) }
 }
 
@@ -1660,7 +1664,7 @@ function Save-EditorUi {
         $first = @($st.InputErrors.Keys)[0]
         $row = $st.Rows[$first]
         Set-Status ("Не сохранено: поле «$($row.Field.L)» — $($st.InputErrors[$first])") 'err'
-        $script:Ui.Tabs.SelectedIndex = 1
+        $script:Ui.Tabs.SelectedIndex = $TabIx.Settings
         try { $row.Border.BringIntoView(); [void]$row.Editor.Focus() } catch { }
         return
     }
@@ -1686,7 +1690,7 @@ function Start-CurrentIdentity([string[]]$WarmupSets, [switch]$Check) {
     $plan = Get-LaunchPlan $path
     if ($plan.Summary.Errors.Count) {
         Set-Status ("'$name' не запущена: " + $plan.Summary.Errors[0]) 'err'
-        $script:Ui.Tabs.SelectedIndex = 2
+        $script:Ui.Tabs.SelectedIndex = $TabIx.Check
         return
     }
     # Прогрев: адреса выбираются сейчас и ждут запуска (после проверки прокси тоже).
@@ -2248,32 +2252,304 @@ function Copy-ToClipboardUi([string]$Text, [string]$Done) {
     Set-Status $Done 'ok'
 }
 
-$PasswordsCardHosts = 8
+# ---- вкладка «Пароли и 2FA» ------------------------------------------------
 
-# Карточка «Пароли» в обзоре: сколько сохранено и на каких сайтах (без расшифровки),
-# кнопка — таблица с логинами и паролями.
-function New-PasswordsCard($s) {
+# Состояние вкладки: Name, Dir, Stamp (файлы паролей и 2FA), Running, Rows, Errors, Show,
+# Filter, Table, Count, Editable, Totp (записи 2FA личности), Scope, Names.
+$script:SecView = $null
+$script:SecretsPending = $null
+$script:LoginDlg = $null   # диалог «Пароль для сайта»
+
+# Отметка изменений: файл паролей профиля и хранилище 2FA. Изменились — вкладка строится заново.
+function Get-SecretsStamp([string]$Dir) {
+    $parts = @()
+    $f = Get-LoginsStoreFile $Dir
+    $parts += if ($f) { "$($f.Name)|$($f.LastWriteTimeUtc.Ticks)|$($f.Length)" } else { '-' }
+    $t = Get-Item -LiteralPath $TotpPath -ErrorAction SilentlyContinue
+    $parts += if ($t) { [string]$t.LastWriteTimeUtc.Ticks } else { '-' }
+    return $parts -join ';'
+}
+
+# Состояние из таймера окна (Update-Running, раз в 2 с): лишний раз parent.lock не открывается.
+# Запись паролей всё равно проверяет блокировку профиля сама.
+function Test-SecretsBrowserOpen($s) {
+    return [bool]$script:Running[$s.Name]
+}
+
+# Вкладка строится после отрисовки выбора в списке: при быстром переходе по личностям
+# расшифровываются пароли только последней выбранной.
+function Show-SecretsTab($s, [switch]$Reload) {
+    if (-not $s) { return }
+    $v = $script:SecView
+    $stamp = Get-SecretsStamp $s.BrowserDataDir
+    $running = Test-SecretsBrowserOpen $s
+    if (-not $Reload -and $v -and $v.Name -ceq $s.Name -and $v.Stamp -eq $stamp -and $v.Running -eq $running -and $script:Ui.SecretsPanel.Children.Count) { return }
+    if (-not ($v -and $v.Name -ceq $s.Name)) {
+        $panel = $script:Ui.SecretsPanel
+        $panel.Children.Clear()
+        [void]$panel.Children.Add((New-Text 'Расшифровка паролей…' 'DimBrush' 12.5))
+    }
+    $script:SecretsPending = $s.Name
+    [void]$script:Window.Dispatcher.BeginInvoke([Action]{
+        $name = $script:SecretsPending
+        $cur = $script:Current
+        if (-not $cur -or $cur.Name -cne $name -or $script:Ui.Tabs.SelectedIndex -ne $TabIx.Secrets) { return }
+        Invoke-Safe { Build-SecretsTab $cur }
+    }, [System.Windows.Threading.DispatcherPriority]::Background)
+}
+
+function Build-SecretsTab($s) {
+    $panel = $script:Ui.SecretsPanel
+    $prev = $script:SecView
+    $same = $prev -and $prev.Name -ceq $s.Name
+    $dir = $s.BrowserDataDir
+    $running = Test-SecretsBrowserOpen $s
+    $stamp = Get-SecretsStamp $dir
+    $v = @{ Name = $s.Name; Dir = $dir; Stamp = $stamp; Running = $running; Rows = @(); Errors = @(); Editable = $true
+            Show = $(if ($same) { $prev.Show } else { $false }); Filter = $(if ($same) { $prev.Filter } else { '' })
+            Table = $null; Count = $null; Totp = @(); Scope = "личность «$($s.Name)»"; Names = @($s.Name); Multi = $false }
+    $hasStore = [bool]($dir -and (Get-LoginsStoreFile $dir))
+    if ($hasStore) {
+        $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
+        try { $res = Get-IdentityLogins (Get-LoginTargets @($s.Name)); $v.Rows = @($res.Rows); $v.Errors = @($res.Errors) }
+        catch { $v.Errors = @($_.Exception.Message) }
+        finally { $script:Window.Cursor = $null }
+    }
+    $totpError = $null
+    try { $v.Totp = @(Get-IdentityTotp $s.Name) } catch { $totpError = $_.Exception.Message }
+    $script:SecView = $v
+    $script:TotpLive.Clear()
+    $panel.Children.Clear()
+
+    # ---- пароли
     $rows = @()
-    if (-not $s.BrowserDataDir) {
-        $rows += New-Text 'Пароли читаются только из собственного профиля личности.' 'DimBrush' 12.5
-        return New-Card 'Пароли' $rows
-    }
-    $info = Get-LoginsFileInfo $s.BrowserDataDir
-    if ($info.Error) { $rows += New-Text $info.Error 'ErrBrush' 12.5 }
-    elseif ($info.Count) {
-        $rows += @{ K = 'Сохранено'; V = [string]$info.Count }
-        $hosts = @($info.Hosts | Select-Object -First $PasswordsCardHosts)
-        $rows += @{ K = 'Сайты'; V = ($hosts -join ', ') + $(if ($info.Hosts.Count -gt $PasswordsCardHosts) { " и ещё $($info.Hosts.Count - $PasswordsCardHosts)" } else { '' }) }
+    if (-not $dir) {
+        $rows += New-Text 'У личности нет собственного профиля браузера: пароли хранятся только в нём.' 'DimBrush' 12.5
+        $v.Editable = $false
+    } elseif (-not (Test-Path -LiteralPath $dir)) {
+        $rows += New-Text 'Профиль браузера ещё не создан: он появится при первом запуске личности. После этого пароли можно добавлять здесь, а браузер сохраняет их сам после входа на сайт.' 'DimBrush' 12.5
+        $v.Editable = $false
     } else {
-        $rows += New-Text 'Паролей нет. Браузер сохраняет пароль после входа на сайт, если подтвердить сохранение в запросе браузера; затем пароль подставляется по щелчку в поле входа.' 'DimBrush' 12.5
+        if ($running) {
+            $t = New-Text 'Браузер личности открыт: пароли можно смотреть и копировать. Добавление, правка и удаление — после закрытия браузера: он работает с той же базой паролей.' 'WarnBrush' 12.5
+            $t.Margin = '0,0,0,8'
+            $rows += $t
+        }
+        foreach ($e in $v.Errors) { $t = New-Text $e 'ErrBrush' 12.5; $t.Margin = '0,0,0,6'; $rows += $t }
+        $bar = New-Object System.Windows.Controls.Grid
+        foreach ($w in @('Auto', '*', 'Auto')) { $c = New-Object System.Windows.Controls.ColumnDefinition; $c.Width = $w; [void]$bar.ColumnDefinitions.Add($c) }
+        $buttons = New-Object System.Windows.Controls.StackPanel
+        $buttons.Orientation = 'Horizontal'
+        $add = New-Button 'Добавить пароль…' ([string][char]0xE710) { param($n) Show-LoginDialog $n $null } $s.Name 'BtnPrimary'
+        $add.IsEnabled = -not $running
+        $add.ToolTip = if ($running) { 'Закройте браузер личности: пароли изменяются только при закрытом браузере' } else { 'Сайт, логин и пароль: браузер личности подставит их на странице входа' }
+        $add.Margin = '0,0,8,0'
+        [void]$buttons.Children.Add($add)
+        $exp = New-Button 'Экспорт…' ([string][char]0xEDE1) { Export-PasswordsUi $script:SecView $script:Window } $null 'BtnGhost'
+        $exp.IsEnabled = [bool]($v.Rows.Count -or $v.Totp.Count)
+        $exp.ToolTip = 'Пароли (и записи 2FA) в Excel, CSV или JSON. Пароли папки или всех личностей — правый клик по заголовку папки в списке'
+        $exp.Margin = '0,0,4,0'
+        [void]$buttons.Children.Add($exp)
+        $refresh = New-Button '' ([string][char]0xE72C) { Show-SecretsTab $script:Current -Reload } $null 'BtnGhost'
+        $refresh.ToolTip = 'Перечитать пароли из профиля браузера'
+        [void]$buttons.Children.Add($refresh)
+        [void]$bar.Children.Add($buttons)
+        $right = New-Object System.Windows.Controls.StackPanel
+        $right.Orientation = 'Horizontal'
+        [System.Windows.Controls.Grid]::SetColumn($right, 2)
+        if ($v.Rows.Count -gt 6) {
+            $filter = New-Object System.Windows.Controls.TextBox
+            $filter.Style = $script:Window.FindResource('Field')
+            $filter.Width = 200
+            $filter.Text = $v.Filter
+            $filter.ToolTip = 'Отбор по сайту или логину'
+            $filter.Add_TextChanged({ $script:SecView.Filter = $this.Text; Invoke-Safe { Update-PasswordsTable $script:SecView } })
+            [void]$right.Children.Add($filter)
+        }
+        $showBox = New-Object System.Windows.Controls.CheckBox
+        $showBox.Content = New-Text 'Показать пароли' 'TextBrush' 13
+        $showBox.VerticalAlignment = 'Center'
+        $showBox.Margin = '14,0,0,0'
+        $showBox.IsChecked = $v.Show
+        $showBox.Add_Click({ $script:SecView.Show = [bool]$this.IsChecked; Invoke-Safe { Update-PasswordsTable $script:SecView } })
+        [void]$right.Children.Add($showBox)
+        [void]$bar.Children.Add($right)
+        $rows += $bar
+        $count = New-Text '' 'DimBrush' 12
+        $count.Margin = '0,10,0,6'
+        $rows += $count
+        $table = New-Object System.Windows.Controls.StackPanel
+        $rows += $table
+        $v.Table = $table; $v.Count = $count
+        if ($v.Rows.Count) {
+            $note = New-Text ('Щелчок по логину, паролю или коду 2FA копирует его. Изменить или удалить запись — двойной щелчок по строке или кнопка ⋯. ' +
+                'Пароли хранятся в профиле браузера личности: браузер подставляет их на странице входа сайта и сам сохраняет новые после входа.') 'MutedBrush' 11.5
+            $note.Margin = '0,10,0,0'
+            $rows += $note
+        }
     }
-    $show = New-Button 'Показать пароли…' ([string][char]0xE8D7) { param($n) Show-PasswordsWindow @($n) "личность «$n»" } $s.Name
-    $show.HorizontalAlignment = 'Left'
-    $show.Margin = '0,8,0,0'
-    $show.IsEnabled = [bool]$info.Count
-    $show.ToolTip = 'Логины и пароли этой личности, копирование и экспорт в Excel, CSV или JSON. Пароли всех личностей папки — правый клик по заголовку папки'
-    $rows += $show
-    return New-Card 'Пароли' $rows
+    [void]$panel.Children.Add((New-Card 'Пароли браузера' $rows))
+    if ($v.Table) { Update-PasswordsTable $v }
+
+    # ---- 2FA
+    $trows = @()
+    if ($totpError) { $trows += New-Text $totpError 'ErrBrush' 12.5 }
+    foreach ($e in $v.Totp) { $trows += New-TotpRow $e }
+    if (-not $totpError -and -not $v.Totp.Count) {
+        $trows += New-Text ('Записей нет. Ключ 2FA сайт показывает при включении двухфакторной защиты через приложение-аутентификатор (QR-код и строка «ввести ключ вручную»). ' +
+            'Добавить его можно здесь или из меню ⋯ записи пароля — тогда сайт и логин подставляются сами.') 'DimBrush' 12.5
+    }
+    $tadd = New-Button 'Добавить 2FA…' ([string][char]0xE710) { param($n) Show-AddTotpDialog $n } $s.Name
+    $tadd.HorizontalAlignment = 'Left'
+    $tadd.Margin = '0,8,0,0'
+    $tadd.IsEnabled = -not $totpError
+    $tadd.ToolTip = 'Ключ из настроек 2FA сайта или ссылка otpauth:// из приложения-аутентификатора'
+    $trows += $tadd
+    $hint = New-Text ('Коды на другом устройстве: «QR для приложения на телефоне» — постоянно (секрет передаётся приложению); «Файл кодов на срок» — коды на 1–168 ч без секрета. Оба пункта — в меню ⋯ записи.') 'MutedBrush' 11.5
+    $hint.Margin = '0,10,0,0'
+    $trows += $hint
+    [void]$panel.Children.Add((New-Card '2FA' $trows))
+    if ($script:TotpLive.Count) { Start-TotpTimer }
+}
+
+# Запись 2FA для строки пароля: тот же сайт (или его поддомен; название без точки, например
+# «GitHub», — часть домена) и тот же логин (или запись без логина).
+function Find-LoginTotp($Row, $Entries) {
+    $h = ([string]$Row.Host -replace ':\d+$', '').ToLowerInvariant()
+    foreach ($e in @($Entries)) {
+        $site = ([string]$e['site']).Trim().ToLowerInvariant() -replace '^https?://', '' -replace '/.*$', '' -replace '^www\.', ''
+        if (-not $site) { continue }
+        $hit = if ($site.Contains('.')) { $h -eq $site -or $h.EndsWith('.' + $site) } else { @($h.Split('.')) -contains ($site -replace '\s', '') }
+        if (-not $hit) { continue }
+        $acc = [string]$e['account']
+        if ($acc -and $acc -ine [string]$Row.Username) { continue }
+        return $e
+    }
+    return $null
+}
+
+# Меню записи пароля (вкладка «Пароли и 2FA»).
+function Show-LoginMenu([string]$Guid) {
+    $v = $script:SecView
+    $r = @($v.Rows | Where-Object { $_.Guid -ceq $Guid }) | Select-Object -First 1
+    if (-not $r) { return }
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('MenuDark')
+    $editable = $v.Editable -and -not $v.Running
+    $totp = Find-LoginTotp $r $v.Totp
+    $items = @(
+        (New-MenuItem 'Копировать логин' 0xE8C8 { param($x) Copy-ToClipboardUi $x.Username "Логин ($($x.Host)) скопирован в буфер обмена" } -Enabled:([bool]$r.Username) -Argument $r)
+        (New-MenuItem 'Копировать пароль' 0xE8C8 { param($x) Copy-ToClipboardUi $x.Password "Пароль ($($x.Host)) скопирован в буфер обмена" } -Argument $r)
+        (New-MenuItem 'Копировать адрес сайта' 0xE71B { param($x) Copy-ToClipboardUi $x.Url "Адрес $($x.Url) скопирован в буфер обмена" } -Argument $r)
+        (New-MenuSeparator)
+        (New-MenuItem 'Изменить…' 0xE70F { param($x) Show-LoginDialog $script:SecView.Name $x } -Enabled:$editable -Argument $r)
+    )
+    if ($totp) { $items += New-MenuItem 'Копировать код 2FA' 0xE8C8 { param($i) Copy-TotpCodeUi $i } -Argument ([string]$totp['id']) }
+    else { $items += New-MenuItem 'Добавить 2FA для этого входа…' 0xE72E { param($x) Show-AddTotpDialog $script:SecView.Name $x.Host $x.Username } -Argument $r }
+    $items += New-MenuSeparator
+    $items += New-MenuItem 'Удалить…' 0xE74D { param($x) Remove-LoginUi $x } -Danger -Enabled:$editable -Argument $r
+    if (-not $editable -and $v.Running) { $items += New-MenuItem 'Изменение — после закрытия браузера' 0xE946 { } -Enabled:$false }
+    foreach ($it in $items) { [void]$menu.Items.Add($it) }
+    $menu.Placement = 'MousePoint'
+    $menu.IsOpen = $true
+}
+
+# Диалог «Пароль для сайта»: новая запись ($Row = $null) или правка.
+function Show-LoginDialog([string]$Name, $Row) {
+    $s = @($script:Summaries | Where-Object { $_.Name -ceq $Name }) | Select-Object -First 1
+    if ($s -and (Test-SecretsBrowserOpen $s)) { Set-Status "Браузер личности «$Name» открыт: закройте его, затем измените пароль" 'warn'; return }
+    $body = New-Object System.Windows.Controls.StackPanel
+    $label = { param($t) $x = New-Text $t 'DimBrush' 13; $x.Margin = '0,10,0,4'; $x }
+    $intro = New-Text $(if ($Row) { 'Запись в профиле браузера личности. Пустое поле пароля оставляет прежний пароль.' }
+                        else { 'Запись появится в профиле браузера личности: на странице входа сайта браузер предложит этот логин и пароль.' }) 'DimBrush' 12.5
+    [void]$body.Children.Add($intro)
+    [void]$body.Children.Add((& $label 'Сайт (домен или адрес страницы входа)'))
+    $site = New-Object System.Windows.Controls.TextBox
+    $site.Style = $script:Window.FindResource('Field')
+    if ($Row) { $site.Text = $Row.Url }
+    if ($Row -and $Row.HttpRealm) { $site.IsEnabled = $false; $site.ToolTip = "Вход HTTP (область «$($Row.HttpRealm)»): адрес не изменяется" }
+    [void]$body.Children.Add($site)
+    $siteHint = New-Text 'Пароль подставляется на страницах этого домена: вход в Outlook идёт через login.live.com, в Google — через accounts.google.com.' 'MutedBrush' 11.5
+    $siteHint.Margin = '2,4,0,0'
+    [void]$body.Children.Add($siteHint)
+    [void]$body.Children.Add((& $label 'Логин (адрес почты, имя или телефон)'))
+    $user = New-Object System.Windows.Controls.TextBox
+    $user.Style = $script:Window.FindResource('Field')
+    if ($Row) { $user.Text = $Row.Username }
+    [void]$body.Children.Add($user)
+    [void]$body.Children.Add((& $label $(if ($Row) { 'Новый пароль' } else { 'Пароль' })))
+    $pwGrid = New-Object System.Windows.Controls.Grid
+    foreach ($w in @('*', 'Auto')) { $c = New-Object System.Windows.Controls.ColumnDefinition; $c.Width = $w; [void]$pwGrid.ColumnDefinitions.Add($c) }
+    $pass = New-Object System.Windows.Controls.TextBox
+    $pass.Style = $script:Window.FindResource('Field')
+    $pass.FontFamily = 'Consolas'
+    [void]$pwGrid.Children.Add($pass)
+    $gen = New-Button 'Создать' ([string][char]0xE8CB) { $script:LoginDlg.Pass.Text = New-RandomPassword 16; [void]$script:LoginDlg.Pass.Focus() } $null 'BtnGhost'
+    $gen.ToolTip = 'Случайный пароль из 16 знаков: буквы, цифры и знаки'
+    $gen.Margin = '8,0,0,0'
+    [System.Windows.Controls.Grid]::SetColumn($gen, 1)
+    [void]$pwGrid.Children.Add($gen)
+    [void]$body.Children.Add($pwGrid)
+    if ($Row) {
+        $old = New-Text "Текущий пароль: $('•' * [Math]::Min(12, [Math]::Max(6, $Row.Password.Length))) (щелчок — показать)" 'MutedBrush' 11.5
+        $old.Margin = '2,4,0,0'
+        $old.Cursor = [System.Windows.Input.Cursors]::Hand
+        $old.Tag = $Row.Password
+        $old.Add_MouseLeftButtonUp({ $this.Text = 'Текущий пароль: ' + [string]$this.Tag; $this.FontFamily = 'Consolas' })
+        [void]$body.Children.Add($old)
+    }
+    $err = New-Text '' 'ErrBrush' 12.5
+    $err.Margin = '0,10,0,0'
+    [void]$body.Children.Add($err)
+    $note = New-Text 'Перед изменением копия базы паролей сохраняется в папке профиля (logins.db.launcher-backup).' 'MutedBrush' 11.5
+    $note.Margin = '0,6,0,0'
+    [void]$body.Children.Add($note)
+    $script:LoginDlg = @{ Name = $Name; Row = $Row; Site = $site; User = $user; Pass = $pass; Error = $err; Done = $null }
+    $(if ($Row) { $pass } else { $site }).Add_Loaded({ [void]$this.Focus() })
+    $title = if ($Row) { "Пароль: $($Row.Host)" } else { "Новый пароль для «$Name»" }
+    $choice = Show-PanelDialog $title $body @('Сохранить', 'Отмена') {
+        param($i)
+        $d = $script:LoginDlg
+        $d.Error.Text = ''
+        $script:PanelDlg.Window.Cursor = [System.Windows.Input.Cursors]::Wait
+        try {
+            if ($d.Row) {
+                $newSite = if ($d.Site.IsEnabled -and $d.Site.Text.Trim() -cne $d.Row.Url) { $d.Site.Text } else { $null }
+                $newUser = if ($d.User.Text -cne $d.Row.Username) { $d.User.Text } else { $null }
+                $newPass = if ($d.Pass.Text) { $d.Pass.Text } else { $null }
+                if ($null -eq $newSite -and $null -eq $newUser -and $null -eq $newPass) { $d.Done = 'none'; return $false }
+                Set-IdentityLogin $d.Name $d.Row.Guid $newSite $newUser $newPass
+                $d.Done = 'update'
+            } else {
+                $d.Guid = Add-IdentityLogin $d.Name $d.Site.Text $d.User.Text $d.Pass.Text
+                $d.Done = 'add'
+            }
+        } catch { $d.Error.Text = $_.Exception.Message; return $true }
+        finally { $script:PanelDlg.Window.Cursor = $null }
+        return $false
+    } 520
+    $d = $script:LoginDlg
+    $script:LoginDlg = $null
+    if ($choice -ne 0 -or -not $d.Done) { return }
+    $what = if ($d.Row) { "$($d.Row.Host)$(if ($d.Row.Username) { " · $($d.Row.Username)" })" } else { "$(Get-LoginHost (ConvertTo-LoginOrigin $d.Site.Text))$(if ($d.User.Text) { " · $($d.User.Text)" })" }
+    switch ($d.Done) {
+        'none'   { Set-Status 'Пароль не изменён: поля совпадают с сохранёнными' }
+        'update' { Set-Status "Пароль изменён в профиле личности «$Name»: $what" 'ok' }
+        'add'    { Set-Status "Пароль сохранён в профиле личности «$Name»: $what. Браузер подставит его на странице входа" 'ok' }
+    }
+    Show-SecretsTab $script:Current -Reload
+}
+
+function Remove-LoginUi($Row) {
+    $name = $script:SecView.Name
+    $what = $Row.Host + $(if ($Row.Username) { " · $($Row.Username)" } else { '' })
+    $answer = Show-Dialog -Title "Удалить пароль ${what}?" -Buttons @('Удалить', 'Отмена') -Danger `
+        -Message "Запись будет удалена из профиля браузера личности «$name». Копия базы паролей до изменения сохраняется в папке профиля (logins.db.launcher-backup)."
+    if ($answer.Index -ne 0) { return }
+    $script:Window.Cursor = [System.Windows.Input.Cursors]::Wait
+    try { Remove-IdentityLogin $name $Row.Guid } finally { $script:Window.Cursor = $null }
+    Set-Status "Пароль удалён: $name · $what" 'ok'
+    Show-SecretsTab $script:Current -Reload
 }
 
 # Окно паролей: личность, выбранные, папка или все. Пароли расшифровываются при
@@ -2286,7 +2562,9 @@ function Show-PasswordsWindow([string[]]$Names, [string]$ScopeText) {
     try { $res = Get-IdentityLogins (Get-LoginTargets $Names) }
     finally { $script:Window.Cursor = $null }
     $multi = $Names.Count -gt 1
-    $script:PwView = @{ Rows = @($res.Rows); Names = $Names; Scope = $ScopeText; Multi = $multi; Show = $false; Filter = ''; Table = $null; Count = $null }
+    $totp = @()
+    try { $all = Read-TotpStore; $totp = @($all | Where-Object { -not $_['deleted'] -and $Names -ccontains [string]$_['identity'] }) } catch { }
+    $script:PwView = @{ Rows = @($res.Rows); Names = $Names; Scope = $ScopeText; Multi = $multi; Show = $false; Filter = ''; Table = $null; Count = $null; Editable = $false; Totp = $totp }
 
     $body = New-Object System.Windows.Controls.StackPanel
     foreach ($e in $res.Errors) { $t = New-Text $e 'ErrBrush' 12.5; $t.Margin = '0,0,0,6'; [void]$body.Children.Add($t) }
@@ -2295,13 +2573,13 @@ function Show-PasswordsWindow([string[]]$Names, [string]$ScopeText) {
     $filter = New-Object System.Windows.Controls.TextBox
     $filter.Style = $script:Window.FindResource('Field')
     $filter.ToolTip = 'Отбор по личности, папке, сайту или логину'
-    $filter.Add_TextChanged({ $script:PwView.Filter = $this.Text; Invoke-Safe { Update-PasswordsTable } })
+    $filter.Add_TextChanged({ $script:PwView.Filter = $this.Text; Invoke-Safe { Update-PasswordsTable $script:PwView } })
     [void]$bar.Children.Add($filter)
     $showBox = New-Object System.Windows.Controls.CheckBox
     $showBox.Content = New-Text 'Показать пароли' 'TextBrush' 13
     $showBox.VerticalAlignment = 'Center'
     $showBox.Margin = '14,0,0,0'
-    $showBox.Add_Click({ $script:PwView.Show = [bool]$this.IsChecked; Invoke-Safe { Update-PasswordsTable } })
+    $showBox.Add_Click({ $script:PwView.Show = [bool]$this.IsChecked; Invoke-Safe { Update-PasswordsTable $script:PwView } })
     [System.Windows.Controls.Grid]::SetColumn($showBox, 1)
     [void]$bar.Children.Add($showBox)
     $hint = New-Text 'Отбор по личности, папке, сайту или логину' 'MutedBrush' 11.5
@@ -2317,34 +2595,51 @@ function Show-PasswordsWindow([string[]]$Names, [string]$ScopeText) {
     $table = New-Object System.Windows.Controls.StackPanel
     $scroll.Content = $table
     [void]$body.Children.Add($scroll)
-    $note = New-Text 'Щелчок по логину или паролю копирует его. Экспорт — всё, что показано в таблице; в Excel и JSON добавляются записи 2FA этих личностей (лист «2FA»). Файл экспорта содержит пароли открытым текстом.' 'MutedBrush' 11.5
+    $note = New-Text 'Щелчок по логину, паролю или коду 2FA копирует его. Изменение паролей — на вкладке «Пароли и 2FA» личности. Экспорт — всё, что показано в таблице; в Excel и JSON добавляются записи 2FA этих личностей (лист «2FA»). Файл экспорта содержит пароли открытым текстом.' 'MutedBrush' 11.5
     $note.Margin = '0,10,0,0'
     [void]$body.Children.Add($note)
     $script:PwView.Table = $table
     $script:PwView.Count = $count
-    Update-PasswordsTable
+    Update-PasswordsTable $script:PwView
     Set-Status ("Пароли ($ScopeText): $($res.Rows.Count)" + $(if ($res.Errors.Count) { ", ошибок: $($res.Errors.Count)" } else { '' })) $(if ($res.Errors.Count) { 'warn' } else { 'ok' })
-    $width = if ($multi) { 940 } else { 820 }
-    [void](Show-PanelDialog "Пароли: $ScopeText" $body @('Экспорт…', 'Закрыть') { param($i) Export-PasswordsUi; return $true } $width)
+    $width = if ($multi) { 1020 } else { 900 }
+    [void](Show-PanelDialog "Пароли: $ScopeText" $body @('Экспорт…', 'Закрыть') { param($i) Export-PasswordsUi $script:PwView $script:PanelDlg.Window; return $true } $width)
     $script:PwView = $null
+    # Коды 2FA закрытого окна больше не обновляются; таблица вкладки — заново.
+    foreach ($item in @($script:TotpLive | Where-Object { $_.InTable })) { $script:TotpLive.Remove($item) }
+    if ($script:SecView -and $script:SecView.Table) { Update-PasswordsTable $script:SecView }
 }
 
-function Get-PasswordsFiltered {
-    $v = $script:PwView
+function Get-PasswordsFiltered($v) {
     $f = ([string]$v.Filter).Trim()
     if (-not $f) { return @($v.Rows) }
     return @($v.Rows | Where-Object { $_.Identity -like "*$f*" -or $_.Folder -like "*$f*" -or $_.Host -like "*$f*" -or $_.Url -like "*$f*" -or $_.Username -like "*$f*" })
 }
 
-function Update-PasswordsTable {
-    $v = $script:PwView
-    if (-not $v) { return }
-    $rows = @(Get-PasswordsFiltered)
-    $v.Count.Text = if ($rows.Count -eq $v.Rows.Count) { "Записей: $($rows.Count)" } else { "Показано $($rows.Count) из $($v.Rows.Count)" }
+# Таблица паролей окна «Пароли …» ($script:PwView) или вкладки «Пароли и 2FA» ($script:SecView).
+# Editable — столбец с кнопкой ⋯ и правка двойным щелчком; код 2FA — в строке, если для
+# сайта и логина есть запись 2FA.
+function Update-PasswordsTable($v) {
+    if (-not $v -or -not $v.Table) { return }
+    $rows = @(Get-PasswordsFiltered $v)
+    $v.Count.Text = if (-not $v.Rows.Count) { '' } elseif ($rows.Count -eq $v.Rows.Count) { "Записей: $($rows.Count)" } else { "Показано $($rows.Count) из $($v.Rows.Count)" }
     $table = $v.Table
     $table.Children.Clear()
-    if (-not $v.Rows.Count) { [void]$table.Children.Add((New-Text 'Сохранённых паролей нет.' 'DimBrush' 12.5)); return }
-    $widths = if ($v.Multi) { @(150, 170, 0, 170, 112) } else { @(190, 0, 190, 112) }
+    # Коды 2FA строк таблицы обновляются тем же таймером, что и записи 2FA.
+    foreach ($item in @($script:TotpLive | Where-Object { $_.InTable })) { $script:TotpLive.Remove($item) }
+    if (-not $v.Rows.Count) {
+        $empty = if ($v.Editable) { 'Сохранённых паролей нет. Браузер сохраняет пароль после входа на сайт, если подтвердить сохранение в его запросе; добавить запись можно и здесь — «Добавить пароль…».' }
+                 else { 'Сохранённых паролей нет.' }
+        [void]$table.Children.Add((New-Text $empty 'DimBrush' 12.5)); return
+    }
+    $hasTotp = @($v.Totp).Count -gt 0
+    # Ширины столбцов; 0 — остаток (логин). Пароль скрыт точками — узкий, пока не показан.
+    $widths = @()
+    if ($v.Multi) { $widths += 140 }
+    $widths += @(160, 0, $(if ($v.Show) { 170 } else { 110 }))
+    if ($hasTotp) { $widths += 72 }
+    $widths += 100
+    if ($v.Editable) { $widths += 34 }
     $newRow = {
         param($cells, [string]$brush)
         $g = New-Object System.Windows.Controls.Grid
@@ -2364,7 +2659,12 @@ function Update-PasswordsTable {
         }
         return $g
     }
-    $head = if ($v.Multi) { @('Личность', 'Сайт', 'Логин', 'Пароль', 'Изменён') } else { @('Сайт', 'Логин', 'Пароль', 'Изменён') }
+    $head = @()
+    if ($v.Multi) { $head += 'Личность' }
+    $head += @('Сайт', 'Логин', 'Пароль')
+    if ($hasTotp) { $head += '2FA' }
+    $head += 'Изменён'
+    if ($v.Editable) { $head += '' }
     [void]$table.Children.Add((& $newRow $head 'MutedBrush'))
     foreach ($r in @($rows | Select-Object -First 1000)) {
         $login = New-Text $(if ($r.Username) { $r.Username } else { '(без логина)' }) $(if ($r.Username) { 'TextBrush' } else { 'MutedBrush' }) 12.5
@@ -2381,17 +2681,62 @@ function Update-PasswordsTable {
         $pw.Add_MouseLeftButtonUp({ $tag = $this.Tag; Invoke-Safe { Copy-ToClipboardUi $tag.Text $tag.What } })
         $site = $r.Host + $(if ($r.HttpRealm) { " ($($r.HttpRealm))" } else { '' })
         $changed = if ($r.Changed) { $r.Changed.ToString('dd.MM.yy HH:mm') } else { '' }
-        $cells = if ($v.Multi) { @($r.Identity, $site, $login, $pw, $changed) } else { @($site, $login, $pw, $changed) }
+        $cells = @()
+        if ($v.Multi) { $cells += $r.Identity }
+        $cells += @($site, $login, $pw)
+        if ($hasTotp) {
+            $te = Find-LoginTotp $r @($v.Totp | Where-Object { [string]$_['identity'] -ceq $r.Identity })
+            $code = New-Text '' 'TextBrush' 12.5 -Mono
+            if ($te) {
+                $code.Cursor = [System.Windows.Input.Cursors]::Hand
+                $code.ToolTip = "2FA: $(Format-TotpTitle $te)`nЩелчок — скопировать код"
+                $code.Tag = [string]$te['id']
+                $code.Add_MouseLeftButtonUp({ $id = $this.Tag; Invoke-Safe { Copy-TotpCodeUi $id } })
+                $key = $null
+                try { $key = ConvertFrom-Base32 (Get-TotpSecret $te) } catch { $code.Text = 'нет'; $code.ToolTip = $_.Exception.Message }
+                if ($key) {
+                    $item = @{ Entry = $te; Key = $key; Code = $code; Left = (New-Object System.Windows.Controls.TextBlock); InTable = $true }
+                    [void]$script:TotpLive.Add($item)
+                    Update-TotpLiveRow $item
+                }
+            }
+            $cells += $code
+        }
+        $cells += $changed
+        if ($v.Editable) {
+            $more = New-Button '' ([string][char]0xE712) { param($g) Show-LoginMenu $g } $r.Guid 'BtnGhost'
+            $more.Padding = '6,2'
+            $more.ToolTip = 'Копировать, изменить, удалить, добавить 2FA'
+            $cells += $more
+        }
         $g = & $newRow $cells 'TextBrush'
         $g.ToolTip = $r.Url + $(if ($r.Folder) { "`nпапка: $($r.Folder)" } else { '' }) + $(if ($r.LastUsed) { "`nпоследнее использование: $($r.LastUsed.ToString('dd.MM.yyyy HH:mm'))" } else { '' })
+        if ($v.Editable) {
+            $g.Background = [System.Windows.Media.Brushes]::Transparent
+            $g.Tag = $r.Guid
+            $g.Add_MouseLeftButtonDown({
+                param($sender, $e)
+                if ($e.ClickCount -ne 2) { return }
+                $e.Handled = $true
+                $guid = $this.Tag
+                Invoke-Safe {
+                    $sv = $script:SecView
+                    $row = @($sv.Rows | Where-Object { $_.Guid -ceq $guid }) | Select-Object -First 1
+                    if (-not $row) { return }
+                    if ($sv.Running) { Set-Status "Браузер личности «$($sv.Name)» открыт: закройте его, затем измените пароль" 'warn'; return }
+                    Show-LoginDialog $sv.Name $row
+                }
+            })
+        }
         [void]$table.Children.Add($g)
     }
     if ($rows.Count -gt 1000) { [void]$table.Children.Add((New-Text "Показаны первые 1000 из $($rows.Count): уточните отбор или используйте экспорт." 'DimBrush' 12)) }
+    if ($script:TotpLive.Count) { Start-TotpTimer }
 }
 
-function Export-PasswordsUi {
-    $v = $script:PwView
-    $rows = @(Get-PasswordsFiltered)
+# Экспорт строк таблицы ($v — $script:PwView или $script:SecView); $Owner — окно для диалога сохранения.
+function Export-PasswordsUi($v, $Owner) {
+    $rows = @(Get-PasswordsFiltered $v)
     $f = ([string]$v.Filter).Trim()
     $totp = @()
     try {
@@ -2407,7 +2752,7 @@ function Export-PasswordsUi {
     $safe = ($v.Scope -replace '[\\/:*?"<>|«»]', '').Trim()
     $dlg.FileName = "Пароли - $safe - $((Get-Date).ToString('yyyy-MM-dd'))"
     $dlg.OverwritePrompt = $true
-    if (-not $dlg.ShowDialog($script:PanelDlg.Window)) { return }
+    if (-not $dlg.ShowDialog($Owner)) { return }
     $path = $dlg.FileName
     $isCsv = [IO.Path]::GetExtension($path) -ieq '.csv'
     $n = Export-IdentityLogins $rows $path $(if ($isCsv) { $null } else { $totp })
@@ -2418,31 +2763,10 @@ function Export-PasswordsUi {
 
 # ---- 2FA ------------------------------------------------------------------
 
-$script:TotpLive = New-Object System.Collections.ArrayList   # строки карточки 2FA: Entry, Key, Code, Left
+# Живые коды 2FA: Entry, Key, Code, Left (и InTable — код в строке таблицы паролей).
+# Записи 2FA — на вкладке «Пароли и 2FA» (Build-SecretsTab).
+$script:TotpLive = New-Object System.Collections.ArrayList
 $script:TotpTimer = $null
-
-# Карточка «2FA» в обзоре: текущие коды с обратным отсчётом, щелчок по коду копирует его.
-function New-TotpCard($s) {
-    $script:TotpLive.Clear()
-    $rows = @()
-    $entries = @()
-    $err = $null
-    try { $entries = @(Get-IdentityTotp $s.Name) } catch { $err = $_.Exception.Message }
-    if ($err) { $rows += New-Text $err 'ErrBrush' 12.5 }
-    foreach ($e in $entries) { $rows += New-TotpRow $e }
-    if (-not $err -and -not $entries.Count) {
-        $rows += New-Text ('Записей нет. Добавьте ключ 2FA: сайт показывает его при включении двухфакторной защиты через приложение-аутентификатор ' +
-            '(QR-код и строка «ввести ключ вручную»). Коды будут здесь, а QR для телефона и файл кодов для другого устройства — в меню записи.') 'DimBrush' 12.5
-    }
-    $add = New-Button 'Добавить 2FA…' ([string][char]0xE710) { param($n) Show-AddTotpDialog $n } $s.Name
-    $add.HorizontalAlignment = 'Left'
-    $add.Margin = '0,8,0,0'
-    $add.IsEnabled = -not $err
-    $add.ToolTip = 'Ключ из настроек 2FA сайта или ссылка otpauth:// из приложения-аутентификатора'
-    $rows += $add
-    if ($script:TotpLive.Count) { Start-TotpTimer }
-    return New-Card '2FA' $rows
-}
 
 function New-TotpRow($Entry) {
     $g = New-Object System.Windows.Controls.Grid
@@ -2537,7 +2861,7 @@ function Remove-TotpUi([string]$Id) {
 
 # Диалог «Добавить 2FA»: ключ или ссылка otpauth, сайт, учётная запись; код считается
 # сразу, чтобы сверить его с сайтом или приложением до сохранения.
-function Show-AddTotpDialog([string]$Name) {
+function Show-AddTotpDialog([string]$Name, [string]$PresetSite, [string]$PresetAccount) {
     $body = New-Object System.Windows.Controls.StackPanel
     $label = { param($t) $x = New-Text $t 'DimBrush' 13; $x.Margin = '0,10,0,4'; $x }
     $intro = New-Text ('Ключ показывает сайт при включении 2FA через приложение-аутентификатор: строка под QR-кодом или пункт «ввести ключ вручную». ' +
@@ -2564,9 +2888,17 @@ function Show-AddTotpDialog([string]$Name) {
     $site.Add_TextChanged({ if (-not $script:TotpAdd.Filling) { $script:TotpAdd.SiteAuto = -not $this.Text } })
     $account.Add_TextChanged({ if (-not $script:TotpAdd.Filling) { $script:TotpAdd.AccountAuto = -not $this.Text } })
     $secret.Add_TextChanged({ Invoke-Safe { Update-AddTotpPreview } })
-    # Сайт по умолчанию — из сохранённых паролей личности, если сайт один.
+    # Сайт и логин — из записи пароля (меню ⋯ строки пароля), иначе сайт из сохранённых
+    # паролей личности, если сайт один.
     $s = @($script:Summaries | Where-Object { $_.Name -ceq $Name }) | Select-Object -First 1
-    if ($s -and $s.BrowserDataDir) {
+    if ($PresetSite) {
+        $script:TotpAdd.Filling = $true
+        $site.Text = $PresetSite -replace ':\d+$', ''
+        if ($PresetAccount) { $account.Text = $PresetAccount }
+        $script:TotpAdd.Filling = $false
+        $script:TotpAdd.SiteAuto = $false
+        $script:TotpAdd.AccountAuto = -not $PresetAccount
+    } elseif ($s -and $s.BrowserDataDir) {
         $hosts = @((Get-LoginsFileInfo $s.BrowserDataDir).Hosts)
         if ($hosts.Count -eq 1) { $script:TotpAdd.Filling = $true; $site.Text = $hosts[0]; $script:TotpAdd.Filling = $false }
     }
@@ -2582,7 +2914,7 @@ function Show-AddTotpDialog([string]$Name) {
     $entry = $script:TotpAdd.Entry
     $script:TotpAdd = $null
     if ($choice -ne 0 -or -not $entry) { return }
-    Set-Status "2FA добавлена: $Name · $(Format-TotpTitle $entry). Сверьте код в карточке с сайтом или приложением" 'ok'
+    Set-Status "2FA добавлена: $Name · $(Format-TotpTitle $entry). Сверьте код на вкладке «Пароли и 2FA» с сайтом или приложением" 'ok'
     Show-Selected
 }
 
@@ -2722,7 +3054,7 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
     $items += New-MenuItem 'Новая папка…' 0xE8F4 { [void](New-FolderUi @()) } 'Ctrl+Shift+N'
     $items += @(
         (New-MenuSeparator)
-        (New-MenuItem 'Пароли…' 0xE8D7 { Show-PasswordsWindow @($script:Current.Name) "личность «$($script:Current.Name)»" } -Enabled:([bool]$dir))
+        (New-MenuItem 'Пароли и 2FA' 0xE8D7 { $script:Ui.Tabs.SelectedIndex = $TabIx.Secrets })
         (New-MenuItem 'Добавить 2FA…' 0xE72E { Show-AddTotpDialog $script:Current.Name })
         (New-MenuItem 'Папка профиля браузера' 0xE8B7 { Start-Process explorer.exe -ArgumentList ('"' + $script:Current.BrowserDataDir + '"') } -Enabled:([bool]($dir -and (Test-Path -LiteralPath $dir))))
         (New-MenuItem 'Показать файл личности' 0xE8A5 { Start-Process explorer.exe -ArgumentList ('/select,"' + (Get-IdentityPath $script:Current.Name) + '"') })
@@ -4151,6 +4483,10 @@ function Invoke-Tick {
         if ($script:GenReady) { Update-GenFilters; Request-GenPreview }
     }
     if (Update-Running) { Update-List }
+    # «Пароли и 2FA»: браузер открыли или закрыли, пароли изменились в браузере — вкладка заново.
+    if ($script:Current -and -not $script:PanelDlg -and $script:Ui.PageIdentities.Visibility -eq 'Visible' -and $script:Ui.Tabs.SelectedIndex -eq $TabIx.Secrets) {
+        Show-SecretsTab $script:Current
+    }
 }
 
 # ---- фоновые задачи ---------------------------------------------------
@@ -4385,7 +4721,7 @@ function Update-TaskIndicators {
     # Пакет: строка хода работы в карточке, без перерисовки полей.
     if ($script:Tasks.Contains('batch') -and $script:PxBatchStatus) { $script:PxBatchStatus.Text = Get-TaskLastLine 'batch' }
     if ($ui.PageGenerate.Visibility -eq 'Visible' -and $script:GenMode -eq 'camou') { Show-CamouPanel; Update-GenCreateState }
-    if ($ui.PageIdentities.Visibility -eq 'Visible' -and $script:Current -and $ui.Tabs.SelectedIndex -eq 0) {
+    if ($ui.PageIdentities.Visibility -eq 'Visible' -and $script:Current -and $ui.Tabs.SelectedIndex -eq $TabIx.Overview) {
         $name = $script:Current.Name
         if ($script:Tasks.Contains("proxy:$name") -or $script:Tasks.Contains("browser:$name") -or $script:ProxyResults.Contains($name)) { Show-Overview $script:Current }
     }
@@ -5431,7 +5767,7 @@ function Remove-EngineUi([string]$Version) {
     $dir = Join-Path $EngineRoot $Version
     $zip = @(Get-EngineInventory | Where-Object { $_.Version -eq $Version -and $_.Zip })
     $note = if ($zip.Count) { 'Архив в engine\archive\ сохранится — установить заново можно без интернета.' } else { 'Архива этой версии нет: вернуть можно только скачав заново.' }
-    $answer = Show-Dialog -Title "Удалить Camoufox $Version?" -Buttons @('Удалить', 'Отмена') -Danger `
+    $answer = Show-Dialog -Title "Удалить Camoufox ${Version}?" -Buttons @('Удалить', 'Отмена') -Danger `
         -Message "Папка engine\$Version будет удалена насовсем (не в корзину). Профили браузеров и личности не трогаются. $note"
     if ($answer.Index -ne 0) { return }
     try { Remove-Item -LiteralPath $dir -Recurse -Force } catch { Set-Status "Не удалено: $($_.Exception.Message) (браузер с этой версией открыт?)" 'err'; return }

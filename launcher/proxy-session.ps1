@@ -842,6 +842,45 @@ function Format-IpLogSubject($Entry) {
     return $parts -join ' · '
 }
 
+# База адресов — тот же журнал IP: где ещё встречался адрес $Ip, кроме своих записей
+# (личность $Name, туннель $Tunnel). Итог — по одному элементу на личность или туннель:
+# Kind (identity | tunnel), Subject, First, Last (время), Count. $Entries — уже прочитанный
+# журнал (иначе читается весь).
+function Find-IpUses([string]$Ip, [string]$Name, [string]$Tunnel, $Entries) {
+    if (-not $Ip) { return @() }
+    if ($null -eq $Entries) { $Entries = Read-ProxyJournal }
+    $map = [ordered]@{}
+    foreach ($e in @($Entries)) {
+        if (-not $e.ok -or [string]$e.ip -ne $Ip) { continue }
+        if ($Name -and [string]$e.name -eq $Name) { continue }
+        if ($Tunnel -and [string]$e.tunnel -eq $Tunnel) { continue }
+        if (-not $e.name -and -not $e.tunnel) { continue }
+        $key = if ($e.name) { "identity|$($e.name)" } else { "tunnel|$($e.tunnel)" }
+        $t = [string]$e.t
+        if (-not $map.Contains($key)) {
+            $k, $s = $key -split '\|', 2
+            $map[$key] = [pscustomobject]@{ Kind = $k; Subject = $s; First = $t; Last = $t; Count = 0 }
+        }
+        $u = $map[$key]
+        $u.Count++
+        if ($t -lt $u.First) { $u.First = $t }
+        if ($t -gt $u.Last) { $u.Last = $t }
+    }
+    return @($map.Values)
+}
+
+# «IP 1.2.3.4 уже встречался: у личности «a» (2026-12-06), у туннеля de (…)» или $null.
+function Format-IpUses([string]$Ip, $Uses) {
+    $list = @($Uses)
+    if (-not $list.Count) { return $null }
+    $parts = @($list | Select-Object -First 4 | ForEach-Object {
+        $when = ([string]$_.Last).Substring(0, [math]::Min(10, ([string]$_.Last).Length))
+        if ($_.Kind -eq 'identity') { "у личности «$($_.Subject)» ($when)" } else { "у туннеля $($_.Subject) ($when)" }
+    })
+    if ($list.Count -gt 4) { $parts += "и ещё $($list.Count - 4)" }
+    return "IP $Ip уже встречался: $($parts -join ', ')"
+}
+
 # Журнал IP с фильтром (новые сверху): Name — личность, Tunnel — туннель, Days — за сколько дней.
 function Get-IpLog([string]$Name, [string]$Tunnel, [int]$Days = 0, [int]$Count = 500) {
     $all = @(Read-ProxyJournal $Days | Where-Object {

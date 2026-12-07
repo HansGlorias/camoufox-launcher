@@ -20,11 +20,19 @@
     presets\tunnels.json (в git не хранится, входит в резервную копию):
       {
         "tunnels": {
-          "nl": { "link": "vless://...#Netherlands", "port": 10801, "title": "Netherlands" },
-          "de": { "link": "vless://...", "port": 10802, "subscription": "vpn" }
+          "nl": { "link": "vless://...#Netherlands", "port": 10801, "title": "Netherlands", "folder": "Европа" },
+          "de": { "link": "vless://...", "port": 10802, "subscription": "vpn", "folder": "vpn" }
         },
-        "subscriptions": { "vpn": { "url": "https://...", "updated": "2026-12-06 12:00" } }
+        "subscriptions": { "vpn": { "url": "https://...", "updated": "2026-12-06 12:00" } },
+        "retiredPorts": [10803]
       }
+
+    Порт туннеля задаётся при добавлении и дальше не меняется: удаление другого
+    туннеля номера не сдвигает. Порт удалённого туннеля попадает в retiredPorts и
+    новым туннелям не выдаётся: личность или программа, которой задали
+    socks5://127.0.0.1:10803, не уйдёт незаметно через другой сервер.
+    Личность с прокси socks5://127.0.0.1:<порт туннеля> (адрес скопирован из карточки
+    туннеля) считается личностью этого туннеля так же, как tunnel:имя.
 
     Ядро — общее для всех личностей этой машины, работает в фоне и после закрытия окна
     (остановить — «Остановить» в окне туннелей или -TunnelStop). Его файлы — в
@@ -361,11 +369,12 @@ function Test-TunnelName([string]$Name) { return $Name -match '^[\w.-]+$' -and $
 function Read-Tunnels {
     $key = $TunnelsFile + '|' + (Get-FileStamp $TunnelsFile)
     if ($script:TunnelsCache -and $script:TunnelsKey -eq $key) { return $script:TunnelsCache }
-    $res = [pscustomobject]@{ Path = $TunnelsFile; Exists = $false; Tunnels = [ordered]@{}; Subscriptions = [ordered]@{}; Errors = @() }
+    $res = [pscustomobject]@{ Path = $TunnelsFile; Exists = $false; Tunnels = [ordered]@{}; Subscriptions = [ordered]@{}; RetiredPorts = @(); Errors = @() }
     if (Test-Path -LiteralPath $TunnelsFile) {
         $res.Exists = $true
         try {
             $doc = Read-TunnelsDocument
+            $res.RetiredPorts = @($doc['retiredPorts'] | Where-Object { Test-Number $_ } | ForEach-Object { [int]$_ })
             foreach ($name in $doc['tunnels'].Keys) { $res.Tunnels[$name] = ConvertTo-Tunnel $name $doc['tunnels'][$name] }
             foreach ($name in $doc['subscriptions'].Keys) {
                 $s = $doc['subscriptions'][$name]
@@ -386,15 +395,16 @@ function Read-Tunnels {
 
 function ConvertTo-Tunnel([string]$Name, $Value) {
     $t = [pscustomobject]@{
-        Name = $Name; Link = $null; Port = $null; Title = ''; Subscription = $null; Note = $null; Missing = $false
+        Name = $Name; Link = $null; Port = $null; Title = ''; Subscription = $null; Note = $null; Missing = $false; Folder = ''
         Protocol = $null; Server = $null; ServerPort = $null; Kind = ''; Outbound = $null; Errors = @()
     }
     if (-not (Test-TunnelName $Name)) { $t.Errors += "имя '$Name': латиница, цифры, точка, дефис, _ (до 40 знаков)" }
     if ($Value -isnot [System.Collections.IDictionary]) { $t.Errors += 'нужен объект { link, port }'; return $t }
     foreach ($k in $Value.Keys) {
-        if ($k -notin 'link', 'port', 'title', 'subscription', 'note', 'missing' -and -not $k.StartsWith('_')) { $t.Errors += "неизвестное поле '$k' (есть link, port, title, subscription, note)" }
+        if ($k -notin 'link', 'port', 'title', 'subscription', 'note', 'missing', 'folder' -and -not $k.StartsWith('_')) { $t.Errors += "неизвестное поле '$k' (есть link, port, title, subscription, note, folder)" }
     }
     $t.Note = $Value['note']; $t.Subscription = $Value['subscription']; $t.Missing = [bool]$Value['missing']
+    $t.Folder = ConvertTo-TunnelFolderName ([string]$Value['folder'])
     $port = $Value['port']
     if (-not (Test-Number $port) -or $port -lt 1024 -or $port -gt 65535 -or [math]::Floor($port) -ne $port) { $t.Errors += 'port: целое число 1024..65535 (локальный порт туннеля)' }
     else { $t.Port = [int]$port }
@@ -417,7 +427,28 @@ function Read-TunnelsDocument {
         if ($null -eq $doc[$k]) { $doc[$k] = [ordered]@{} }
         if ($doc[$k] -isnot [System.Collections.IDictionary]) { throw "presets\tunnels.json: $k должен быть объектом" }
     }
+    if ($null -ne $doc['retiredPorts'] -and $doc['retiredPorts'] -isnot [System.Collections.IList]) { throw 'presets\tunnels.json: retiredPorts должен быть списком портов' }
     return $doc
+}
+
+# Порт удалённого туннеля — в retiredPorts: новым туннелям он больше не выдаётся.
+function Add-TunnelRetiredPort($Doc, $Port) {
+    if (-not (Test-Number $Port)) { return }
+    $list = @($Doc['retiredPorts'] | Where-Object { Test-Number $_ } | ForEach-Object { [int]$_ })
+    if ($list -notcontains [int]$Port) { $list += [int]$Port }
+    $Doc['retiredPorts'] = @($list | Sort-Object)
+}
+
+# Занятые порты документа: у туннелей и удалённых туннелей.
+function Get-TunnelTakenPorts($Doc) {
+    return @(@($Doc['tunnels'].Values | ForEach-Object { $_['port'] }) + @($Doc['retiredPorts']) | Where-Object { Test-Number $_ })
+}
+
+# Папка туннеля: строка без крайних пробелов и «/», до 60 знаков; пусто — без папки.
+function ConvertTo-TunnelFolderName([string]$Text) {
+    $f = ([string]$Text).Trim().Trim('/').Trim()
+    if ($f.Length -gt 60) { $f = $f.Substring(0, 60).Trim() }
+    return $f
 }
 
 # Пишется только по действию пользователя; прежний файл — в tunnels.json.bak.
@@ -426,6 +457,8 @@ function Write-TunnelsDocument($Doc) {
     if (Test-Path -LiteralPath $TunnelsFile) { Copy-Item -LiteralPath $TunnelsFile -Destination "$TunnelsFile.bak" -Force }
     $out = [ordered]@{ tunnels = $Doc['tunnels'] }
     if ($Doc['subscriptions'].Count) { $out['subscriptions'] = $Doc['subscriptions'] }
+    $retired = @($Doc['retiredPorts'] | Where-Object { Test-Number $_ } | ForEach-Object { [int]$_ })
+    if ($retired.Count) { $out['retiredPorts'] = $retired }
     $tmp = "$TunnelsFile.tmp"
     [IO.File]::WriteAllText($tmp, (ConvertTo-IdentityText $out), (New-Object Text.UTF8Encoding($false)))
     Move-Item -LiteralPath $tmp -Destination $TunnelsFile -Force
@@ -467,8 +500,9 @@ function Get-TunnelLinksFromText([string]$Text) {
 }
 
 # Добавляет туннели из ссылок. Имя — из названия в ссылке ($Name — для одной ссылки),
-# порт — свободный. Та же ссылка второй раз не добавляется. Итог: Added, Skipped, Failed.
-function Add-Tunnels([string]$Text, [string]$Name, [string]$Subscription) {
+# порт — свободный (порты удалённых туннелей не выдаются), $Folder — папка в списке.
+# Та же ссылка второй раз не добавляется. Итог: Added, Skipped, Failed.
+function Add-Tunnels([string]$Text, [string]$Name, [string]$Subscription, [string]$Folder) {
     $links = @(Get-TunnelLinksFromText $Text)
     if (-not $links.Count) { throw 'ни одной ссылки: нужны строки вида vless://…' }
     if ($Name -and $links.Count -gt 1) { throw 'имя задаётся только для одной ссылки' }
@@ -486,10 +520,12 @@ function Add-Tunnels([string]$Text, [string]$Name, [string]$Subscription) {
             if ($doc['tunnels'].Contains($Name)) { throw "туннель '$Name' уже есть" }
             $n = $Name
         } else { $n = Get-FreeTunnelName (Get-TunnelNameBase $p.Title $p.Protocol) @($doc['tunnels'].Keys) }
-        $port = Get-FreeTunnelPort @($doc['tunnels'].Values | ForEach-Object { $_['port'] })
+        $port = Get-FreeTunnelPort (Get-TunnelTakenPorts $doc)
         $v = [ordered]@{ link = $l; port = $port }
         if ($p.Title) { $v['title'] = $p.Title }
         if ($Subscription) { $v['subscription'] = $Subscription }
+        $f = ConvertTo-TunnelFolderName $Folder
+        if ($f) { $v['folder'] = $f }
         $doc['tunnels'][$n] = $v
         $known[$l] = $n
         $res.Added += [pscustomobject]@{ Name = $n; Port = $port; Title = $p.Title; Kind = $p.Kind; Server = $p.Server }
@@ -498,12 +534,57 @@ function Add-Tunnels([string]$Text, [string]$Name, [string]$Subscription) {
     return $res
 }
 
-# Личности, которые ссылаются на туннель.
+function Test-LocalHostName([string]$HostName) {
+    return $HostName -in '127.0.0.1', 'localhost', '::1', '0.0.0.0'
+}
+
+# Локальный порт туннеля -> имя (только исправные и с портом).
+function Get-TunnelPortMap {
+    $map = @{}
+    try { $all = Read-Tunnels } catch { return $map }
+    foreach ($t in $all.Tunnels.Values) { if ($t.Port -and -not $map.ContainsKey([int]$t.Port)) { $map[[int]$t.Port] = $t.Name } }
+    return $map
+}
+
+# Прокси вида socks5://127.0.0.1:<порт туннеля> (без логина) -> имя туннеля или $null.
+# Адрес скопирован из карточки туннеля — это тот же туннель, что tunnel:имя.
+function Find-TunnelByLocalProxy($Value, $PortMap) {
+    if ($null -eq $Value -or (Test-TunnelRefValue $Value)) { return $null }
+    if ($Value -is [string] -and $Value.Trim().StartsWith('@')) { return $null }
+    if ($Value -is [System.Collections.IDictionary] -and ($Value.Contains('account') -or $Value.Contains('tunnel'))) { return $null }
+    try { $spec = ConvertTo-ProxySpec $Value } catch { return $null }
+    if (-not $spec -or $spec.Username -or -not (Test-LocalHostName $spec.Host)) { return $null }
+    if (-not $PortMap) { $PortMap = Get-TunnelPortMap }
+    if ($PortMap.ContainsKey([int]$spec.Port)) { return $PortMap[[int]$spec.Port] }
+    return $null
+}
+
+# Порт удалённого туннеля в прокси личности: socks5://127.0.0.1:<порт> -> порт или $null.
+function Find-RetiredTunnelPort($Value) {
+    if ($null -eq $Value -or (Test-TunnelRefValue $Value)) { return $null }
+    if ($Value -is [string] -and $Value.Trim().StartsWith('@')) { return $null }
+    if ($Value -is [System.Collections.IDictionary] -and $Value.Contains('account')) { return $null }
+    try { $spec = ConvertTo-ProxySpec $Value } catch { return $null }
+    if (-not $spec -or -not (Test-LocalHostName $spec.Host)) { return $null }
+    try { $all = Read-Tunnels } catch { return $null }
+    if (@($all.RetiredPorts) -contains [int]$spec.Port -and -not @($all.Tunnels.Values | Where-Object { $_.Port -eq $spec.Port }).Count) { return [int]$spec.Port }
+    return $null
+}
+
+# Туннель прокси личности: по имени (tunnel:имя) или по локальному порту.
+function Get-DocTunnelName($Doc, $PortMap) {
+    $p = $Doc['proxy']
+    if (Test-TunnelRefValue $p) { try { return Get-TunnelRefName $p } catch { return $null } }
+    return Find-TunnelByLocalProxy $p $PortMap
+}
+
+# Личности, которые ссылаются на туннель (по имени или по его локальному порту).
 function Get-TunnelUsers([string]$Name) {
     $users = @()
+    $ports = Get-TunnelPortMap
     foreach ($n in @(Get-ProfileNames)) {
         try { $doc = Read-ProfileDocument (Get-IdentityPath $n) } catch { continue }
-        if ((Test-TunnelRefValue $doc['proxy']) -and $doc['proxy']['tunnel'] -eq $Name) { $users += $n }
+        if ((Get-DocTunnelName $doc $ports) -eq $Name) { $users += $n }
     }
     return $users
 }
@@ -511,23 +592,66 @@ function Get-TunnelUsers([string]$Name) {
 # Все туннели сразу: имя туннеля -> личности (один проход по файлам личностей).
 function Get-TunnelUsersMap {
     $map = @{}
+    $ports = Get-TunnelPortMap
     foreach ($n in @(Get-ProfileNames)) {
         try { $doc = Read-ProfileDocument (Get-IdentityPath $n) } catch { continue }
-        if (-not (Test-TunnelRefValue $doc['proxy'])) { continue }
-        try { $t = Get-TunnelRefName $doc['proxy'] } catch { continue }
+        $t = Get-DocTunnelName $doc $ports
+        if (-not $t) { continue }
         if (-not $map.ContainsKey($t)) { $map[$t] = @() }
         $map[$t] += $n
     }
     return $map
 }
 
+# Удаление: порт туннеля уходит в retiredPorts (не выдаётся другим), остальные туннели
+# сохраняют свои порты.
 function Remove-Tunnel([string]$Name) {
     $users = @(Get-TunnelUsers $Name)
     if ($users.Count) { throw "туннель '$Name' используют личности: $(Format-IdentityNameList $users). Сначала смените им прокси" }
     $doc = Read-TunnelsDocument
     if (-not $doc['tunnels'].Contains($Name)) { throw "туннеля '$Name' нет" }
+    Add-TunnelRetiredPort $doc $doc['tunnels'][$Name]['port']
     $doc['tunnels'].Remove($Name)
     Write-TunnelsDocument $doc
+}
+
+# Папка туннелей: пусто — убрать из папки. Итог — сколько туннелей перенесено.
+function Set-TunnelFolder([string[]]$Names, [string]$Folder) {
+    $doc = Read-TunnelsDocument
+    $f = ConvertTo-TunnelFolderName $Folder
+    $n = 0
+    foreach ($name in @($Names)) {
+        if (-not $doc['tunnels'].Contains($name)) { throw "туннеля '$name' нет" }
+        $v = $doc['tunnels'][$name]
+        if ($f) { $v['folder'] = $f } elseif ($v.Contains('folder')) { $v.Remove('folder') } else { continue }
+        $n++
+    }
+    if ($n) { Write-TunnelsDocument $doc }
+    return $n
+}
+
+# Переименование папки туннелей (в том числе слияние с существующей).
+function Rename-TunnelFolder([string]$Folder, [string]$NewName) {
+    $old = ConvertTo-TunnelFolderName $Folder
+    $new = ConvertTo-TunnelFolderName $NewName
+    if (-not $new) { throw 'введите имя папки' }
+    $doc = Read-TunnelsDocument
+    $n = 0
+    foreach ($v in $doc['tunnels'].Values) { if ((ConvertTo-TunnelFolderName ([string]$v['folder'])) -ceq $old) { $v['folder'] = $new; $n++ } }
+    if ($n) { Write-TunnelsDocument $doc }
+    return $n
+}
+
+# Папки туннелей по порядку появления: имя -> список туннелей; '' — без папки.
+function Get-TunnelFolders($All) {
+    if (-not $All) { $All = Read-Tunnels }
+    $map = [ordered]@{}
+    foreach ($t in $All.Tunnels.Values) {
+        $k = [string]$t.Folder
+        if (-not $map.Contains($k)) { $map[$k] = New-Object System.Collections.ArrayList }
+        [void]$map[$k].Add($t)
+    }
+    return $map
 }
 
 # Переименование: личности, которые ссылаются на туннель, переписываются на новое имя.
@@ -545,7 +669,9 @@ function Rename-Tunnel([string]$Name, [string]$NewName) {
     foreach ($u in $users) {
         $path = Get-IdentityPath $u
         $idoc = Read-ProfileDocument $path
-        $idoc['proxy']['tunnel'] = $NewName
+        # Личность с адресом 127.0.0.1:порт остаётся как есть: порт при переименовании не меняется.
+        if (-not (Test-TunnelRefValue $idoc['proxy'])) { continue }
+        $idoc['proxy'] = [ordered]@{ tunnel = $NewName }
         [void](Save-IdentityText $u (ConvertTo-IdentityText $idoc))
     }
     return $users
@@ -582,6 +708,9 @@ function Update-TunnelSubscription([string]$Name, [string]$Url, [string]$Text) {
     $res = [pscustomobject]@{ Added = @(); Updated = @(); Removed = @(); Kept = @(); Failed = @() }
     $mine = [ordered]@{}
     foreach ($n in $doc['tunnels'].Keys) { if ($doc['tunnels'][$n]['subscription'] -eq $Name) { $mine[$n] = $doc['tunnels'][$n] } }
+    # Новые туннели подписки — в ту же папку, что и прежние (первая найденная), иначе в папку с именем подписки.
+    $folder = @($mine.Values | ForEach-Object { ConvertTo-TunnelFolderName ([string]$_['folder']) } | Where-Object { $_ }) | Select-Object -First 1
+    if (-not $folder -and -not $mine.Count) { $folder = $Name }
     $seen = @{}
     foreach ($l in $links) {
         try { $p = ConvertFrom-TunnelLink $l } catch { $res.Failed += [pscustomobject]@{ Link = (Shorten $l 60); Error = $_.Exception.Message }; continue }
@@ -596,10 +725,11 @@ function Update-TunnelSubscription([string]$Name, [string]$Url, [string]$Text) {
             continue
         }
         $n = Get-FreeTunnelName (Get-TunnelNameBase $p.Title $p.Protocol) @($doc['tunnels'].Keys)
-        $port = Get-FreeTunnelPort @($doc['tunnels'].Values | ForEach-Object { $_['port'] })
+        $port = Get-FreeTunnelPort (Get-TunnelTakenPorts $doc)
         $v = [ordered]@{ link = $l; port = $port }
         if ($p.Title) { $v['title'] = $p.Title }
         $v['subscription'] = $Name
+        if ($folder) { $v['folder'] = $folder }
         $doc['tunnels'][$n] = $v
         $seen[$n] = $true
         $res.Added += [pscustomobject]@{ Name = $n; Port = $port; Title = $p.Title; Kind = $p.Kind; Server = $p.Server }
@@ -607,7 +737,7 @@ function Update-TunnelSubscription([string]$Name, [string]$Url, [string]$Text) {
     foreach ($n in @($mine.Keys)) {
         if ($seen.ContainsKey($n)) { continue }
         if (@(Get-TunnelUsers $n).Count) { $doc['tunnels'][$n]['missing'] = $true; $res.Kept += $n }
-        else { $doc['tunnels'].Remove($n); $res.Removed += $n }
+        else { Add-TunnelRetiredPort $doc $doc['tunnels'][$n]['port']; $doc['tunnels'].Remove($n); $res.Removed += $n }
     }
     $doc['subscriptions'][$Name] = [ordered]@{ url = $Url; updated = (Get-Date).ToString('yyyy-MM-dd HH:mm') }
     Write-TunnelsDocument $doc
@@ -620,7 +750,8 @@ function Remove-TunnelSubscription([string]$Name) {
     $used = @()
     foreach ($n in @($doc['tunnels'].Keys)) {
         if ($doc['tunnels'][$n]['subscription'] -ne $Name) { continue }
-        if (@(Get-TunnelUsers $n).Count) { $doc['tunnels'][$n].Remove('subscription'); $used += $n } else { $doc['tunnels'].Remove($n) }
+        if (@(Get-TunnelUsers $n).Count) { $doc['tunnels'][$n].Remove('subscription'); $used += $n }
+        else { Add-TunnelRetiredPort $doc $doc['tunnels'][$n]['port']; $doc['tunnels'].Remove($n) }
     }
     $doc['subscriptions'].Remove($Name)
     Write-TunnelsDocument $doc
@@ -884,7 +1015,12 @@ function Test-TunnelLive([string]$Name) {
         return [pscustomobject]@{ Name = $Name; Ok = $false; Error = ($_.Exception.Message + $(if ($tail.Count) { ' · журнал sing-box: ' + ($tail -join ' | ') } else { '' })) }
     }
     $info = Get-ProxyIpInfo $spec $exit.Ip $options
+    # База адресов (журнал IP): этот же выход у других туннелей и личностей — до записи своей строки.
+    # Личности этого туннеля выходят через него же: их записи — свои.
+    $own = @(Get-TunnelUsers $Name)
+    $seen = @(Find-IpUses $exit.Ip '' $Name | Where-Object { -not ($_.Kind -eq 'identity' -and $own -contains $_.Subject) })
     # Журнал IP: какой адрес выхода был у туннеля в этот день.
     [void](Add-IpLogEntry '' 'tunnel' $Name $info $true '' 'tunnel')
-    return [pscustomobject]@{ Name = $Name; Ok = $true; Ip = $exit.Ip; Ms = $exit.Ms; Info = $info; Text = (Format-ProxyIpInfo $info) }
+    return [pscustomobject]@{ Name = $Name; Ok = $true; Ip = $exit.Ip; Ms = $exit.Ms; Info = $info; Text = (Format-ProxyIpInfo $info)
+        Seen = $seen; SeenText = (Format-IpUses $exit.Ip $seen) }
 }

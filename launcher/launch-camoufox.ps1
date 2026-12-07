@@ -58,9 +58,14 @@
                           метка, первый IP, личность от camoucore и привязка; неудачные — в отчёте
       -New ... -Folder x  поместить новую личность (пакет) в папку; то же для -Generate
       -List [-Folder x]   список; с -Folder — только личности этой папки
-      -NewFolder x        создать пустую папку (папка живёт и пустой, пока её не удалят)
-      -RemoveFolder x     удалить папку: её личности переносятся в корень списка, сами не удаляются
+      -NewFolder x        создать пустую папку (папка живёт и пустой, пока её не удалят);
+                          вложенная — через «/»: -NewFolder "Работа/PH"
+      -RemoveFolder x     удалить папку вместе с вложенными: личности переносятся в родительскую
+                          папку (у папки верхнего уровня — в корень), сами не удаляются
+      -RenameFolder x -Folder y  переименовать или перенести папку вместе с вложенными
       -Profile x -Folder y   (без других режимов) переложить личность в папку; -Folder "" — в корень
+      -Profile x -Comment "текст" [-Tags "a, b"]  комментарий и теги личности ("" — снять);
+      -Folder y -Comment "текст" [-Tags "a, b"]   то же для папки. Видны в списке окна, поиск: #тег
       -ProxyLines -Proxy "@имя_записи country=id" -Count 10 [-LineFormat url|hpup|uphp]
                           N липких строк протокол://логин:пароль@хост:порт для программ вне
                           лаунчера (hpup — хост:порт:логин:пароль, uphp — логин:пароль@хост:порт)
@@ -109,9 +114,12 @@
       Туннели — локальные прокси поверх ссылок VPN-сервисов (presets\tunnels.json, ядро sing-box:
       install-runtime.cmd -SingBox). Личности задаётся -Proxy tunnel:имя (в окне — так же):
       -Tunnels            туннели, их порты 127.0.0.1:N и состояние ядра
-      -AddTunnel "vless://...#Название" [-TunnelName nl]  добавить ссылки (несколько — по строке,
-                          или путь к файлу со ссылками); имя — из названия в ссылке, порт — свободный
-      -RemoveTunnel x     удалить туннель (нельзя, пока на нём есть личности)
+      -AddTunnel "vless://...#Название" [-TunnelName nl] [-Folder y]  добавить ссылки (несколько — по
+                          строке, или путь к файлу со ссылками); имя — из названия в ссылке, порт —
+                          свободный и дальше не меняется
+      -Tunnels -TunnelName x -Folder y  папка туннеля в списке ("" — без папки)
+      -RemoveTunnel x     удалить туннель (нельзя, пока на нём есть личности, в том числе заданные
+                          адресом socks5://127.0.0.1:порт); его порт новым туннелям не выдаётся
       -RenameTunnel x -TunnelName y  переименовать; личности на нём переписываются на новое имя
       -CheckTunnel [-TunnelName x]  адрес выхода, страна и ASN каждого туннеля (или одного)
       -TunnelStart / -TunnelStop  запустить (перезапустить) или остановить ядро туннелей
@@ -208,6 +216,9 @@ param(
     [string]$Folder,
     [string]$NewFolder,
     [string]$RemoveFolder,
+    [string]$RenameFolder,
+    [AllowEmptyString()][string]$Comment,
+    [AllowEmptyString()][string]$Tags,
     [int]$Count = 0,
     [switch]$ProxyLines,
     [ValidateSet('url', 'hpup', 'uphp')][string]$LineFormat = 'url',
@@ -774,6 +785,10 @@ function Show-ProfileInfo([string]$Path) {
         }
     }
     if ($s.Mark) { Write-Host ('Метка    : ' + $IdentityMarks[$s.Mark].Title) }
+    $inFolder = Get-IdentityFolder $s.Name
+    if ($inFolder) { Write-Host ('Папка    : ' + $inFolder) }
+    if (@($s.Tags).Count) { Write-Host ('Теги     : ' + (Format-TagList $s.Tags)) }
+    if ($s.Note) { Write-Host ('Коммент. : ' + (($s.Note -split "`n") -join "`n           ")) }
     if ($s.BrowserDataDir) { Write-Host ('Прогрев  : ' + (Get-WarmupState $s).Text) }
     $res = Get-IdentityResultsState $s
     Write-Host ('Результаты: ' + $res.Text) -ForegroundColor $(if ($res.Error) { 'Red' } else { 'Gray' })
@@ -886,8 +901,10 @@ if ($ApplyProxy -and !$CheckProxy) { Fail 'используйте -ApplyProxy т
 if (($Proxy -or $Country -or $Locale) -and !$New -and !$ProxyLines) { Fail '-Proxy, -Country и -Locale — только для -New' }
 if ($EnglishFirst -and !$New) { Fail '-EnglishFirst — только для -New' }
 # -Profile x -Folder y без других режимов — переложить личность в папку.
-$folderScoped = $Passwords -or $TotpExport
-$folderMove = $PSBoundParameters.ContainsKey('Folder') -and $Profile -and !$New -and !$List -and !$Generate -and !$folderScoped
+$noteMode = $PSBoundParameters.ContainsKey('Comment') -or $PSBoundParameters.ContainsKey('Tags')
+# -Folder как цель: пароли и 2FA папки, комментарий и теги папки, перенос папки, папка туннеля.
+$folderScoped = $Passwords -or $TotpExport -or ($noteMode -and -not $Profile) -or $RenameFolder -or $AddTunnel -or $Tunnels
+$folderMove = $PSBoundParameters.ContainsKey('Folder') -and $Profile -and !$New -and !$List -and !$Generate -and !$folderScoped -and !$noteMode
 if ($PSBoundParameters.ContainsKey('Folder') -and !$New -and !$List -and !$Generate -and !$folderMove -and !$folderScoped) { Fail '-Folder — с -New, -Generate, -List, -Passwords, -TotpExport или с -Profile (переложить личность в папку)' }
 if ($folderScoped -and $Profile -and $PSBoundParameters.ContainsKey('Folder')) { Fail '-Profile и -Folder — по одному: личность или папка' }
 if (($ShowPasswords -or $Export) -and !$Passwords) { Fail '-ShowPasswords и -Export — только с -Passwords' }
@@ -917,14 +934,54 @@ if ($given.Count -gt 1) {
     Warn ("указано несколько режимов (" + ($given -join ', ') + "): выполняется " + $given[0])
 }
 
+# Комментарий и теги: -Profile x — личности, -Folder "Работа/PH" — папки. Не заданный ключ
+# сохраняет прежнее значение, пустая строка — снимает.
+if ($noteMode) {
+    try {
+        if ($Profile) {
+            if (-not (Test-Path -LiteralPath (Get-IdentityPath $Profile))) { Fail "личности '$Profile' нет" }
+            $cur = Get-ProfileSummary (Get-IdentityPath $Profile)
+            $n = if ($PSBoundParameters.ContainsKey('Comment')) { $Comment } else { $cur.Note }
+            $t = if ($PSBoundParameters.ContainsKey('Tags')) { $Tags } else { @($cur.Tags) }
+            $saved = Set-IdentityNote $Profile $n $t
+            if (-not $saved.Saved) { Fail ('не записано: ' + ($saved.Summary.Errors -join '; ')) }
+            $s = $saved.Summary
+            $what = "'$Profile'"
+        } elseif ($PSBoundParameters.ContainsKey('Folder')) {
+            $f = Resolve-FolderName (Read-FolderIndex) (ConvertTo-FolderName $Folder)
+            $cur = Get-FolderMeta $f
+            $n = if ($PSBoundParameters.ContainsKey('Comment')) { $Comment } else { $cur.Note }
+            $t = if ($PSBoundParameters.ContainsKey('Tags')) { $Tags } else { @($cur.Tags) }
+            Set-FolderMeta $f $n $t
+            $s = Get-FolderMeta $f
+            $what = "папка «$f»"
+        } else { Fail '-Comment и -Tags — с -Profile <имя> (личность) или -Folder <папка>' }
+    } catch { Fail $_.Exception.Message }
+    if ($Json) { [pscustomobject]@{ Note = $s.Note; Tags = @($s.Tags) } | ConvertTo-Json; return }
+    Write-Host ("{0}: {1}{2}" -f $what, $(if ($s.Note) { "комментарий «$(Shorten (($s.Note -split "`n")[0]) 60)»" } else { 'без комментария' }), $(if (@($s.Tags).Count) { ' · ' + (Format-TagList $s.Tags) } else { ', без тегов' })) -ForegroundColor Green
+    return
+}
+
+if ($RenameFolder) {
+    if (-not $PSBoundParameters.ContainsKey('Folder')) { Fail 'укажите новое имя или путь: -RenameFolder "старая" -Folder "новая" (вложенная — через /)' }
+    try {
+        $old = Resolve-FolderName (Read-FolderIndex) (ConvertTo-FolderName $RenameFolder)
+        $moved = Rename-IdentityFolder $old $Folder
+    } catch { Fail $_.Exception.Message }
+    Write-Host ("папка «{0}» → «{1}»{2}" -f $old, (ConvertTo-FolderName $Folder), $(if ($moved) { ", личностей: $moved" } else { '' })) -ForegroundColor Green
+    return
+}
+
 if ($NewFolder -or $RemoveFolder -or $folderMove) {
     try {
         if ($NewFolder) {
             $made = New-IdentityFolder $NewFolder
             if (-not $Json) { Write-Host "папка «$made» создана (пустая)" -ForegroundColor Green }
         } elseif ($RemoveFolder) {
-            $moved = Remove-IdentityFolder (ConvertTo-FolderName $RemoveFolder)
-            if (-not $Json) { Write-Host ("папка «{0}» удалена{1}" -f (ConvertTo-FolderName $RemoveFolder), $(if ($moved) { ", личностей в корень: $moved" } else { '' })) -ForegroundColor Green }
+            $rf = Resolve-FolderName (Read-FolderIndex) (ConvertTo-FolderName $RemoveFolder)
+            $moved = Remove-IdentityFolder $rf
+            $parent = Get-FolderParent $rf
+            if (-not $Json) { Write-Host ("папка «{0}» удалена вместе с вложенными{1}" -f $rf, $(if ($moved) { ", личностей $(if ($parent) { "в «$parent»" } else { 'в корень' }): $moved" } else { '' })) -ForegroundColor Green }
         } else {
             if (-not (Test-Path -LiteralPath (Get-IdentityPath $Profile))) { Fail "личности '$Profile' нет" }
             Set-IdentityFolder @($Profile) $Folder
@@ -1281,12 +1338,19 @@ function Write-TunnelList {
     $all = Read-Tunnels
     $all.Errors | ForEach-Object { Write-Host "ОШИБКА: $_" -ForegroundColor Red }
     if (-not $all.Tunnels.Count) { Write-Host "туннелей нет ($($all.Path)): -AddTunnel `"vless://...`"" }
-    foreach ($t in $all.Tunnels.Values) {
-        $color = if ($t.Errors.Count) { 'Yellow' } elseif ($t.Missing) { 'DarkYellow' } else { 'Green' }
-        Write-Host ('{0,-16} {1}:{2,-6} {3,-22} {4}:{5}  {6}' -f $t.Name, $TunnelHost, $t.Port, $t.Kind, $t.Server, $t.ServerPort, $t.Title) -ForegroundColor $color
-        if ($t.Subscription) { Write-Host "  подписка $($t.Subscription)$(if ($t.Missing) { ' · в подписке больше нет, оставлен для личностей' })" -ForegroundColor DarkGray }
-        $t.Errors | ForEach-Object { Write-Host "  ! $_" -ForegroundColor Yellow }
+    $users = Get-TunnelUsersMap
+    $folders = Get-TunnelFolders $all
+    foreach ($f in @(@($folders.Keys | Where-Object { $_ } | Sort-Object) + @($folders.Keys | Where-Object { -not $_ }))) {
+        if ($f -or $folders.Count -gt 1) { Write-Host "[$(if ($f) { $f } else { 'без папки' })]" -ForegroundColor Cyan }
+        foreach ($t in $folders[$f]) {
+            $color = if ($t.Errors.Count) { 'Yellow' } elseif ($t.Missing) { 'DarkYellow' } else { 'Green' }
+            Write-Host ('{0,-16} {1}:{2,-6} {3,-22} {4}:{5}  {6}' -f $t.Name, $TunnelHost, $t.Port, $t.Kind, $t.Server, $t.ServerPort, $t.Title) -ForegroundColor $color
+            if ($t.Subscription) { Write-Host "  подписка $($t.Subscription)$(if ($t.Missing) { ' · в подписке больше нет, оставлен для личностей' })" -ForegroundColor DarkGray }
+            if (@($users[$t.Name] | Where-Object { $_ }).Count) { Write-Host "  личности: $(@($users[$t.Name]) -join ', ')" -ForegroundColor DarkGray }
+            $t.Errors | ForEach-Object { Write-Host "  ! $_" -ForegroundColor Yellow }
+        }
     }
+    if (@($all.RetiredPorts).Count) { Write-Host "порты удалённых туннелей (не выдаются): $(@($all.RetiredPorts) -join ', ')" -ForegroundColor DarkGray }
     foreach ($s in $all.Subscriptions.Values) { Write-Host "подписка $($s.Name): обновлена $($s.Updated)" -ForegroundColor DarkGray }
     $st = Get-TunnelCoreState
     $core = if (-not $st.Installed) { 'sing-box не установлен: install-runtime.cmd -SingBox' } elseif ($st.Running) { "работает (PID $($st.Pid), с $($st.Started))" } else { 'остановлено: запустится само при проверке или запуске личности' }
@@ -1297,7 +1361,7 @@ if ($Tunnels -or $AddTunnel -or $RemoveTunnel -or $RenameTunnel -or $CheckTunnel
     try {
         if ($AddTunnel) {
             $text = if ((Test-Path -LiteralPath $AddTunnel -PathType Leaf)) { [IO.File]::ReadAllText((Resolve-Path -LiteralPath $AddTunnel).Path, [Text.Encoding]::UTF8) } else { $AddTunnel }
-            $r = Add-Tunnels $text $TunnelName
+            $r = Add-Tunnels $text $TunnelName '' $Folder
             if ($Json) { $r | ConvertTo-Json -Depth 4; return }
             foreach ($a in $r.Added) { Write-Host ("добавлен {0}: {1}:{2} -> {3} {4} {5}" -f $a.Name, $TunnelHost, $a.Port, $a.Kind, $a.Server, $a.Title) -ForegroundColor Green }
             foreach ($s in $r.Skipped) { Write-Host "уже есть: $($s.Name)" -ForegroundColor DarkGray }
@@ -1306,7 +1370,13 @@ if ($Tunnels -or $AddTunnel -or $RemoveTunnel -or $RenameTunnel -or $CheckTunnel
             if ($r.Failed.Count) { exit 1 }
             return
         }
-        if ($RemoveTunnel) { Remove-Tunnel $RemoveTunnel; Write-Host "туннель «$RemoveTunnel» удалён" -ForegroundColor Green; return }
+        if ($RemoveTunnel) { Remove-Tunnel $RemoveTunnel; Write-Host "туннель «$RemoveTunnel» удалён; порты других туннелей не изменились" -ForegroundColor Green; return }
+        # -Tunnels -TunnelName nl -Folder "Европа": папка туннеля в списке (пусто — без папки).
+        if ($Tunnels -and $TunnelName -and $PSBoundParameters.ContainsKey('Folder')) {
+            [void](Set-TunnelFolder @($TunnelName -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }) $Folder)
+            Write-Host $(if ($Folder.Trim()) { "туннель «$TunnelName» → папка «$($Folder.Trim())»" } else { "туннель «$TunnelName» — без папки" }) -ForegroundColor Green
+            return
+        }
         if ($RenameTunnel) {
             if (-not $TunnelName) { Fail 'укажите новое имя: -TunnelName' }
             $users = @(Rename-Tunnel $RenameTunnel $TunnelName)
@@ -1343,6 +1413,7 @@ if ($Tunnels -or $AddTunnel -or $RemoveTunnel -or $RenameTunnel -or $CheckTunnel
                 if ($c.Ok) {
                     Write-Host ("{0}: {1} ({2} мс)" -f $n, $c.Text, $c.Ms) -ForegroundColor Green
                     if ($c.Info.Hosting) { Write-Host '  адрес дата-центра: для регистраций хуже домашнего (резидентного) прокси' -ForegroundColor Yellow }
+                    if ($c.SeenText) { Write-Host "  $($c.SeenText)" -ForegroundColor Yellow }
                 } else { Write-Host "${n}: $($c.Error)" -ForegroundColor Red }
             }
             if ($Json) { $out | ConvertTo-Json -Depth 5 }
@@ -1353,7 +1424,8 @@ if ($Tunnels -or $AddTunnel -or $RemoveTunnel -or $RenameTunnel -or $CheckTunnel
             $all = Read-Tunnels
             [pscustomobject]@{
                 Path = $all.Path; Errors = @($all.Errors); Core = (Get-TunnelCoreState)
-                Tunnels = @($all.Tunnels.Values | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Port = $_.Port; Kind = $_.Kind; Server = $_.Server; ServerPort = $_.ServerPort; Title = $_.Title; Subscription = $_.Subscription; Missing = $_.Missing; Errors = @($_.Errors) } })
+                Tunnels = @($all.Tunnels.Values | ForEach-Object { [pscustomobject]@{ Name = $_.Name; Port = $_.Port; Kind = $_.Kind; Server = $_.Server; ServerPort = $_.ServerPort; Title = $_.Title; Subscription = $_.Subscription; Folder = $_.Folder; Missing = $_.Missing; Errors = @($_.Errors) } })
+                RetiredPorts = @($all.RetiredPorts)
             } | ConvertTo-Json -Depth 5
             return
         }
@@ -1387,7 +1459,7 @@ if ($CheckProxy) {
             $o['Pin'] = $check.Pin; $o['PinCreated'] = $check.PinCreated; $o['Warnings'] = @($check.Warnings); $o['Attempts'] = @($check.Attempts)
             $o['Region'] = $check.Info.Region; $o['Filter'] = $check.Filter; $o['Learned'] = $check.Learned; $o['Owners'] = @($check.Owners)
             $o['DroppedState'] = $check.DroppedState; $o['Repinned'] = $check.Repinned
-        }
+        } else { $o['Warnings'] = @($check.Warnings); $o['Seen'] = @($check.Seen) }
         [pscustomobject]$o | ConvertTo-Json -Depth 4
         return
     }
@@ -1407,7 +1479,7 @@ if ($CheckProxy) {
             Write-Host '  журнал:' -ForegroundColor DarkGray
             foreach ($e in $recent) { Write-Host ('    {0} {1} {2} {3}{4}' -f $e.t, $(if ($e.ok) { '+' } else { '-' }), $e.label, $(if ($e.ip) { $e.ip } else { '—' }), $(if ($e.why) { "  $($e.why)" } else { '' })) -ForegroundColor DarkGray }
         }
-    }
+    } else { $check.Warnings | Where-Object { $_ } | ForEach-Object { Write-Host "  ! $_" -ForegroundColor Yellow } }
     if (-not $check.Diff.Count) {
         if ($check.Geo) { Write-Host 'личность сходится с прокси' } else { Write-Host 'WebRTC-адрес сходится; пояс и координаты не проверены (нет страны)' -ForegroundColor Yellow }
         return

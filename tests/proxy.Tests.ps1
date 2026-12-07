@@ -850,3 +850,24 @@ Describe 'Привязка: базы координат расходятся (Te
         (Resolve-IdentityProxySession 'g1' -NewIp).Ip | Should Be '110.137.9.59'
     }
 }
+
+Describe 'База адресов (журнал IP): повторы IP' {
+    It 'Find-IpUses: другие личности и туннели с тем же IP, свои записи и неудачные — не в счёт' {
+        $e = @(
+            [pscustomobject]@{ t = '2026-12-01 10:00:00'; name = 'a'; ip = '1.2.3.4'; ok = $true }
+            [pscustomobject]@{ t = '2026-12-02 10:00:00'; name = 'a'; ip = '1.2.3.4'; ok = $true }
+            [pscustomobject]@{ t = '2026-12-03 10:00:00'; name = ''; tunnel = 'nl'; ip = '1.2.3.4'; ok = $true }
+            [pscustomobject]@{ t = '2026-12-03 11:00:00'; name = 'b'; tunnel = 'nl'; ip = '1.2.3.4'; ok = $true }
+            [pscustomobject]@{ t = '2026-12-04 10:00:00'; name = 'c'; ip = '1.2.3.4'; ok = $false }
+            [pscustomobject]@{ t = '2026-12-04 10:00:00'; name = 'd'; ip = '9.9.9.9'; ok = $true }
+        )
+        $u = @(Find-IpUses '1.2.3.4' 'b' '' $e)
+        @($u | ForEach-Object { "$($_.Kind):$($_.Subject):$($_.Count)" }) -join ',' | Should Be 'identity:a:2,tunnel:nl:1'
+        $u[0].First | Should Be '2026-12-01 10:00:00'
+        $u[0].Last | Should Be '2026-12-02 10:00:00'
+        @(Find-IpUses '1.2.3.4' '' 'nl' $e | ForEach-Object { $_.Subject }) -join ',' | Should Be 'a'
+        @(Find-IpUses '5.5.5.5' 'x' '' $e).Count | Should Be 0
+        Format-IpUses '1.2.3.4' $u | Should Be 'IP 1.2.3.4 уже встречался: у личности «a» (2026-12-02), у туннеля nl (2026-12-03)'
+        Format-IpUses '1.2.3.4' @() | Should BeNullOrEmpty
+    }
+}

@@ -242,6 +242,79 @@ Describe 'Личность на туннеле' {
     }
 }
 
+Describe 'Туннель по локальному порту, неизменные порты, папки' {
+    It 'личность с socks5://127.0.0.1:<порт туннеля> — личность туннеля: сводка, список личностей, запрет удаления' {
+        $TunnelsFile = Join-Path $TestDrive 'tp1\tunnels.json'
+        $ProfilesDir = Join-Path $TestDrive 'ids-tp1'
+        [void](Add-Tunnels (@("vless://$Uuid@a.example.com:443#A", "vless://$Uuid@b.example.com:443#B") -join "`n"))
+        $portB = (Read-Tunnels).Tunnels['b'].Port
+        New-TestIdentity $ProfilesDir 'by-port' "socks5://127.0.0.1:$portB"
+        New-TestIdentity $ProfilesDir 'by-dict' ([ordered]@{ server = "socks5://localhost:$portB" })
+        New-TestIdentity $ProfilesDir 'with-login' "socks5://u:p@127.0.0.1:$portB"
+        $s = Get-ProfileSummary (Join-Path $ProfilesDir 'by-port.json')
+        $s.Tunnel | Should Be 'b'
+        $s.Proxy.Tunnel | Should Be 'b'
+        $s.ProxyText | Should Be "socks5://127.0.0.1:$portB"
+        (@(Get-TunnelUsers 'b') | Sort-Object) -join ',' | Should Be 'by-dict,by-port'
+        ((Get-TunnelUsersMap)['b'] | Sort-Object) -join ',' | Should Be 'by-dict,by-port'
+        { Remove-Tunnel 'b' } | Should Throw 'используют личности'
+        Find-TunnelByLocalProxy "http://127.0.0.1:$portB" | Should Be 'b'
+        Find-TunnelByLocalProxy 'socks5://127.0.0.1:1' | Should BeNullOrEmpty
+        Find-TunnelByLocalProxy 'tunnel:b' | Should BeNullOrEmpty
+        # Переименование не трогает личность с адресом: порт тот же.
+        @(Rename-Tunnel 'b' 'bee') -join ',' | Should Match 'by-port'
+        (Read-ProfileDocument (Join-Path $ProfilesDir 'by-port.json'))['proxy'] | Should Be "socks5://127.0.0.1:$portB"
+        (Get-ProfileSummary (Join-Path $ProfilesDir 'by-port.json')).Tunnel | Should Be 'bee'
+    }
+    It 'Set-IdentityProxy и генератор записывают адрес порта туннеля как tunnel:имя' {
+        $TunnelsFile = Join-Path $TestDrive 'tp2\tunnels.json'
+        $ProfilesDir = Join-Path $TestDrive 'ids-tp2'
+        [void](Add-Tunnels "vless://$Uuid@a.example.com:443#A" 'nl')
+        $port = (Read-Tunnels).Tunnels['nl'].Port
+        New-TestIdentity $ProfilesDir 'p' $null
+        (Set-IdentityProxy 'p' "socks5://127.0.0.1:$port").Saved | Should Be $true
+        $doc = Read-ProfileDocument (Join-Path $ProfilesDir 'p.json')
+        $doc['proxy']['tunnel'] | Should Be 'nl'
+    }
+    It 'удаление не сдвигает порты; порт удалённого туннеля не выдаётся снова и отмечается у личности' {
+        $TunnelsFile = Join-Path $TestDrive 'tp3\tunnels.json'
+        $ProfilesDir = Join-Path $TestDrive 'ids-tp3'
+        [void](Add-Tunnels (@("vless://$Uuid@a.example.com:443#A", "vless://$Uuid@b.example.com:443#B", "vless://$Uuid@c.example.com:443#C") -join "`n"))
+        $before = @{}; foreach ($t in (Read-Tunnels).Tunnels.Values) { $before[$t.Name] = $t.Port }
+        Remove-Tunnel 'b'
+        $all = Read-Tunnels
+        $all.Tunnels['a'].Port | Should Be $before['a']
+        $all.Tunnels['c'].Port | Should Be $before['c']
+        @($all.RetiredPorts) -contains $before['b'] | Should Be $true
+        $d = (Add-Tunnels "vless://$Uuid@d.example.com:443#D").Added[0]
+        $d.Port | Should Not Be $before['b']
+        $d.Port | Should Not Be $before['a']
+        $d.Port | Should Not Be $before['c']
+        (Get-Content -Raw $TunnelsFile) | Should Match 'retiredPorts'
+        New-TestIdentity $ProfilesDir 'old' "socks5://127.0.0.1:$($before['b'])"
+        $s = Get-ProfileSummary (Join-Path $ProfilesDir 'old.json')
+        $s.Tunnel | Should BeNullOrEmpty
+        ($s.Warnings -join ' ') | Should Match 'порт удалённого туннеля'
+    }
+    It 'папки туннелей: задать, переименовать, убрать; подписка кладёт туннели в папку со своим именем' {
+        $TunnelsFile = Join-Path $TestDrive 'tp4\tunnels.json'
+        $ProfilesDir = Join-Path $TestDrive 'ids-tp4'
+        [void](Add-Tunnels (@("vless://$Uuid@a.example.com:443#A", "vless://$Uuid@b.example.com:443#B") -join "`n") '' '' ' Европа ')
+        (Read-Tunnels).Tunnels['a'].Folder | Should Be 'Европа'
+        Set-TunnelFolder @('b') 'Азия' | Should Be 1
+        $f = Get-TunnelFolders
+        @($f.Keys | Sort-Object) -join ',' | Should Be 'Азия,Европа'
+        Rename-TunnelFolder 'Европа' 'EU' | Should Be 1
+        (Read-Tunnels).Tunnels['a'].Folder | Should Be 'EU'
+        Set-TunnelFolder @('a') '' | Should Be 1
+        (Read-Tunnels).Tunnels['a'].Folder | Should Be ''
+        $sub = ConvertTo-TestBase64 "vless://$Uuid@s.example.com:443#S"
+        [void](Update-TunnelSubscription 'vpn' 'https://example.invalid/sub' $sub)
+        (Read-Tunnels).Tunnels['s'].Folder | Should Be 'vpn'
+        { Set-TunnelFolder @('nope') 'x' } | Should Throw "туннеля 'nope' нет"
+    }
+}
+
 Describe 'Конфиг ядра sing-box' {
     $TunnelsFile = Join-Path $TestDrive 'tc\tunnels.json'
     $links = @(

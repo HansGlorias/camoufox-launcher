@@ -202,3 +202,87 @@ Describe 'Удалённые личности: список и восстано�
         Test-Path -LiteralPath (Get-IdentityPath 'b1') | Should Be $true
     }
 }
+
+Describe 'Вложенные папки' {
+    $ProfilesDir = Use-FolderDir 'fn1' @('a1', 'a2', 'b1', 'c1')
+    $FoldersPath = Join-Path $ProfilesDir '.folders'
+
+    It 'путь через «/»: части без пробелов и пустых, родительские папки появляются сами, порядок — деревом' {
+        ConvertTo-FolderName ' Работа /  PH / ' | Should Be 'Работа/PH'
+        { ConvertTo-FolderName ('x' * 61 + '/y') } | Should Throw '60'
+        New-IdentityFolder 'Работа/PH/Манила' | Should Be 'Работа/PH/Манила'
+        New-IdentityFolder 'Архив' | Should Be 'Архив'
+        New-IdentityFolder 'Работа B' | Should Be 'Работа B'
+        @(Get-FolderNames) -join '|' | Should Be 'Архив|Работа|Работа/PH|Работа/PH/Манила|Работа B'
+        Get-FolderParent 'Работа/PH' | Should Be 'Работа'
+        Get-FolderLeaf 'Работа/PH' | Should Be 'PH'
+        Get-FolderDepth 'Работа/PH/Манила' | Should Be 2
+        Test-FolderWithin 'Работа/PH' 'Работа' | Should Be $true
+        Test-FolderWithin 'Работа B' 'Работа' | Should Be $false
+    }
+    It 'регистр частей пути — по существующим папкам' {
+        Set-IdentityFolder @('a1') 'работа/ph'
+        Get-IdentityFolder 'a1' | Should Be 'Работа/PH'
+        { New-IdentityFolder 'работа/ph' } | Should Throw 'уже есть'
+    }
+    It 'перенос папки вместе с вложенными, свёрнутыми и комментарием; в свою вложенную — нельзя' {
+        Set-IdentityFolder @('a2') 'Работа/PH/Манила'
+        Set-IdentityFolderCollapsed @('Работа/PH/Манила') $true
+        Set-FolderMeta 'Работа/PH' 'для Outlook' 'outlook, #PH, Outlook'
+        (Get-FolderMeta 'Работа/PH').Tags -join ',' | Should Be 'outlook,PH'
+        { Rename-IdentityFolder 'Работа' 'Работа/Старое' } | Should Throw 'вложенную'
+        Rename-IdentityFolder 'Работа/PH' 'Архив/PH' | Should Be 2
+        Get-IdentityFolder 'a1' | Should Be 'Архив/PH'
+        Get-IdentityFolder 'a2' | Should Be 'Архив/PH/Манила'
+        $index = Read-FolderIndex
+        $index.Collapsed -contains 'Архив/PH/Манила' | Should Be $true
+        (Get-FolderMeta 'Архив/PH').Note | Should Be 'для Outlook'
+        $index.Folders -contains 'Работа/PH' | Should Be $false
+        $index.Folders -contains 'Работа' | Should Be $true
+        (Read-FoldersFile)['meta']['Архив/PH']['tags'] -join ',' | Should Be 'outlook,PH'
+    }
+    It 'удаление папки: вложенные удаляются, личности — в родительскую папку' {
+        Set-IdentityFolder @('b1') 'Архив'
+        Remove-IdentityFolder 'Архив/PH' | Should Be 2
+        Get-IdentityFolder 'a1' | Should Be 'Архив'
+        Get-IdentityFolder 'a2' | Should Be 'Архив'
+        (Read-FolderIndex).Folders -contains 'Архив/PH/Манила' | Should Be $false
+        (Get-FolderMeta 'Архив/PH').Note | Should Be ''
+        Remove-IdentityFolder 'Архив' | Should Be 3
+        Get-IdentityFolder 'a1' | Should Be ''
+    }
+}
+
+Describe 'Комментарий и теги личности' {
+    $ProfilesDir = Use-FolderDir 'fn2' @('n1', 'n2')
+    $FoldersPath = Join-Path $ProfilesDir '.folders'
+
+    It 'теги: запятая и точка с запятой, «#» убирается, повторы без учёта регистра отбрасываются' {
+        @(ConvertTo-TagList ' #outlook; PH, Outlook ,, прогрет ') -join '|' | Should Be 'outlook|PH|прогрет'
+        @(ConvertTo-TagList @('a', 'A', 'b')) -join '|' | Should Be 'a|b'
+        { ConvertTo-TagList ('x' * 41) } | Should Throw '40'
+        Format-TagList @('a', 'b') | Should Be '#a #b'
+    }
+    It 'Set-IdentityNote пишет note и tags в начало файла, сводка их видит, пустые — удаляют поля' {
+        $saved = Set-IdentityNote 'n1' "Outlook`r`nвторая строка" 'outlook, PH'
+        $saved.Saved | Should Be $true
+        $doc = Read-ProfileDocument (Get-IdentityPath 'n1')
+        @($doc.Keys)[0] | Should Be 'note'
+        $doc['tags'] -join ',' | Should Be 'outlook,PH'
+        $s = Get-ProfileSummary (Get-IdentityPath 'n1')
+        $s.Note | Should Be "Outlook`nвторая строка"
+        @($s.Tags) -join ',' | Should Be 'outlook,PH'
+        $s.Config['timezone'] | Should Be 'Asia/Jakarta'
+        @(Get-AllTags) -join ',' | Should Be 'outlook,PH'
+        [void](Set-IdentityNote 'n1' '' '')
+        $doc = Read-ProfileDocument (Get-IdentityPath 'n1')
+        $doc.Contains('note') | Should Be $false
+        $doc.Contains('tags') | Should Be $false
+    }
+    It 'неверные поля в файле — замечание, а не ошибка' {
+        [IO.File]::WriteAllText((Get-IdentityPath 'n2'), (ConvertTo-IdentityText ([ordered]@{ note = 5; config = [ordered]@{ timezone = 'Asia/Jakarta' } })))
+        $s = Get-ProfileSummary (Get-IdentityPath 'n2')
+        @($s.Errors).Count | Should Be 0
+        ($s.Warnings -join ' ') | Should Match 'note'
+    }
+}

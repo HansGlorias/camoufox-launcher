@@ -271,13 +271,14 @@
       <Setter Property="Template">
         <Setter.Value>
           <ControlTemplate TargetType="GroupItem">
-            <Expander IsExpanded="{Binding Items[0].FolderOpen, Mode=OneTime}" Tag="{Binding Name}" Margin="0,4,0,2">
+            <Expander IsExpanded="{Binding Items[0].FolderOpen, Mode=OneTime}" Tag="{Binding Name}" Margin="{Binding Items[0].FolderIndent}">
               <Expander.Template>
                 <ControlTemplate TargetType="Expander">
                   <DockPanel>
                     <ToggleButton DockPanel.Dock="Top" IsChecked="{Binding IsExpanded, RelativeSource={RelativeSource TemplatedParent}, Mode=TwoWay}"
                                   Tag="folderHeader" Background="Transparent" AllowDrop="True" ToolTipService.InitialShowDelay="1500"
-                                  Cursor="Hand" FocusVisualStyle="{x:Null}" ToolTip="Щелчок — свернуть или развернуть; правый клик — меню папки; сюда можно перетащить личности">
+                                  Cursor="Hand" FocusVisualStyle="{x:Null}" ToolTip="{Binding Items[0].FolderTip}"
+                                  AutomationProperties.Name="{Binding Name}">
                       <ToggleButton.Template>
                         <ControlTemplate TargetType="ToggleButton">
                           <Border x:Name="hb" Background="{TemplateBinding Background}" CornerRadius="6" Padding="6,5,8,5">
@@ -291,8 +292,10 @@
                       <StackPanel Orientation="Horizontal">
                         <TextBlock x:Name="chev" FontFamily="{StaticResource IconFont}" FontSize="10" Text="&#xE70D;" Foreground="{StaticResource DimBrush}" Margin="0,2,8,0"/>
                         <TextBlock FontFamily="{StaticResource IconFont}" FontSize="13" Text="&#xE8B7;" Foreground="{StaticResource WarnBrush}" Margin="0,1,8,0"/>
-                        <TextBlock Text="{Binding Name}" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}"/>
+                        <TextBlock Text="{Binding Items[0].FolderLabel}" FontWeight="SemiBold" Foreground="{StaticResource TextBrush}"/>
                         <TextBlock Text="{Binding Items[0].FolderCountText}" Foreground="{StaticResource MutedBrush}" FontSize="12" Margin="8,1,0,0"/>
+                        <TextBlock Text="{Binding Items[0].FolderNote}" Visibility="{Binding Items[0].FolderNoteVis}" Foreground="{StaticResource DimBrush}"
+                                   FontSize="11.5" Margin="8,1,0,0" TextTrimming="CharacterEllipsis" MaxWidth="200"/>
                       </StackPanel>
                     </ToggleButton>
                     <ContentPresenter x:Name="body" Margin="10,0,0,0"/>
@@ -757,6 +760,8 @@
                                    Margin="0,1,8,0" VerticalAlignment="Center" Cursor="Hand" Background="Transparent" ToolTip="избранное"/>
                         <TextBlock Text="{Binding Name}" FontWeight="SemiBold" TextTrimming="CharacterEllipsis"/>
                         <Ellipse Width="7" Height="7" Fill="#4ACB82" Margin="8,1,0,0" VerticalAlignment="Center" Visibility="{Binding RunningVis}" ToolTip="браузер запущен"/>
+                        <TextBlock Text="&#xE90A;" FontFamily="Segoe MDL2 Assets" FontSize="11" Foreground="{StaticResource DimBrush}" Margin="8,2,0,0"
+                                   VerticalAlignment="Center" Visibility="{Binding NoteVis}" ToolTip="{Binding NoteTip}" Background="Transparent"/>
                       </StackPanel>
                       <Border Grid.Column="1" CornerRadius="4" Padding="7,1,7,2" Background="{Binding PillBg}" VerticalAlignment="Center">
                         <TextBlock Text="{Binding StateText}" Foreground="{Binding PillFg}" FontSize="11"/>
@@ -965,7 +970,13 @@
                     <!-- Режим camoucore -->
                     <StackPanel x:Name="GenCamouFields">
                       <TextBlock Style="{StaticResource Label}" Text="Прокси: socks5://логин:пароль@хост:порт, http://…, учётная запись: @dataimpulse country=id asn=7713 или туннель: tunnel:nl  (пусто — без прокси)" TextWrapping="Wrap"/>
-                      <TextBox x:Name="GenProxy" Style="{StaticResource Field}" FontFamily="Consolas"/>
+                      <Grid>
+                        <Grid.ColumnDefinitions><ColumnDefinition/><ColumnDefinition Width="Auto"/></Grid.ColumnDefinitions>
+                        <TextBox x:Name="GenProxy" Style="{StaticResource Field}" FontFamily="Consolas"/>
+                        <Button x:Name="GenProxyPick" Grid.Column="1" Style="{StaticResource Btn}" Margin="8,0,0,0" Content="Выбрать…"
+                                AutomationProperties.Name="Выбрать прокси"
+                                ToolTip="Туннель или учётная запись из списка: подставляется tunnel:имя или @учётная_запись"/>
+                      </Grid>
                       <TextBlock x:Name="GenProxyError" Foreground="{StaticResource ErrBrush}" FontSize="12" Margin="2,4,0,0" TextWrapping="Wrap"/>
                       <Button x:Name="GenBatchBtn" Style="{StaticResource BtnGhost}" HorizontalAlignment="Left" Margin="-6,2,0,0"
                               ToolTip="Сразу несколько личностей по учётной записи прокси: у каждой свой IP, провайдер и регион — раздел «Прокси»">

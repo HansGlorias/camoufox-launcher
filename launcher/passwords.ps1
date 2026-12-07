@@ -352,7 +352,11 @@ function Get-ScopeIdentityNames([string]$Profile, $Folder) {
     if ($null -eq $Folder) { return $all }
     $want = ConvertTo-FolderName ([string]$Folder)
     $map = Get-IdentityFolders
-    return @($all | Where-Object { $(if ($map.Contains($_)) { $map[$_] } else { '' }) -ceq $want })
+    # Папка — вместе с вложенными; '' — только личности без папки.
+    return @($all | Where-Object {
+        $f = if ($map.Contains($_)) { $map[$_] } else { '' }
+        if ($want) { Test-FolderWithin $f $want } else { -not $f }
+    })
 }
 
 # Лёгкие сводки для чтения паролей: имя и папка профиля браузера (без проверки личности).

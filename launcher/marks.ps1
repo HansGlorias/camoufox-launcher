@@ -340,10 +340,39 @@ function Test-SamePath([string]$A, [string]$B) {
     return [string]::Equals($A, $B, [StringComparison]::OrdinalIgnoreCase)
 }
 
-# Открытый браузер личности, который принимает адреса: процесс или $null.
+# Процессы движка, в командной строке которых есть путь профиля: Pid, Exe, NoRemote.
+function Get-ProfileBrowserProcesses([string]$Dir) {
+    if (-not $Dir) { return @() }
+    $full = try { [IO.Path]::GetFullPath($Dir).TrimEnd('\') } catch { $Dir }
+    $out = @()
+    try {
+        foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='camoufox.exe'" -ErrorAction Stop)) {
+            $cmd = [string]$p.CommandLine
+            if (-not $cmd -or $cmd.IndexOf($full, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
+            # Дочерние процессы содержимого (-contentproc) окна приёма команд не создают.
+            if ($cmd -match '\s-contentproc\b') { continue }
+            $out += [pscustomobject]@{ Pid = [uint32]$p.ProcessId; Exe = [string]$p.ExecutablePath; NoRemote = [bool]($cmd -match '\s-no-remote\b') }
+        }
+    } catch { }
+    return $out
+}
+
+# Открытый браузер личности, который принимает адреса: Pid, Profile (строка профиля
+# из класса окна — её и нужно передать второму запуску), Exe или $null. Сначала по
+# пути профиля; не совпал (регистр, короткое имя 8.3, другая запись пути) — по
+# процессу, у которого этот путь в командной строке.
 function Get-IdentityRemoteBrowser($Summary) {
     if (-not $Summary.BrowserDataDir) { return $null }
-    return @(Get-RemoteBrowsers | Where-Object { Test-SamePath $_.Profile $Summary.BrowserDataDir }) | Select-Object -First 1
+    $remotes = @(Get-RemoteBrowsers)
+    $hit = @($remotes | Where-Object { Test-SamePath $_.Profile $Summary.BrowserDataDir }) | Select-Object -First 1
+    $procs = @(Get-ProfileBrowserProcesses $Summary.BrowserDataDir)
+    if (-not $hit) {
+        $pids = @($procs | ForEach-Object { $_.Pid })
+        $hit = @($remotes | Where-Object { $pids -contains $_.Pid }) | Select-Object -First 1
+    }
+    if (-not $hit) { return $null }
+    $exe = @($procs | Where-Object { $_.Pid -eq $hit.Pid -and $_.Exe } | ForEach-Object { $_.Exe }) | Select-Object -First 1
+    return [pscustomobject]@{ Pid = $hit.Pid; Profile = $hit.Profile; Exe = $exe }
 }
 
 # Адреса — во вкладки уже открытого браузера личности: второй запуск движка с
@@ -351,14 +380,24 @@ function Get-IdentityRemoteBrowser($Summary) {
 function Open-IdentityUrlsInBrowser($Summary, [string[]]$Urls) {
     if (-not @($Urls).Count) { throw 'нет адресов' }
     if (-not (Test-BrowserProfileInUse $Summary.BrowserDataDir)) { throw "браузер личности '$($Summary.Name)' не открыт" }
-    if (-not (Get-IdentityRemoteBrowser $Summary)) {
-        throw "браузер личности '$($Summary.Name)' запущен прежней версией лаунчера и не принимает адреса: закройте его и запустите снова"
+    $remote = Get-IdentityRemoteBrowser $Summary
+    if (-not $remote) {
+        $procs = @(Get-ProfileBrowserProcesses $Summary.BrowserDataDir)
+        if (@($procs | Where-Object { $_.NoRemote }).Count) {
+            throw "браузер личности '$($Summary.Name)' запущен прежней версией лаунчера (-no-remote) и не принимает адреса: закройте его и запустите снова"
+        }
+        if (-not $procs.Count) {
+            throw "профиль личности '$($Summary.Name)' занят, но процесс браузера не найден: закройте браузер или удалите parent.lock в $($Summary.BrowserDataDir)"
+        }
+        throw "браузер личности '$($Summary.Name)' (PID $(@($procs | ForEach-Object { $_.Pid }) -join ', ')) не создал окно приёма команд: закройте его и запустите снова"
     }
-    $exe = (Resolve-Path $ExePath).Path
+    # Тот же exe, что у открытого браузера: после смены движка $ExePath указывает на другой.
+    $exe = if ($remote.Exe -and (Test-Path -LiteralPath $remote.Exe)) { $remote.Exe } else { (Resolve-Path $ExePath).Path }
     $psi = New-Object Diagnostics.ProcessStartInfo
     $psi.FileName = $exe
     $psi.WorkingDirectory = Split-Path $exe
-    $parts = @('-profile', $Summary.BrowserDataDir)
+    # Строка профиля точно как в классе окна приёма команд: по ней второй запуск его находит.
+    $parts = @('-profile', $remote.Profile)
     foreach ($u in $Urls) { $parts += '-new-tab'; $parts += $u }
     $psi.Arguments = (@($parts | ForEach-Object { ConvertTo-ProcessArgument $_ }) -join ' ')
     $psi.UseShellExecute = $false

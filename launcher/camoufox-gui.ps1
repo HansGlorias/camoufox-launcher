@@ -125,6 +125,44 @@ function New-Text([string]$Text, [string]$Brush = 'TextBrush', [double]$Size = 1
     return $tb
 }
 
+# Текст, который можно выделить мышью и скопировать (Ctrl+C или меню «Копировать»):
+# TextBox только для чтения без рамки и фона, на вид — как New-Text.
+$script:SelectableTemplate = $null
+function New-SelectableText([string]$Text, [string]$Brush = 'TextBrush', [double]$Size = 13, [switch]$Mono) {
+    if (-not $script:SelectableTemplate) {
+        $script:SelectableTemplate = [System.Windows.Markup.XamlReader]::Parse(
+            '<ControlTemplate xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation" TargetType="TextBox">' +
+            '<ScrollViewer x:Name="PART_ContentHost" xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml" Background="Transparent" Focusable="False" ' +
+            'HorizontalScrollBarVisibility="Hidden" VerticalScrollBarVisibility="Hidden"/></ControlTemplate>')
+    }
+    $tb = New-Object System.Windows.Controls.TextBox
+    $tb.Template = $script:SelectableTemplate
+    $tb.Text = $Text
+    $tb.IsReadOnly = $true
+    $tb.IsReadOnlyCaretVisible = $false
+    $tb.Background = [System.Windows.Media.Brushes]::Transparent
+    $tb.BorderThickness = 0
+    $tb.Padding = 0
+    $tb.Foreground = Get-Brush $Brush
+    $tb.FontSize = $Size
+    $tb.TextWrapping = 'Wrap'
+    $tb.SelectionBrush = Get-Brush 'AccentBrush'
+    if ($Mono) { $tb.FontFamily = 'Consolas' }
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('MenuDark')
+    $copy = New-MenuItem 'Копировать' 0xE8C8 { param($box) Copy-SelectableText $box } -Argument $tb
+    [void]$menu.Items.Add($copy)
+    $tb.ContextMenu = $menu
+    return $tb
+}
+
+# Выделенное или (ничего не выделено) всё значение — в буфер обмена.
+function Copy-SelectableText($Box) {
+    $text = if ($Box.SelectionLength) { $Box.SelectedText } else { $Box.Text }
+    [System.Windows.Clipboard]::SetText($text)
+    Set-Status "Скопировано: $(Shorten $text 80)" 'ok'
+}
+
 # $OnClick получает $Argument: замыкания (GetNewClosure) не видят функций скрипта,
 # поэтому данные для обработчика едут в Tag кнопки.
 function New-Button([string]$Text, [string]$Glyph, [scriptblock]$OnClick, $Argument, [string]$Style = 'Btn') {
@@ -177,7 +215,8 @@ function New-Card([string]$Title, $Rows, [string]$Tone = '') {
             [void]$grid.ColumnDefinitions.Add($c1); [void]$grid.ColumnDefinitions.Add($c2)
             $k = New-Text ([string]$row.K) 'DimBrush' 12.5
             $value = if ($null -eq $row.V -or [string]$row.V -eq '') { '—' } else { [string]$row.V }
-            $v = New-Text $value 'TextBrush' 13 -Mono:([bool]$row.Mono)
+            # Адреса, имена туннелей и другие значения моноширинным шрифтом можно выделить и скопировать.
+            $v = if ($row.Mono -and $value -ne '—') { New-SelectableText $value 'TextBrush' 13 -Mono } else { New-Text $value 'TextBrush' 13 -Mono:([bool]$row.Mono) }
             [System.Windows.Controls.Grid]::SetColumn($v, 1)
             [void]$grid.Children.Add($k); [void]$grid.Children.Add($v)
             [void]$stack.Children.Add($grid)
@@ -357,24 +396,26 @@ function Update-List([string]$SelectName) {
     $favorites = $script:Favorites
     $folders = $script:Folders
     $known = @($script:FolderList)
-    if ($explicit -and $folders.Contains($SelectName) -and $script:FolderCollapsed[$folders[$SelectName]]) {
-        Set-FolderCollapsedUi @($folders[$SelectName]) $false
-    }
-    # Личности по папкам: папки по алфавиту, личности без папки — после; внутри — избранные первыми.
+    if ($explicit -and $folders.Contains($SelectName)) { Expand-FolderPathUi $folders[$SelectName] }
+    # Личности по папкам: папки деревом (вложенная — под родительской, по алфавиту), личности
+    # без папки — после; внутри — избранные первыми.
     $byFolder = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
     foreach ($s in @($script:Summaries | Sort-Object @{ Expression = { -not ($favorites -ccontains $_.Name) } }, Name)) {
         $folder = if ($folders.Contains($s.Name)) { $folders[$s.Name] } else { '' }
-        if ($folder -and $known -cnotcontains $folder) { $known += $folder }
+        if ($folder -and $known -cnotcontains $folder) { $known += @(Get-FolderAncestors $folder) + $folder }
         if (-not $byFolder.ContainsKey($folder)) { $byFolder[$folder] = New-Object System.Collections.ArrayList }
         [void]$byFolder[$folder].Add($s)
     }
-    $order = @($known | Select-Object -Unique | Sort-Object) + @('')
+    $tree = @(Get-FolderTreeOrder $known)
+    $order = $tree + @('')
 
-    $items = New-Object System.Collections.ArrayList
+    # Первый проход: строки каждой папки с учётом поиска и фильтров.
+    $rowsBy = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
     $shown = 0
     foreach ($folder in $order) {
         $members = if ($byFolder.ContainsKey($folder)) { @($byFolder[$folder]) } else { @() }
         $rows = New-Object System.Collections.ArrayList
+        $meta = if ($folder) { $script:FolderMeta[$folder] } else { $null }
         foreach ($s in $members) {
             $favorite = $favorites -ccontains $s.Name
             $keep = $dirty -and $s.Name -ceq $script:EditorName
@@ -382,7 +423,9 @@ function Update-List([string]$SelectName) {
                 if ($ui.OnlyFavorites.IsChecked -and -not $favorite) { continue }
                 if ($ui.OnlyIssues.IsChecked -and $s.State -eq 'ok') { continue }
                 if ($query) {
-                    $haystack = @($s.Name, $s.LangList, $s.TimeZone, $s.OS, $s.GPU, $folder) -join ' '
+                    # Поиск — и по комментарию и тегам личности и её папки (#тег).
+                    $haystack = @($s.Name, $s.LangList, $s.TimeZone, $s.OS, $s.GPU, $folder, $s.Note, (Format-TagList $s.Tags),
+                        $(if ($meta) { $meta['note'] }), $(if ($meta) { Format-TagList $meta['tags'] })) -join ' '
                     if ($haystack.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -lt 0) { continue }
                 }
             }
@@ -394,6 +437,7 @@ function Update-List([string]$SelectName) {
                 if ($s.LangTag -ne '—') { $sub += $s.LangTag }
                 if ($s.TimeZone -ne '—') { $sub += $s.TimeZone }
                 if ($s.OS -ne 'хост') { $sub += $s.OS }
+                if (@($s.Tags).Count) { $sub += (Format-TagList $s.Tags) }
             }
             $visibility = if ($script:Running[$s.Name]) { [System.Windows.Visibility]::Visible } else { [System.Windows.Visibility]::Collapsed }
             [void]$rows.Add([pscustomobject]@{
@@ -403,27 +447,45 @@ function Update-List([string]$SelectName) {
                 PillBg = (Get-Brush $style[0]); PillFg = (Get-Brush $style[1]); RunningVis = $visibility
                 StarGlyph = $(if ($favorite) { [string][char]0xE735 } else { [string][char]0xE734 })
                 StarBrush = (Get-Brush $(if ($favorite) { 'WarnBrush' } else { 'MutedBrush' }))
+                NoteTip = $(if ($s.Note) { $s.Note } else { $null }); NoteVis = $(if ($s.Note) { 'Visible' } else { 'Collapsed' })
                 Folder = $folder; FolderOpen = -not $script:FolderCollapsed[$folder]; FolderCountText = ''
                 IsPlaceholder = $false; RowVis = 'Visible'; HintVis = 'Collapsed'; RootHeaderVis = 'Collapsed'
                 Summary = $s
             })
         }
         $shown += $rows.Count
+        $rowsBy[$folder] = @{ Rows = $rows; Members = $members.Count }
+    }
+
+    # Второй проход: заголовки и заглушки. Папка внутри свёрнутой не показывается; папка
+    # без своих строк, но с вложенными — заголовок без подписи «пусто».
+    $items = New-Object System.Collections.ArrayList
+    foreach ($folder in $order) {
+        $entry = $rowsBy[$folder]
+        $rows = $entry.Rows
         if ($folder) {
-            # Пустая папка (или все её личности отфильтрованы) — заглушка; при поиске
-            # пустые папки видны, только если их имя подходит под запрос.
+            if (@(Get-FolderAncestors $folder | Where-Object { $script:FolderCollapsed[$_] }).Count) { continue }
+            $nested = @($tree | Where-Object { $_.StartsWith($folder + '/', [StringComparison]::Ordinal) })
+            $nestedRows = 0; $nestedMembers = 0
+            foreach ($n in $nested) { $nestedRows += $rowsBy[$n].Rows.Count; $nestedMembers += $rowsBy[$n].Members }
+            $nameHit = $query -and $folder.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0
             if (-not $rows.Count) {
-                if ($members.Count) { continue }
-                if ($filtered -and -not ($query -and $folder.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0)) { continue }
+                if ($entry.Members -and -not $nestedRows) { continue }
+                if ($filtered -and -not $nestedRows -and -not $nameHit) { continue }
                 [void]$rows.Add([pscustomobject]@{
                     Name = ''; Label = "пустая папка $folder"; Sub = ''; StateText = ''; PillBg = $null; PillFg = $null; RunningVis = 'Collapsed'
-                    MarkBrush = $null; MarkVis = 'Collapsed'; MarkTitle = ''
+                    MarkBrush = $null; MarkVis = 'Collapsed'; MarkTitle = ''; NoteTip = $null; NoteVis = 'Collapsed'
                     StarGlyph = ''; StarBrush = $null; Folder = $folder; FolderOpen = -not $script:FolderCollapsed[$folder]
-                    FolderCountText = '0'; IsPlaceholder = $true; RowVis = 'Collapsed'; HintVis = 'Visible'; RootHeaderVis = 'Collapsed'; Summary = $null
+                    FolderCountText = ''; IsPlaceholder = $true; RowVis = 'Collapsed'
+                    HintVis = $(if ($nested.Count) { 'Collapsed' } else { 'Visible' }); RootHeaderVis = 'Collapsed'; Summary = $null
                 })
-            } else {
-                $count = if ($rows.Count -lt $members.Count) { "$($rows.Count) из $($members.Count)" } else { [string]$members.Count }
-                foreach ($r in $rows) { $r.FolderCountText = $count }
+            }
+            $own = if (-not $rows[0].IsPlaceholder -and $rows.Count -lt $entry.Members) { "$($rows.Count) из $($entry.Members)" } elseif ($rows[0].IsPlaceholder) { '0' } else { [string]$entry.Members }
+            $countText = if ($nestedMembers) { "$own · во вложенных $nestedMembers" } else { $own }
+            $header = Get-FolderHeaderProps $folder
+            foreach ($r in $rows) {
+                $r.FolderCountText = $countText
+                foreach ($k in $header.Keys) { $r | Add-Member -NotePropertyName $k -NotePropertyValue $header[$k] -Force }
             }
         }
         foreach ($r in $rows) { [void]$items.Add($r) }
@@ -475,6 +537,28 @@ function Import-FolderIndexUi {
     $script:FolderList = @($index.Folders)
     $script:FolderCollapsed = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
     foreach ($f in $index.Collapsed) { $script:FolderCollapsed[$f] = $true }
+    $script:FolderMeta = New-Object System.Collections.Hashtable ([StringComparer]::Ordinal)
+    foreach ($k in $index.Meta.Keys) { $script:FolderMeta[$k] = $index.Meta[$k] }
+}
+
+# Заголовок папки в списке: последняя часть пути с отступом по глубине, теги и комментарий.
+function Get-FolderHeaderProps([string]$Folder) {
+    $depth = Get-FolderDepth $Folder
+    $meta = $script:FolderMeta[$Folder]
+    $note = if ($meta) { [string]$meta['note'] } else { '' }
+    $tags = if ($meta) { Format-TagList $meta['tags'] } else { '' }
+    $short = (@($tags, (($note -split "`n")[0])) | Where-Object { $_ }) -join ' · '
+    $tip = @("Папка «$Folder»")
+    if ($tags) { $tip += "Теги: $tags" }
+    if ($note) { $tip += $note }
+    $tip += 'Щелчок — свернуть или развернуть; правый клик — меню папки; сюда можно перетащить личности'
+    return @{
+        FolderLabel = (Get-FolderLeaf $Folder)
+        # Строкой: привязка WPF переводит её в Thickness сама (структура в свойстве PSObject не переводится).
+        FolderIndent = "$(16 * $depth),4,0,2"
+        FolderNote = (Shorten $short 70); FolderNoteVis = $(if ($short) { 'Visible' } else { 'Collapsed' })
+        FolderTip = ($tip -join "`n")
+    }
 }
 
 # ---- карточка личности ------------------------------------------------
@@ -547,6 +631,42 @@ function Show-Selected {
     Show-CurrentTab
 }
 
+function New-NoteCard($s) {
+    $rows = @()
+    $folder = if ($script:Folders.Contains($s.Name)) { $script:Folders[$s.Name] } else { '' }
+    if ($s.Note) { $rows += New-SelectableText $s.Note 'TextBrush' 13 }
+    if (@($s.Tags).Count) {
+        $wrap = New-Object System.Windows.Controls.WrapPanel
+        $wrap.Margin = '0,4,0,0'
+        foreach ($t in $s.Tags) { [void]$wrap.Children.Add((New-Chip "#$t" '')) }
+        $rows += $wrap
+    }
+    if (-not $s.Note -and -not @($s.Tags).Count) { $rows += New-Text 'Нет. Комментарий и теги видны в списке и находятся поиском (#тег).' 'DimBrush' 12.5 }
+    if ($folder) {
+        $fm = $script:FolderMeta[$folder]
+        $chain = @(@(Get-FolderAncestors $folder) + $folder)
+        $line = "Папка: $($chain -join ' › ')"
+        if ($fm) {
+            $extra = (@((Format-TagList $fm['tags']), (([string]$fm['note'] -split "`n")[0])) | Where-Object { $_ }) -join ' · '
+            if ($extra) { $line += " — $(Shorten $extra 120)" }
+        }
+        $ft = New-Text $line 'DimBrush' 12
+        $ft.Margin = '0,6,0,0'
+        $rows += $ft
+    }
+    $bar = New-Object System.Windows.Controls.WrapPanel
+    $bar.Margin = '0,8,0,0'
+    $edit = New-Button $(if ($s.Note -or @($s.Tags).Count) { 'Изменить…' } else { 'Добавить…' }) ([string][char]0xE70F) { param($n) Edit-IdentityNoteUi $n } $s.Name
+    $edit.Margin = '0,0,8,0'
+    [void]$bar.Children.Add($edit)
+    if ($folder) {
+        $fb = New-Button 'Комментарий папки…' ([string][char]0xE8B7) { param($f) Edit-FolderNoteUi $f } $folder 'BtnGhost'
+        [void]$bar.Children.Add($fb)
+    }
+    $rows += $bar
+    return New-Card 'Комментарий и теги' $rows
+}
+
 function Show-Overview($s) {
     $panel = $script:Ui.OverviewPanel
     $panel.Children.Clear()
@@ -599,6 +719,9 @@ function Show-Overview($s) {
     [void]$panel.Children.Add($complete)
     $chips.Margin = '0,0,0,6'
     [void]$panel.Children.Add($chips)
+
+    # Комментарий и теги личности (и папки, в которой она лежит) — над карточками.
+    [void]$panel.Children.Add((New-NoteCard $s))
 
     $cards = @()
     $script:ProxyCardEl = New-ProxyCard $s
@@ -1787,10 +1910,53 @@ function Start-PlannedIdentity($Plan) {
 # Тёмный модальный диалог. Первая кнопка — основная (Enter), последняя — отмена (Esc).
 # -WithInput -InputText — поле ввода с начальным текстом; -Validate { param($text, $context) } возвращает
 # текст ошибки, '' (нельзя, но молча) или $null (можно). Итог: @{ Index; Text }, Index -1 — закрыли.
+# Меню выбора прокси под кнопкой $Anchor: туннели (по папкам) и учётные записи;
+# выбранное подставляется в поле $Box (tunnel:имя или @учётная_запись).
+function Show-ProxyPickMenu($Anchor, $Box) {
+    $menu = New-Object System.Windows.Controls.ContextMenu
+    $menu.Style = $script:Window.FindResource('MenuDark')
+    $all = $null
+    try { $all = Read-Tunnels } catch { }
+    $users = @{}
+    try { $users = Get-TunnelUsersMap } catch { }
+    $pick = { param($a) $a.Box.Text = $a.Text; [void]$a.Box.Focus(); $a.Box.CaretIndex = $a.Box.Text.Length }
+    $newItem = {
+        param($t)
+        $n = @($users[$t.Name] | Where-Object { $_ }).Count
+        $label = "tunnel:$($t.Name)" + $(if ($t.Title) { " · $($t.Title)" } else { '' }) + $(if ($t.Port) { " · :$($t.Port)" } else { '' }) + $(if ($n) { " · личностей: $n" } else { '' })
+        $it = New-MenuItem $label 0xE71B $pick -Enabled (-not $t.Errors.Count) -Argument @{ Box = $Box; Text = "tunnel:$($t.Name)" }
+        if ($t.Errors.Count) { $it.ToolTip = $t.Errors -join '; ' }
+        elseif ($n) { $it.ToolTip = "Уже на этом туннеле: $(Format-IdentityNameList $users[$t.Name]). У личностей одного туннеля один IP выхода" }
+        return $it
+    }
+    if ($all -and $all.Tunnels.Count) {
+        $folders = Get-TunnelFolders $all
+        foreach ($f in $folders.Keys) {
+            if (-not $f) { continue }
+            $sub = New-MenuItem "$f ($($folders[$f].Count))" 0xE8B7 {}
+            foreach ($t in $folders[$f]) { [void]$sub.Items.Add((& $newItem $t)) }
+            [void]$menu.Items.Add($sub)
+        }
+        if ($folders.Contains('')) { foreach ($t in $folders['']) { [void]$menu.Items.Add((& $newItem $t)) } }
+    } else {
+        [void]$menu.Items.Add((New-MenuItem 'Туннелей нет: раздел «Прокси» → «Туннели»' 0xE71B {} -Enabled $false))
+    }
+    $accounts = @()
+    try { $accounts = @((Read-ProxyAccounts).Accounts.Keys) } catch { }
+    if ($accounts.Count) {
+        [void]$menu.Items.Add((New-MenuSeparator))
+        foreach ($a in $accounts) { [void]$menu.Items.Add((New-MenuItem "@$a (учётная запись, допишите фильтр)" 0xE77B $pick -Argument @{ Box = $Box; Text = "@$a " })) }
+    }
+    $menu.PlacementTarget = $Anchor
+    $menu.Placement = 'Bottom'
+    $menu.IsOpen = $true
+}
+
 function Show-Dialog {
     param(
         [string]$Title, [string]$Message, [string[]]$Buttons = @('OK', 'Отмена'),
-        [string]$InputText, [switch]$WithInput, [scriptblock]$Validate, $Context, [switch]$Danger
+        [string]$InputText, [switch]$WithInput, [scriptblock]$Validate, $Context, [switch]$Danger,
+        [switch]$ProxyPicker
     )
     $xaml = @'
 <Window xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
@@ -1804,6 +1970,7 @@ function Show-Dialog {
       <TextBlock x:Name="DTitle" FontSize="16" FontWeight="SemiBold" Foreground="#E7E9EC" TextWrapping="Wrap"/>
       <TextBlock x:Name="DMessage" Margin="0,10,0,0" TextWrapping="Wrap" Foreground="#B4BCC6" LineHeight="19"/>
       <TextBox x:Name="DInput" Margin="0,14,0,0" Visibility="Collapsed"/>
+      <ContentControl x:Name="DExtra" Margin="0,6,0,0"/>
       <TextBlock x:Name="DError" Foreground="#FF6F6F" FontSize="12" Margin="2,6,0,0" TextWrapping="Wrap"/>
       <StackPanel x:Name="DButtons" Orientation="Horizontal" HorizontalAlignment="Right" Margin="0,12,0,0"/>
     </StackPanel>
@@ -1852,6 +2019,13 @@ function Show-Dialog {
         $box.Add_TextChanged({ Update-DialogValidation })
         $dialog.Add_ContentRendered({ [void]$script:Dlg.Input.Focus(); $script:Dlg.Input.SelectAll() })
         Update-DialogValidation
+        if ($ProxyPicker) {
+            $pickBtn = New-Button 'Выбрать туннель или учётную запись…' ([string][char]0xE71B) { param($b) Show-ProxyPickMenu $b $script:Dlg.Input } $null 'BtnGhost'
+            $pickBtn.Tag.Argument = $pickBtn
+            $pickBtn.HorizontalAlignment = 'Left'
+            $pickBtn.Margin = '-6,0,0,0'
+            $dialog.FindName('DExtra').Content = $pickBtn
+        }
     }
     if ($script:Window.IsLoaded) { $dialog.Owner = $script:Window } else { $dialog.WindowStartupLocation = 'CenterScreen' }
     [void]$dialog.ShowDialog()
@@ -2174,6 +2348,102 @@ function Show-ResultDialog([string]$Name) {
     $entry = Add-IdentityResult $s $values.Service $values.Outcome $values.Note
     Set-Status ("Результат записан: {0} · {1} — {2}" -f $Name, $entry.service, $ResultOutcomes[$values.Outcome].Title) 'ok'
     Show-Selected
+}
+
+# ---- комментарий и теги -------------------------------------------------
+
+# Диалог «Комментарий и теги»: многострочный комментарий, теги через запятую, щелчок по
+# тегу из уже заданных дописывает его. Итог — @{ Note; Tags } или $null (отмена).
+function Show-NoteDialog([string]$Title, [string]$Note, $Tags) {
+    $stack = New-Object System.Windows.Controls.StackPanel
+    $label = { param($t) $l = New-Text $t 'DimBrush' 12; $l.Margin = '0,8,0,4'; $l }
+    $noteBox = New-Object System.Windows.Controls.TextBox
+    $noteBox.Style = $script:Window.FindResource('Field')
+    $noteBox.AcceptsReturn = $true
+    $noteBox.TextWrapping = 'Wrap'
+    $noteBox.Height = 96
+    $noteBox.VerticalContentAlignment = 'Top'
+    $noteBox.VerticalScrollBarVisibility = 'Auto'
+    $noteBox.Text = $Note
+    [System.Windows.Automation.AutomationProperties]::SetName($noteBox, 'Комментарий')
+    $tagBox = New-Object System.Windows.Controls.TextBox
+    $tagBox.Style = $script:Window.FindResource('Field')
+    $tagBox.Text = (@($Tags | Where-Object { $_ }) -join ', ')
+    [System.Windows.Automation.AutomationProperties]::SetName($tagBox, 'Теги')
+    $err = New-Text '' 'ErrBrush' 12
+    $err.Margin = '0,6,0,0'
+    [void]$stack.Children.Add((& $label 'Комментарий (до 2000 знаков): для чего личность или папка, учётные записи, договорённости'))
+    [void]$stack.Children.Add($noteBox)
+    [void]$stack.Children.Add((& $label 'Теги через запятую, например: outlook, PH, прогрет. Поиск по списку: #тег'))
+    [void]$stack.Children.Add($tagBox)
+    $known = @()
+    try { $known = @(Get-AllTags) } catch { }
+    if ($known.Count) {
+        [void]$stack.Children.Add((& $label 'Уже заданные теги (щелчок — добавить):'))
+        $wrap = New-Object System.Windows.Controls.WrapPanel
+        foreach ($t in ($known | Select-Object -First 40)) {
+            $b = New-Button "#$t" '' { param($a) $cur = @(ConvertTo-TagList $a.Box.Text); if (-not @($cur | Where-Object { $_ -ieq $a.Tag }).Count) { $a.Box.Text = (@($cur) + $a.Tag) -join ', ' } } @{ Box = $tagBox; Tag = $t } 'BtnGhost'
+            $b.Margin = '0,0,4,4'
+            $b.Padding = '6,2,6,2'
+            [void]$wrap.Children.Add($b)
+        }
+        [void]$stack.Children.Add($wrap)
+    }
+    [void]$stack.Children.Add($err)
+    $script:NoteDlg = @{ Note = $noteBox; Tags = $tagBox; Error = $err; Result = $null }
+    $noteBox.Add_Loaded({ [void]$script:NoteDlg.Note.Focus(); $script:NoteDlg.Note.CaretIndex = $script:NoteDlg.Note.Text.Length })
+    $choice = Show-PanelDialog $Title $stack @('Сохранить', 'Отмена') {
+        param($index)
+        $d = $script:NoteDlg
+        try {
+            $d.Result = @{ Note = (ConvertTo-NoteText $d.Note.Text); Tags = @(ConvertTo-TagList $d.Tags.Text) }
+            return $false
+        } catch { $d.Error.Text = $_.Exception.Message; return $true }
+    } 560
+    $result = if ($choice -eq 0) { $script:NoteDlg.Result } else { $null }
+    $script:NoteDlg = $null
+    return $result
+}
+
+function Edit-IdentityNoteUi([string]$Name) {
+    if ((Test-EditorDirty) -and $script:EditorName -ceq $Name) { Set-Status 'Сначала сохраните или отмените правку в JSON' 'warn'; return }
+    $s = Get-ProfileSummary (Get-IdentityPath $Name)
+    $r = Show-NoteDialog "Комментарий и теги «$Name»" $s.Note $s.Tags
+    if (-not $r) { return }
+    $saved = Set-IdentityNote $Name $r.Note $r.Tags
+    if (-not $saved.Saved) { Set-Status ('Не записано: ' + ($saved.Summary.Errors -join '; ')) 'err'; return }
+    Import-Summaries $Name
+    Set-Status ("«$Name»: " + $(if ($r.Note -or $r.Tags.Count) { "комментарий и теги сохранены$(if ($r.Tags.Count) { ' · ' + (Format-TagList $r.Tags) })" } else { 'комментарий и теги сняты' })) 'ok'
+}
+
+# Теги нескольким личностям сразу: дописываются к их тегам (комментарии не меняются).
+function Add-TagsToIdentitiesUi([string[]]$Names) {
+    $answer = Show-Dialog -Title "Добавить теги: личностей $($Names.Count)" -WithInput -InputText '' -Buttons @('Добавить', 'Отмена') `
+        -Message 'Теги через запятую. Они дописываются к тегам каждой выбранной личности; комментарии и прежние теги не меняются.' `
+        -Validate { param($text) try { if (-not @(ConvertTo-TagList $text).Count) { return '' }; return $null } catch { return $_.Exception.Message } }
+    if ($answer.Index -ne 0) { return }
+    $add = @(ConvertTo-TagList $answer.Text)
+    $done = 0; $failed = @()
+    foreach ($n in $Names) {
+        if ((Test-EditorDirty) -and $script:EditorName -ceq $n) { $failed += "«$n» (несохранённая правка JSON)"; continue }
+        try {
+            $s = Get-ProfileSummary (Get-IdentityPath $n)
+            $saved = Set-IdentityNote $n $s.Note (@($s.Tags) + $add)
+            if ($saved.Saved) { $done++ } else { $failed += "«$n»" }
+        } catch { $failed += "«$n»: $($_.Exception.Message)" }
+    }
+    Import-Summaries $(if ($script:Current) { $script:Current.Name })
+    Set-Status ("Теги $(Format-TagList $add) добавлены личностям: $done" + $(if ($failed.Count) { "; не записано: $($failed -join ', ')" } else { '' })) $(if ($failed.Count) { 'warn' } else { 'ok' })
+}
+
+function Edit-FolderNoteUi([string]$Folder) {
+    $m = Get-FolderMeta $Folder
+    $r = Show-NoteDialog "Комментарий и теги папки «$Folder»" $m.Note $m.Tags
+    if (-not $r) { return }
+    try { Set-FolderMeta $Folder $r.Note $r.Tags } catch { Set-Status "Не записано: $($_.Exception.Message)" 'err'; return }
+    Update-FolderStateUi
+    Update-List
+    Set-Status ("Папка «$Folder»: " + $(if ($r.Note -or $r.Tags.Count) { "комментарий и теги сохранены$(if ($r.Tags.Count) { ' · ' + (Format-TagList $r.Tags) })" } else { 'комментарий и теги сняты' })) 'ok'
 }
 
 # ---- пароли и 2FA -------------------------------------------------------
@@ -3011,6 +3281,7 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
             (New-MenuItem "Выбрано личностей: $($selected.Count)" 0xE762 { } -Enabled:$false)
             (New-MenuSeparator)
             (New-MarkSubmenu $selected)
+            (New-MenuItem 'Добавить теги выбранным…' 0xE70F { param($n) Add-TagsToIdentitiesUi $n } -Argument $selected)
             (New-MoveToFolderMenu $selected)
             (New-MenuItem 'Убрать из папки' 0xE8B7 { param($n) Set-FolderUi $n '' } -Enabled:([bool]$inFolders) -Argument $selected)
             (New-MenuItem 'Новая папка с ними…' 0xE8F4 { param($n) [void](New-FolderUi $n) } -Argument $selected)
@@ -3035,6 +3306,7 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
         (New-MenuSeparator)
         (New-MenuItem $(if ($favorite) { 'Убрать из избранного' } else { 'В избранное' }) $(if ($favorite) { 0xE735 } else { 0xE734 }) { Switch-Favorite $script:Current.Name })
         (New-MarkSubmenu @($s.Name))
+        (New-MenuItem 'Комментарий и теги…' 0xE70F { Edit-IdentityNoteUi $script:Current.Name } -Enabled:([bool]$s.Readable))
         (New-MenuItem 'Переименовать…' 0xE8AC { Rename-CurrentIdentity } 'F2')
         (New-MenuItem 'Новая личность на основе этой…' 0xE710 { Open-Generator $script:Current.Name '' '' } 'Ctrl+N' -Enabled:([bool]$s.Readable))
         (New-MenuItem 'Сохранить оборудование как пресет…' 0xE7F4 { Add-PresetFromIdentity $script:Current.Name } -Enabled:([bool]$s.Readable))
@@ -3156,8 +3428,16 @@ function Set-FolderCollapsedUi([string[]]$Names, [bool]$Collapsed) {
     catch { Write-GuiLog ('WARN свёрнутые папки не записаны: ' + $_.Exception.Message) }
 }
 
+# Личностей в папке вместе с вложенными.
 function Get-FolderCountUi([string]$Folder) {
-    return @($script:Summaries | Where-Object { $script:Folders.Contains($_.Name) -and $script:Folders[$_.Name] -ceq $Folder }).Count
+    return @($script:Summaries | Where-Object { $script:Folders.Contains($_.Name) -and (Test-FolderWithin $script:Folders[$_.Name] $Folder) }).Count
+}
+
+# Развернуть папку и все папки над ней (личность в ней должна быть видна).
+function Expand-FolderPathUi([string]$Folder) {
+    if (-not $Folder) { return }
+    $closed = @(@(Get-FolderAncestors $Folder) + $Folder | Where-Object { $script:FolderCollapsed[$_] })
+    if ($closed.Count) { Set-FolderCollapsedUi $closed $false }
 }
 
 function Set-FolderUi([string[]]$Names, [string]$Folder) {
@@ -3166,7 +3446,7 @@ function Set-FolderUi([string[]]$Names, [string]$Folder) {
     Set-IdentityFolder $Names $Folder
     $folder = Get-IdentityFolder $Names[0]
     Update-FolderStateUi
-    if ($folder -and $script:FolderCollapsed[$folder]) { Set-FolderCollapsedUi @($folder) $false }
+    Expand-FolderPathUi $folder
     $script:ActiveFolder = $folder
     Update-List $Names[0]
     # Выделение нескольких сохраняем: их удобно тащить дальше.
@@ -3188,18 +3468,20 @@ function Test-NewFolderName([string]$Text) {
     return $null
 }
 
-# Новая папка; с -Names — сразу переложить в неё эти личности. Итог — имя или $null.
-function New-FolderUi([string[]]$Names) {
+# Новая папка; с -Names — сразу переложить в неё эти личности; $Parent — вложенная в эту папку.
+# Итог — имя или $null.
+function New-FolderUi([string[]]$Names, [string]$Parent) {
     $Names = @($Names | Where-Object { $_ })
     $what = if ($Names.Count -eq 1) { " В неё будет перемещена «$($Names[0])»." } elseif ($Names.Count) { " В неё будут перемещены выбранные личности: $($Names.Count)." } else { ' Личности помещаются в неё перетаскиванием, через меню «Переместить в папку» или сразу при создании («Новая личность», «Пакет личностей»).' }
-    $answer = Show-Dialog -Title 'Новая папка' -WithInput -InputText '' -Buttons @('Создать', 'Отмена') `
-        -Message ("Папка — группа в списке личностей, а не каталог на диске: файлы личностей, профили браузера и ярлыки остаются на месте.$what") `
+    $answer = Show-Dialog -Title $(if ($Parent) { "Новая папка в «$Parent»" } else { 'Новая папка' }) -WithInput -InputText $(if ($Parent) { "$Parent/" } else { '' }) -Buttons @('Создать', 'Отмена') `
+        -Message ("Папка — группа в списке личностей, а не каталог на диске: файлы личностей, профили браузера и ярлыки остаются на месте. Вложенная папка — через «/»: Работа/PH.$what") `
         -Validate { param($text) Test-NewFolderName $text }
     if ($answer.Index -ne 0) { return $null }
     $folder = New-IdentityFolder $answer.Text
     $script:ActiveFolder = $folder
     if ($Names.Count) { Set-FolderUi $Names $folder; return $folder }
     Update-FolderStateUi
+    Expand-FolderPathUi (Get-FolderParent $folder)
     Update-List
     Set-Status "Папка «$folder» создана — перетащите в неё личности или создайте новую из меню папки (правый клик по заголовку)" 'ok'
     return $folder
@@ -3208,8 +3490,12 @@ function New-FolderUi([string[]]$Names) {
 function Rename-FolderUi([string]$Folder) {
     if (-not $Folder) { return }
     $answer = Show-Dialog -Title "Переименовать папку «$Folder»" -WithInput -InputText $Folder -Buttons @('Переименовать', 'Отмена') `
-        -Message 'Если папка с таким именем уже есть, папки сольются.' -Context $Folder `
-        -Validate { param($text, $old) try { $n = ConvertTo-FolderName $text; if (-not $n -or $n -ceq $old) { return '' }; return $null } catch { return $_.Exception.Message } }
+        -Message 'Путь папки через «/»: изменить его — значит перенести папку вместе с вложенными (например, «Архив/PH»). Если папка с таким именем уже есть, папки объединятся.' -Context $Folder `
+        -Validate { param($text, $old) try {
+            $n = ConvertTo-FolderName $text
+            if (-not $n -or $n -ceq $old) { return '' }
+            if ($n.StartsWith($old + '/', [StringComparison]::OrdinalIgnoreCase)) { return 'Папку нельзя перенести в её же вложенную папку.' }
+            return $null } catch { return $_.Exception.Message } }
     if ($answer.Index -ne 0) { return }
     $count = Rename-IdentityFolder $Folder $answer.Text
     Update-FolderStateUi
@@ -3222,16 +3508,20 @@ function Rename-FolderUi([string]$Folder) {
 function Remove-FolderUi([string]$Folder) {
     if (-not $Folder) { return }
     $count = Get-FolderCountUi $Folder
-    if ($count) {
+    $parent = Get-FolderParent $Folder
+    $nested = @($script:FolderList | Where-Object { $_.StartsWith($Folder + '/', [StringComparison]::Ordinal) }).Count
+    if ($count -or $nested) {
         $answer = Show-Dialog -Title "Удалить папку «$Folder»?" -Buttons @('Удалить папку', 'Отмена') -Danger `
-            -Message "Личности из неё ($count) не удаляются: они останутся в списке без папки. Файлы, профили браузера и ярлыки не трогаются."
+            -Message ($(if ($nested) { "Вложенные папки ($nested) тоже будут удалены. " } else { '' }) +
+                      $(if ($count) { "Личности ($count) не удаляются: они перейдут $(if ($parent) { "в папку «$parent»" } else { 'в список без папки' }). " } else { '' }) +
+                      'Файлы, профили браузера и ярлыки не трогаются.')
         if ($answer.Index -ne 0) { return }
     }
     $moved = Remove-IdentityFolder $Folder
-    if ($script:ActiveFolder -ceq $Folder) { $script:ActiveFolder = '' }
+    if ($script:ActiveFolder -and (Test-FolderWithin $script:ActiveFolder $Folder)) { $script:ActiveFolder = $parent }
     Update-FolderStateUi
     Update-List
-    Set-Status ("Папка «$Folder» удалена" + $(if ($moved) { "; личности ($moved) — без папки" } else { '' })) 'ok'
+    Set-Status ("Папка «$Folder» удалена" + $(if ($moved) { "; личности ($moved) — $(if ($parent) { "в папке «$parent»" } else { 'без папки' })" } else { '' })) 'ok'
 }
 
 function Set-AllFoldersCollapsedUi([bool]$Collapsed) {
@@ -3247,8 +3537,11 @@ function New-MoveToFolderMenu([string[]]$Names) {
     $current = @($Names | ForEach-Object { if ($script:Folders.Contains($_)) { $script:Folders[$_] } else { '' } } | Select-Object -Unique)
     $one = if ($current.Count -eq 1) { [string]$current[0] } else { $null }
     $move = { param($a) Set-FolderUi $a.Names $a.Folder }
-    foreach ($f in @($script:FolderList | Sort-Object)) {
-        [void]$menu.Items.Add((New-MenuItem $f 0xE8B7 $move -Enabled:($f -cne $one) -Argument @{ Names = $Names; Folder = $f }))
+    # Дерево: вложенные — с отступом под родительской.
+    foreach ($f in @(Get-FolderTreeOrder $script:FolderList)) {
+        $item = New-MenuItem (([string][char]0x2003 * (2 * (Get-FolderDepth $f))) + (Get-FolderLeaf $f)) 0xE8B7 $move -Enabled:($f -cne $one) -Argument @{ Names = $Names; Folder = $f }
+        $item.ToolTip = $f
+        [void]$menu.Items.Add($item)
     }
     if ($script:FolderList.Count) { [void]$menu.Items.Add((New-MenuSeparator)) }
     [void]$menu.Items.Add((New-MenuItem 'Без папки' 0xE8B7 $move -Enabled:($one -ne '') -Argument @{ Names = $Names; Folder = '' }))
@@ -3269,7 +3562,9 @@ function Show-FolderMenu([string]$Folder, $Target) {
         $items += New-MenuItem 'Новая личность в папке…' 0xE710 { param($f) Open-Generator '' '' '' $f } -Argument $Folder
         $items += New-MenuItem 'Пакет личностей в папку…' 0xE8F4 { param($f) Open-ProxyBatch $f } -Argument $Folder
         $items += New-MenuItem 'Пароли папки…' 0xE8D7 { param($f) Show-PasswordsWindow @(Get-ScopeIdentityNames '' $f) "папка «$f»" } -Enabled:([bool]$count) -Argument $Folder
-        $items += New-MenuItem 'Переименовать папку…' 0xE8AC { param($f) Rename-FolderUi $f } -Argument $Folder
+        $items += New-MenuItem 'Новая вложенная папка…' 0xE8F4 { param($f) [void](New-FolderUi @() $f) } -Argument $Folder
+        $items += New-MenuItem 'Комментарий и теги папки…' 0xE70F { param($f) Edit-FolderNoteUi $f } -Argument $Folder
+        $items += New-MenuItem 'Переименовать или перенести…' 0xE8AC { param($f) Rename-FolderUi $f } -Argument $Folder
         $items += New-MenuItem 'Удалить папку…' 0xE74D { param($f) Remove-FolderUi $f } -Danger -Argument $Folder
         $items += New-MenuSeparator
     }
@@ -3945,6 +4240,9 @@ function Get-GenTargetText([string]$Name) {
 function Update-GenCreateState {
     $ui = $script:Ui
     $nameError = Test-GenName $ui.GenName.Text.Trim()
+    # Генератор записывает личность до проверки браузером: пока задача идёт, файл с этим
+    # именем уже есть, но это та же личность, а не повтор имени.
+    if ($nameError -and $script:GenBusyName -and $ui.GenName.Text.Trim() -ieq $script:GenBusyName -and (Test-TaskRunning 'generate')) { $nameError = $null }
     $ui.GenNameError.Text = if ($nameError -and $ui.GenName.Text) { $nameError } else { '' }
     $folderError = (Get-GenFolder).Error
     $ui.GenFolderError.Text = [string]$folderError
@@ -4809,7 +5107,10 @@ function New-ProxyCard($s) {
             # Туннель: локальный порт ядра sing-box поверх ссылки VPN-сервиса.
             $tun = (Read-Tunnels).Tunnels[$s.Tunnel]
             if ($tun -and -not $tun.Errors.Count) {
-                $rows += @{ K = 'Туннель'; V = ('{0} · {1}:{2} · локальный порт {3}{4}' -f $tun.Kind, $tun.Server, $tun.ServerPort, $tun.Port, $(if ($tun.Title) { " · $($tun.Title)" })) }
+                $rows += @{ K = 'Туннель'; V = ('{0} · {1} · {2}:{3} · локальный порт {4}{5}' -f $tun.Name, $tun.Kind, $tun.Server, $tun.ServerPort, $tun.Port, $(if ($tun.Title) { " · $($tun.Title)" })) }
+                if ($s.ProxyText -notlike 'tunnel:*') {
+                    $rows += New-Text "Задан адресом локального порта туннеля «$($tun.Name)». «Изменить…» → «Сохранить» запишет tunnel:$($tun.Name): ссылка по имени не зависит от номера порта." 'DimBrush' 12
+                }
                 $others = @(Get-TunnelUsers $s.Tunnel | Where-Object { $_ -ne $name })
                 if ($others.Count) { $rows += New-Text "На этом туннеле также $(Format-IdentityNameList $others): IP выхода общий, сайты могут связать эти личности" 'WarnBrush' 12.5; $tone = 'warn' }
             }
@@ -4941,6 +5242,9 @@ function New-ProxyCard($s) {
                     $rows += $again
                 }
                 if (@($d['Attempts']).Count -gt 1) { foreach ($a in @($d['Attempts'])) { $rows += @{ NoLabel = $true; V = "· $a"; Mono = $true } } }
+            } else {
+                # База адресов: этот выход уже был у другой личности или туннеля.
+                foreach ($w in @($d['Warnings'] | Where-Object { $_ })) { $rows += New-Text "! $w" 'WarnBrush' 12.5; if ($tone -ne 'err') { $tone = 'warn' } }
             }
             if ($d['Geo']) {
                 $g = $d['Geo']
@@ -5032,7 +5336,9 @@ function Complete-ProxyCheck($Result, $Name) {
     if ($Result['ok']) {
         $d = $Result['data']
         $diff = @($d['Diff'] | Where-Object { $_ }).Count
-        Set-Status ("Прокси «$Name»: выход $($d['Ip']), $($d['Ms']) мс" + $(if ($diff) { " · расходится с личностью: $diff" } elseif (-not $d['Geo']) { ' · страна не определена, пояс и координаты не проверены' } else { ' · всё совпадает' })) $(if ($diff -or -not $d['Geo']) { 'warn' } else { 'ok' })
+        $seen = @($d['Seen'] | Where-Object { $_ }).Count
+        Set-Status ("Прокси «$Name»: выход $($d['Ip']), $($d['Ms']) мс" + $(if ($diff) { " · расходится с личностью: $diff" } elseif (-not $d['Geo']) { ' · страна не определена, пояс и координаты не проверены' } else { ' · всё совпадает' }) +
+            $(if ($seen) { ' · IP уже встречался у других личностей или туннелей' } else { '' })) $(if ($diff -or $seen -or -not $d['Geo']) { 'warn' } else { 'ok' })
     } else { Set-Status "Прокси «$Name» не прошёл проверку: $($Result['error'])" 'err' }
 }
 
@@ -5063,10 +5369,10 @@ function Edit-IdentityProxy([string]$Name) {
     $accText = if ($have.Count) { "Учётные записи: $($have -join ', ') (раздел «Прокси»)." } else { 'Учётных записей пока нет: добавляются в разделе «Прокси» → «Добавить учётную запись».' }
     $tunnels = @((Read-Tunnels).Tunnels.Keys)
     $tunText = if ($tunnels.Count) { "Туннели: $($tunnels -join ', ')." } else { 'Туннелей пока нет: добавляются в разделе «Прокси» → «Туннели…».' }
-    $answer = Show-Dialog -Title "Прокси «$Name»" -WithInput -InputText $current -Buttons @('Сохранить', 'Отмена') `
+    $answer = Show-Dialog -Title "Прокси «$Name»" -WithInput -InputText $current -Buttons @('Сохранить', 'Отмена') -ProxyPicker `
         -Message ("Постоянный прокси: socks5://логин:пароль@хост:порт или http://… Без логина — socks5://хост:порт.`n" +
                   "Ротируемый через учётную запись поставщика: @имя_записи и фильтр, например @dataimpulse country=id city=jakarta asn=7713. Тогда IP подбирается перед каждым запуском, а страна, провайдер и район закреплены привязкой. $accText`n" +
-                  "Через туннель VPN-сервиса (ссылка vless:// и др.): tunnel:имя, например tunnel:nl. $tunText") `
+                  "Через туннель VPN-сервиса (ссылка vless:// и др.): tunnel:имя, например tunnel:nl, — или кнопка «Выбрать туннель или учётную запись…». Адрес socks5://127.0.0.1:порт туннеля тоже принимается и записывается как tunnel:имя. $tunText") `
         -Validate { param($text) if (-not $text.Trim()) { return '' }; return (Test-ProxyInputText $text) }
     if ($answer.Index -ne 0) { return }
     $saved = Set-IdentityProxy $Name $answer.Text
@@ -5470,6 +5776,7 @@ function Start-CamouGenerate {
         folder = (Get-GenFolder).Folder
     }
     $script:CamouLast = $null
+    $script:GenBusyName = $name
     if (Start-BackgroundTask 'generate' 'generate' $req 'Complete-CamouGenerate' $name) {
         Set-Status "Создание личности «$name»…"
         Show-CamouPanel; Update-GenCreateState
@@ -5495,7 +5802,11 @@ function Complete-CamouGenerate($Result, $Name) {
     } elseif ($Result['ok']) {
         Set-Status "«$Name» не записана: есть ошибки" 'err'
     } else { Set-Status "«$Name» не создана: $($Result['error'])" 'err' }
-    if ($script:Ui.PageGenerate.Visibility -eq 'Visible') { Show-CamouPanel; Update-GenCreateState }
+    $script:GenBusyName = $null
+    # Состояние формы — и когда страница скрыта: иначе надпись об ошибке имени от
+    # промежуточной проверки (поля прокси и страны очищаются раньше имени) остаётся.
+    Update-GenCreateState
+    if ($script:Ui.PageGenerate.Visibility -eq 'Visible') { Show-CamouPanel }
 }
 
 function Start-RuntimeInstall {
@@ -6191,7 +6502,7 @@ function Save-ProxyFormUi {
 
 $script:TunnelChecks = @{}      # итог «Проверить» в этом окне: имя -> @{ Ok; Text; Error; Ms; Info }
 $script:TnF = @{}               # поля добавления: ссылки, имя, подписка
-$script:TnDraft = @{ Links = ''; Name = ''; SubName = 'vpn'; SubUrl = '' }   # текст полей между перерисовками
+$script:TnDraft = @{ Links = ''; Name = ''; Folder = ''; SubName = 'vpn'; SubUrl = '' }   # текст полей между перерисовками
 
 function Open-ProxyTunnels {
     $script:ProxyMode = 'tunnels'
@@ -6206,7 +6517,7 @@ function Open-ProxyTunnelsPage {
 
 function Save-TunnelDraft {
     $f = $script:TnF
-    if ($f.Links) { $script:TnDraft.Links = $f.Links.Text; $script:TnDraft.Name = $f.Name.Text; $script:TnDraft.SubName = $f.SubName.Text; $script:TnDraft.SubUrl = $f.SubUrl.Text }
+    if ($f.Links) { $script:TnDraft.Links = $f.Links.Text; $script:TnDraft.Name = $f.Name.Text; $script:TnDraft.Folder = $f.Folder.Text; $script:TnDraft.SubName = $f.SubName.Text; $script:TnDraft.SubUrl = $f.SubUrl.Text }
 }
 
 function Update-TunnelsView {
@@ -6243,8 +6554,105 @@ function New-ProxyTunnelsView {
     foreach ($e in $all.Errors) { $out += New-Card 'Файл туннелей' @(New-Text $e 'ErrBrush' 12.5) 'err' }
     foreach ($s in $all.Subscriptions.Values) { $out += New-TunnelSubscriptionCard $s }
     $users = Get-TunnelUsersMap
-    foreach ($t in $all.Tunnels.Values) { $out += New-TunnelCard $t @($users[$t.Name]) }
+    # Туннели по папкам (свёртка помнится в настройках окна этой машины), без папки — в конце.
+    $folders = Get-TunnelFolders $all
+    $collapsed = @(Get-LauncherSetting 'tunnelFoldersCollapsed' @())
+    $named = @($folders.Keys | Where-Object { $_ } | Sort-Object)
+    foreach ($f in $named) {
+        $isCollapsed = $collapsed -contains $f
+        $out += New-TunnelFolderHeader $f @($folders[$f]) $isCollapsed $users
+        if ($isCollapsed) { continue }
+        foreach ($t in $folders[$f]) { $out += New-TunnelCard $t @($users[$t.Name]) }
+    }
+    if ($folders.Contains('')) {
+        if ($named.Count) { $out += New-TunnelFolderHeader '' @($folders['']) $false $users }
+        foreach ($t in $folders['']) { $out += New-TunnelCard $t @($users[$t.Name]) }
+    }
     return $out
+}
+
+# Заголовок папки туннелей: щелчок сворачивает и разворачивает, меню — переименование.
+function New-TunnelFolderHeader([string]$Folder, $Tunnels, [bool]$Collapsed, $Users) {
+    $border = New-Object System.Windows.Controls.Border
+    $border.Background = Get-Brush 'PanelBrush'
+    $border.BorderBrush = Get-Brush 'LineBrush'
+    $border.BorderThickness = '0,0,0,1'
+    $border.Padding = '6,6,6,6'
+    $border.Margin = '0,6,0,8'
+    $panel = New-Object System.Windows.Controls.DockPanel
+    $glyph = New-Object System.Windows.Controls.TextBlock
+    $glyph.FontFamily = $script:Window.FindResource('IconFont')
+    $glyph.FontSize = 11
+    $glyph.Margin = '0,3,8,0'
+    $glyph.Foreground = Get-Brush 'DimBrush'
+    $glyph.Text = if (-not $Folder) { [string][char]0xE8B7 } elseif ($Collapsed) { [string][char]0xE76C } else { [string][char]0xE70D }
+    [void]$panel.Children.Add($glyph)
+    $count = @($Tunnels).Count
+    $people = @($Tunnels | ForEach-Object { @($Users[$_.Name]) } | Where-Object { $_ }).Count
+    $title = New-Text $(if ($Folder) { $Folder } else { 'Без папки' }) 'TextBrush' 13.5 -Bold
+    [void]$panel.Children.Add($title)
+    $meta = New-Text (" · туннелей: $count" + $(if ($people) { " · личностей: $people" } else { '' })) 'DimBrush' 12.5
+    $meta.Margin = '0,1,0,0'
+    [void]$panel.Children.Add($meta)
+    $border.Child = $panel
+    if ($Folder) {
+        $border.Cursor = [System.Windows.Input.Cursors]::Hand
+        $border.ToolTip = $(if ($Collapsed) { 'Развернуть папку' } else { 'Свернуть папку' }) + '; правый щелчок — переименовать или убрать папку'
+        [System.Windows.Automation.AutomationProperties]::SetName($border, "Папка туннелей $Folder")
+        $border.Tag = $Folder
+        $border.Add_MouseLeftButtonUp({ $f = [string]$this.Tag; Invoke-Safe { Switch-TunnelFolder $f } })
+        $menu = New-Object System.Windows.Controls.ContextMenu
+        $menu.Style = $script:Window.FindResource('MenuDark')
+        [void]$menu.Items.Add((New-MenuItem $(if ($Collapsed) { 'Развернуть' } else { 'Свернуть' }) 0xE70D { param($f) Switch-TunnelFolder $f } -Argument $Folder))
+        [void]$menu.Items.Add((New-MenuItem 'Переименовать папку…' 0xE8AC { param($f) Rename-TunnelFolderUi $f } -Argument $Folder))
+        [void]$menu.Items.Add((New-MenuItem 'Убрать папку (туннели — без папки)' 0xE711 { param($f) Remove-TunnelFolderUi $f } -Argument $Folder))
+        $border.ContextMenu = $menu
+    }
+    return $border
+}
+
+function Switch-TunnelFolder([string]$Folder) {
+    $list = New-Object System.Collections.ArrayList
+    foreach ($f in @(Get-LauncherSetting 'tunnelFoldersCollapsed' @())) { if ($f) { [void]$list.Add([string]$f) } }
+    if ($list -contains $Folder) { $list.Remove($Folder) } else { [void]$list.Add($Folder) }
+    Set-LauncherSetting 'tunnelFoldersCollapsed' @($list)
+    Update-TunnelsView
+}
+
+function Get-TunnelFolderNames { return @((Read-Tunnels).Tunnels.Values | ForEach-Object { $_.Folder } | Where-Object { $_ } | Sort-Object -Unique) }
+
+function Move-TunnelFolderUi([string]$Name) {
+    $t = (Read-Tunnels).Tunnels[$Name]
+    $have = @(Get-TunnelFolderNames)
+    $answer = Show-Dialog -Title "Папка туннеля «$Name»" -WithInput -InputText $(if ($t) { $t.Folder } else { '' }) -Buttons @('Сохранить', 'Отмена') `
+        -Message ("Имя папки в списке туннелей (до 60 знаков). Пусто — без папки. Папки не влияют на имена и порты туннелей." +
+                  $(if ($have.Count) { "`nЕсть: $($have -join ', ')." } else { '' })) `
+        -Validate { param($text) if ($text.Trim().Length -gt 60) { return 'до 60 знаков' }; return $null }
+    if ($answer.Index -ne 0) { return }
+    $f = ConvertTo-TunnelFolderName $answer.Text
+    try { [void](Set-TunnelFolder @($Name) $f) } catch { Set-Status "Папка не задана: $($_.Exception.Message)" 'err'; return }
+    Update-TunnelsView
+    Set-Status $(if ($f) { "Туннель «$Name» → папка «$f»" } else { "Туннель «$Name» — без папки" }) 'ok'
+}
+
+function Rename-TunnelFolderUi([string]$Folder) {
+    $answer = Show-Dialog -Title "Переименовать папку «$Folder»" -WithInput -InputText $Folder -Buttons @('Переименовать', 'Отмена') `
+        -Message 'Если папка с таким именем уже есть, папки объединятся.' `
+        -Validate { param($text) $n = $text.Trim(); if (-not $n) { return 'введите имя папки' }; if ($n.Length -gt 60) { return 'до 60 знаков' }; return $null }
+    if ($answer.Index -ne 0) { return }
+    $new = ConvertTo-TunnelFolderName $answer.Text
+    $n = Rename-TunnelFolder $Folder $new
+    $c = @(Get-LauncherSetting 'tunnelFoldersCollapsed' @())
+    if ($c -contains $Folder) { Set-LauncherSetting 'tunnelFoldersCollapsed' @(@($c | Where-Object { $_ -ne $Folder }) + $new | Select-Object -Unique) }
+    Update-TunnelsView
+    Set-Status "Папка «$Folder» → «$new» (туннелей: $n)" 'ok'
+}
+
+function Remove-TunnelFolderUi([string]$Folder) {
+    $names = @((Read-Tunnels).Tunnels.Values | Where-Object { $_.Folder -ceq $Folder } | ForEach-Object { $_.Name })
+    [void](Set-TunnelFolder $names '')
+    Update-TunnelsView
+    Set-Status "Папка «$Folder» убрана: туннели ($($names.Count)) — без папки" 'ok'
 }
 
 function New-TunnelCoreCard {
@@ -6307,9 +6715,11 @@ function New-TunnelAddCard {
     $rows += $f.Links
     $f.Name = New-PxField $script:TnDraft.Name 'Field' 160
     $f.Name.ToolTip = 'Только для одной ссылки. Пусто — имя из названия в ссылке (флаг 🇳🇱 → nl)'
+    $f.Folder = New-PxField $script:TnDraft.Folder 'Field' 180
+    $f.Folder.ToolTip = 'Папка в списке туннелей для всех добавляемых ссылок. Пусто — без папки'
     $add = New-Button 'Добавить' ([string][char]0xE710) { Add-TunnelsUi } $null 'BtnPrimary'
     $add.VerticalAlignment = 'Bottom'
-    $row = New-PxRow @(,@('Имя туннеля (необязательно)', $f.Name))
+    $row = New-PxRow @(@('Имя туннеля (необязательно)', $f.Name), @('Папка (необязательно)', $f.Folder))
     [void]$row.Children.Add($add)
     $rows += $row
     $f.SubName = New-PxField $script:TnDraft.SubName 'Field' 120
@@ -6323,7 +6733,8 @@ function New-TunnelAddCard {
     $srow = New-PxRow @(@('Имя подписки', $f.SubName), @('Адрес подписки (https://…)', $f.SubUrl))
     [void]$srow.Children.Add($sub)
     $rows += $srow
-    $hint = New-Text 'Имя туннеля — латиница, цифры, точка, дефис. Порт — следующий свободный от 10801. Ссылки хранятся в presets\tunnels.json: в git не попадают, входят в резервную копию.' 'DimBrush' 12
+    $hint = New-Text ('Имя туннеля — латиница, цифры, точка, дефис. Порт — следующий свободный от 10801 и дальше не меняется; порты удалённых туннелей повторно не выдаются. ' +
+        'Туннели подписки попадают в папку с её именем. Ссылки хранятся в presets\tunnels.json: в git не попадают, входят в резервную копию.') 'DimBrush' 12
     $hint.Margin = '0,8,0,0'
     $rows += $hint
     $f.Error = New-Text '' 'ErrBrush' 12.5
@@ -6373,6 +6784,8 @@ function New-TunnelCard($t, $Users) {
         if ($r['Ok']) {
             $rows += New-Text ('Работает: {0} · {1} мс' -f $r['Text'], $r['Ms']) 'OkBrush' 12.5
             if ($r['Info'] -and $r['Info']['Hosting']) { $rows += New-Text 'Адрес дата-центра (ip-api): для регистраций хуже домашнего (резидентного) прокси.' 'WarnBrush' 12.5 }
+            # База адресов (журнал IP): тот же выход у другого туннеля или личности.
+            if ($r['SeenText']) { $rows += New-Text "! $($r['SeenText'])" 'WarnBrush' 12.5; if (-not $tone) { $tone = 'warn' } }
         } else { $rows += New-Text ('Не работает: ' + $r['Error']) 'ErrBrush' 12.5; if ($tone -ne 'err') { $tone = 'warn' } }
     }
     $bar = New-Object System.Windows.Controls.WrapPanel
@@ -6382,10 +6795,19 @@ function New-TunnelCard($t, $Users) {
     $check.ToolTip = 'Через туннель: адрес выхода, страна, провайдер (ASN), признак дата-центра'
     $check.Margin = '0,0,8,6'
     [void]$bar.Children.Add($check)
+    $copyRef = New-Button 'Копировать для личности' ([string][char]0xE8C8) { param($n) [System.Windows.Clipboard]::SetText("tunnel:$n"); Set-Status "Скопировано: tunnel:$n — вставьте в поле прокси личности" 'ok' } $t.Name
+    $copyRef.ToolTip = "tunnel:$($t.Name) — для поля прокси личности. Ссылка по имени не зависит от номера порта"
+    $copyRef.Margin = '0,0,8,6'
+    [void]$bar.Children.Add($copyRef)
     $copy = New-Button 'Копировать адрес' ([string][char]0xE8C8) { param($p) [System.Windows.Clipboard]::SetText("socks5://${TunnelHost}:$p"); Set-Status "Скопировано: socks5://${TunnelHost}:$p" 'ok' } $t.Port
     $copy.IsEnabled = [bool]$t.Port
+    $copy.ToolTip = 'socks5://127.0.0.1:порт — для других программ. Личность с этим адресом тоже считается личностью туннеля'
     $copy.Margin = '0,0,8,6'
     [void]$bar.Children.Add($copy)
+    $folderBtn = New-Button 'Папка…' ([string][char]0xE8B7) { param($n) Move-TunnelFolderUi $n } $t.Name 'BtnGhost'
+    $folderBtn.Margin = '0,0,8,6'
+    $folderBtn.ToolTip = $(if ($t.Folder) { "Сейчас: «$($t.Folder)». Перенести в другую папку или убрать из папки" } else { 'Перенести в папку списка туннелей' })
+    [void]$bar.Children.Add($folderBtn)
     $ren = New-Button 'Переименовать…' ([string][char]0xE8AC) { param($n) Rename-TunnelUi $n } $t.Name
     $ren.Margin = '0,0,8,6'
     [void]$bar.Children.Add($ren)
@@ -6403,7 +6825,8 @@ function New-TunnelCard($t, $Users) {
 function Add-TunnelsUi {
     $f = $script:TnF
     $f.Error.Text = ''
-    try { $r = Add-Tunnels $f.Links.Text $f.Name.Text.Trim() } catch { $f.Error.Text = $_.Exception.Message; return }
+    try { $r = Add-Tunnels $f.Links.Text $f.Name.Text.Trim() '' $f.Folder.Text } catch { $f.Error.Text = $_.Exception.Message; return }
+    $script:TnDraft.Folder = $f.Folder.Text
     $failed = @($r.Failed | ForEach-Object { "$($_.Link): $($_.Error)" })
     $script:TnDraft.Links = $(if ($failed.Count) { (@($r.Failed | ForEach-Object { $_.Link }) -join "`r`n") } else { '' })
     $script:TnDraft.Name = ''
@@ -6500,7 +6923,10 @@ function Rename-TunnelUi([string]$Name) {
 function Remove-TunnelUi([string]$Name) {
     $users = @(Get-TunnelUsers $Name)
     if ($users.Count) { Set-Status "Туннель «$Name» используют личности: $(Format-IdentityNameList $users). Сначала смените им прокси" 'warn'; return }
-    $answer = Show-Dialog -Title "Удалить туннель «$Name»?" -Message 'Ссылка будет удалена из presets\tunnels.json (прежний файл — tunnels.json.bak). Личности этот туннель не используют.' -Buttons @('Удалить', 'Отмена') -Danger
+    $port = (Read-Tunnels).Tunnels[$Name].Port
+    $answer = Show-Dialog -Title "Удалить туннель «$Name»?" -Buttons @('Удалить', 'Отмена') -Danger `
+        -Message ("Ссылка будет удалена из presets\tunnels.json (прежний файл — tunnels.json.bak). Личности этот туннель не используют. " +
+                  "Порты других туннелей не меняются$(if ($port) { "; порт $port новым туннелям не выдаётся" }).")
     if ($answer.Index -ne 0) { return }
     Remove-Tunnel $Name
     $script:TunnelChecks.Remove($Name)
@@ -6596,6 +7022,23 @@ function New-IpJournalView {
     [void]$row.Children.Add($file)
     $out += $row
 
+    # База адресов: IP, который был у нескольких личностей или туннелей (за всё время).
+    # Проверка туннеля и личность на этом же туннеле — один владелец.
+    $owners = @{}
+    foreach ($e in $all) {
+        if (-not $e.ok -or -not $e.ip) { continue }
+        if (-not $owners.ContainsKey($e.ip)) { $owners[$e.ip] = @{ Ids = @{}; Tunnels = @{}; IdTunnels = @{} } }
+        $o = $owners[$e.ip]
+        if ($e.name) { $o.Ids[[string]$e.name] = $true; if ($e.tunnel) { $o.IdTunnels[[string]$e.tunnel] = $true } }
+        elseif ($e.tunnel) { $o.Tunnels[[string]$e.tunnel] = $true }
+    }
+    $shared = @{}
+    foreach ($ip in $owners.Keys) {
+        $o = $owners[$ip]
+        $list = @($o.Ids.Keys | Sort-Object | ForEach-Object { "личность «$_»" }) + @($o.Tunnels.Keys | Where-Object { -not $o.IdTunnels.ContainsKey($_) } | Sort-Object | ForEach-Object { "туннель $_" })
+        if ($list.Count -gt 1) { $shared[$ip] = $list }
+    }
+
     # Отбор и отметка смены адреса (по каждой личности или туннелю — от старых к новым).
     $cutoff = if ($f.Days -gt 0) { (Get-Date).AddDays(-$f.Days).ToString('yyyy-MM-dd HH:mm:ss') } else { '' }
     $last = @{}
@@ -6629,6 +7072,12 @@ function New-IpJournalView {
         $sum += @{ K = 'Провайдеры'; V = $(if ($asns.Count) { ($asns | Select-Object -First 6) -join ', ' } else { 'не определены' }) }
         if ($cities.Count) { $sum += @{ K = 'Города'; V = (($cities | Select-Object -First 8) -join ', ') } }
         $out += New-Card 'За период' $sum
+    }
+    $sharedHere = @($ok | ForEach-Object { $_.E.ip } | Select-Object -Unique | Where-Object { $shared.ContainsKey($_) })
+    if ($sharedHere.Count) {
+        $lines = @($sharedHere | Select-Object -First 12 | ForEach-Object { @{ K = $_; V = ($shared[$_] -join ', '); Mono = $false } })
+        $lines += New-Text 'Один адрес у разных личностей связывает их для сайтов. Такие адреса отмечены в таблице.' 'DimBrush' 12
+        $out += New-Card "Повторы IP · $($sharedHere.Count)" $lines 'warn'
     }
     if (-not $rows.Count) {
         $out += New-Card 'Записей нет' @('За этот период записей нет. Журнал пополняется при проверке прокси и туннелей, подборе IP учётной записи и запуске браузера с прокси.')
@@ -6674,7 +7123,13 @@ function New-IpJournalView {
         if ($e.ok) {
             $prov = if ($e.asn) { "AS$($e.asn) $($e.org)" } else { '—' }
             $place = (@($e.city, $e.region, $e.cc) | Where-Object { $_ } | Select-Object -Unique) -join ', '
-            [void]$table.Children.Add((& $newRow @($when, $dot, [string]$e.ip, $prov, $(if ($place) { $place } else { '—' }), $whoText) 'TextBrush' $true ''))
+            $ipCell = [string]$e.ip
+            if ($shared.ContainsKey($ipCell)) {
+                $ipCell = New-Text "$($e.ip) !" 'WarnBrush' 12.5 -Mono
+                $ipCell.TextWrapping = 'NoWrap'
+                $ipCell.ToolTip = "Этот IP был также: $($shared[[string]$e.ip] -join ', ')"
+            }
+            [void]$table.Children.Add((& $newRow @($when, $dot, $ipCell, $prov, $(if ($place) { $place } else { '—' }), $whoText) 'TextBrush' $true ''))
         } else {
             $why = [string]$e.why
             [void]$table.Children.Add((& $newRow @($when, $dot, $(if ($e.ip) { [string]$e.ip } else { '—' }), "не подошёл: $why", '', $whoText) 'DimBrush' $true $why))
@@ -7428,6 +7883,7 @@ try {
     $ui.GenModeCamou.Add_Checked({ if (-not $script:GenLoading) { Invoke-Safe { Set-GenMode 'camou' } } })
     $ui.GenModePreset.Add_Checked({ if (-not $script:GenLoading) { Invoke-Safe { Set-GenMode 'preset' } } })
     $ui.GenProxy.Add_TextChanged({ if ($script:GenMode -eq 'camou') { Invoke-Safe { Update-GenCreateState } } })
+    $ui.GenProxyPick.Add_Click({ Invoke-Safe { Show-ProxyPickMenu $script:Ui.GenProxyPick $script:Ui.GenProxy } })
     # Страна — список с вводом, как в пакете: пустая строка сверху — по выходу прокси.
     [void]$ui.GenCountry.Items.Add('')
     foreach ($k in $PxCountries.Keys) { [void]$ui.GenCountry.Items.Add("$($PxCountries[$k]) ($k)") }
@@ -7603,7 +8059,13 @@ try {
         if ($exp -isnot [System.Windows.Controls.Expander] -or $null -eq $exp.Tag) { return }
         $name = [string]$exp.Tag
         $collapsed = -not $exp.IsExpanded
-        if ([bool]$script:FolderCollapsed[$name] -ne $collapsed) { Invoke-Safe { Set-FolderCollapsedUi @($name) $collapsed } }
+        if ([bool]$script:FolderCollapsed[$name] -ne $collapsed) {
+            Invoke-Safe { Set-FolderCollapsedUi @($name) $collapsed }
+            # Вложенные папки — отдельные группы списка: свернуть или показать их вместе с родительской.
+            if (@($script:FolderList | Where-Object { $_.StartsWith($name + '/', [StringComparison]::Ordinal) }).Count) {
+                $script:Window.Dispatcher.BeginInvoke([Action]{ Invoke-Safe { Update-List } }) | Out-Null
+            }
+        }
     }
     $ui.IdList.AddHandler([System.Windows.Controls.Expander]::ExpandedEvent, $folderToggle)
     $ui.IdList.AddHandler([System.Windows.Controls.Expander]::CollapsedEvent, $folderToggle)

@@ -473,6 +473,9 @@ function Test-IdentityProxy([string]$Name, [switch]$NewIp, [switch]$Repin, [scri
     # Страна, пояс, координаты (GeoIP), провайдер (DB-IP) и город (ip-api, если включён) —
     # и для проверки, и для журнала IP.
     $info = Get-ProxyIpInfo $summary.Proxy $exit.Ip (Read-ProxyAccounts).Options
+    # База адресов (журнал IP): тот же выход у других личностей и туннелей. Записи своего
+    # туннеля без личности (его проверки) — не повтор.
+    $seen = @(Find-IpUses $exit.Ip $Name '' | Where-Object { -not ($summary.Tunnel -and $_.Kind -eq 'tunnel' -and $_.Subject -eq $summary.Tunnel) })
     [void](Add-IpLogEntry $Name $kind $summary.Tunnel $info $true '' 'check')
     $geo = $null; $geoError = $info.GeoError
     if ($info.Country -and $info.TimeZone -and (Test-Number $info.GeoLat)) {
@@ -489,9 +492,13 @@ function Test-IdentityProxy([string]$Name, [switch]$NewIp, [switch]$Repin, [scri
     }
     $key = if ($exit.IPv6) { 'webrtc:ipv6' } else { 'webrtc:ipv4' }
     if ($config[$key] -ne $exit.Ip) { $diff += "${key}: $($config[$key]) -> $($exit.Ip)" }
+    $warnings = @()
+    $seenText = Format-IpUses $exit.Ip $seen
+    if ($seenText) { $warnings += $seenText }
     return [pscustomobject]@{
         Name = $Name; Proxy = $summary.ProxyText; Ip = $exit.Ip; Ms = $exit.Ms; IPv6 = $exit.IPv6
         Geo = $geo; GeoError = $geoError; Diff = $diff; Info = $info; Text = (Format-ProxyIpInfo $info)
+        Seen = $seen; Warnings = $warnings
     }
 }
 
@@ -560,12 +567,18 @@ function New-GeneratedIdentity {
     if ((Test-Path -LiteralPath $path) -and -not $Force) { throw "личность '$Name' уже есть" }
     if (-not (Test-Path -LiteralPath $ExePath -PathType Leaf)) { throw 'движок не найден: install-engine.cmd' }
     $say = { param($t) if ($Progress) { & $Progress $t } }
+    $localTunnel = $null
 
     # Прокси через учётную запись: '@dataimpulse country=id asn=7713' или объект {account, values}.
     $ref = $null; $pin = $null
     if ($Proxy -is [string] -and $Proxy.Trim().StartsWith('@')) { $ref = ConvertFrom-ProxyRefText $Proxy }
     elseif (Test-ProxyRefValue $Proxy) { $ref = ConvertTo-ProxyRef $Proxy }
     $spec = if ($Proxy -and -not $ref) { ConvertTo-ProxySpec $Proxy } else { $null }
+    # Локальный порт туннеля: проверка через туннель (ядро запускается само).
+    if ($spec -and -not $spec.PSObject.Properties['Tunnel']) {
+        $tn = Find-TunnelByLocalProxy $Proxy
+        if ($tn) { $spec = Get-TunnelProxySpec $tn }
+    }
     $exit = $null; $geo = $null
     if ($ref) {
         $account = Get-ProxyAccount $ref.Account
@@ -620,6 +633,11 @@ function New-GeneratedIdentity {
     $doc = [ordered]@{}
     if ($ref) { $doc['proxy'] = ConvertFrom-ProxyRef $ref; if ($pin) { $doc['proxyPin'] = ConvertFrom-ProxyPin $pin } }
     elseif ($Proxy -and (Test-TunnelRefValue $Proxy)) { $doc['proxy'] = [ordered]@{ tunnel = (Get-TunnelRefName $Proxy) } }
+    elseif ($Proxy -and ($localTunnel = Find-TunnelByLocalProxy $Proxy)) {
+        # socks5://127.0.0.1:<порт туннеля> — тот же туннель: ссылка по имени не зависит от порта.
+        $doc['proxy'] = [ordered]@{ tunnel = $localTunnel }
+        & $say "адрес $((ConvertTo-ProxySpec $Proxy).Display) — локальный порт туннеля ${localTunnel}: записано tunnel:$localTunnel"
+    }
     elseif ($Proxy) { $doc['proxy'] = $Proxy }
     $doc['generated'] = [ordered]@{
         by = 'camoucore ' + (Get-RuntimeCamoucoreVersion); source = $gen['info']['source']
@@ -652,6 +670,13 @@ function New-GeneratedIdentity {
         & $say $(if ($browser.Ok) { "проверка браузером: страницы открываются ($([math]::Round($browser.Ms / 1000)) с)" } else { "проверка браузером НЕ прошла: $($browser.Error)" })
     }
     $notes = @($gen['warnings'])
+    # База адресов (журнал IP): этот выход уже был у другой личности или туннеля.
+    if ($exit) {
+        $ownTunnel = if ($doc['proxy'] -is [System.Collections.IDictionary] -and $doc['proxy'].Contains('tunnel')) { [string]$doc['proxy']['tunnel'] } else { '' }
+        $seen = @(Find-IpUses $exit.Ip $Name '' | Where-Object { -not ($ownTunnel -and $_.Kind -eq 'tunnel' -and $_.Subject -eq $ownTunnel) })
+        $seenText = Format-IpUses $exit.Ip $seen
+        if ($seenText) { $notes += $seenText; & $say "внимание: $seenText" }
+    }
     if ($display -and $vmGpu) {
         $notes += "экран личности взят с монитора VM ($($display.Text)): в VirtualBox это размер окна VM. Если такого разрешения не бывает у реальных мониторов, зафиксируйте разрешение VM и пересоздайте личность или нажмите «Экран по монитору»"
     }
@@ -700,6 +725,7 @@ function Get-RuntimeCamoucoreVersion {
 # личности как есть — личности в git не попадают (.gitignore).
 function Set-IdentityProxy([string]$Name, [string]$Text) {
     $doc = Read-ProfileDocument (Get-IdentityPath $Name)
+    $localTunnel = $null
     if ($Text.Trim().StartsWith('@')) {
         # Через учётную запись: метка сеанса остаётся; привязка — если учётная запись и фильтр те же.
         $ref = ConvertFrom-ProxyRefText $Text
@@ -716,9 +742,10 @@ function Set-IdentityProxy([string]$Name, [string]$Text) {
         if ($keepPin -and $doc.Contains('proxyPin')) { $new['proxyPin'] = $doc['proxyPin'] }
         foreach ($k in $doc.Keys) { if ($k -notin 'proxy', 'proxyCheck', 'proxyPin') { $new[$k] = $doc[$k] } }
         $doc = $new
-    } elseif (Test-TunnelRefValue $Text) {
+    } elseif ((Test-TunnelRefValue $Text) -or ($localTunnel = Find-TunnelByLocalProxy $Text.Trim())) {
         # Через туннель: адрес и порт берутся из presets\tunnels.json при каждом запуске.
-        $tunnel = Get-TunnelRefName $Text
+        # socks5://127.0.0.1:<порт туннеля> (адрес из карточки туннеля) записывается как tunnel:имя.
+        $tunnel = if ($localTunnel) { $localTunnel } else { Get-TunnelRefName $Text }
         [void](Get-Tunnel $tunnel)
         $new = [ordered]@{ proxy = [ordered]@{ tunnel = $tunnel } }
         foreach ($k in $doc.Keys) { if ($k -notin 'proxy', 'proxyCheck', 'proxyPin') { $new[$k] = $doc[$k] } }
@@ -1453,6 +1480,7 @@ function Get-ProfileProblems([System.Collections.IDictionary]$Config, [System.Co
 
 function Get-ProfileSummary([string]$Path) {
     $name = [IO.Path]::GetFileNameWithoutExtension($Path)
+    $retiredNote = $null; $localTunnel = $null; $retired = $null
     $summary = [ordered]@{
         Name     = $name
         BrowserProfileArgs = @()
@@ -1496,6 +1524,8 @@ function Get-ProfileSummary([string]$Path) {
         UaFrom   = $null
         Switches = $null
         Mark     = $null          # цвет метки (marks.ps1): в списке и на значке в панели задач
+        Note     = ''             # комментарий личности (поле note)
+        Tags     = @()            # теги личности (поле tags)
         RenderNote = $null        # видеокарта личности не та, что выполняет отрисовку (Get-RenderMismatchNote)
     }
     try {
@@ -1544,6 +1574,15 @@ function Get-ProfileSummary([string]$Path) {
             } else {
                 $summary.Proxy = ConvertTo-ProxySpec $document['proxy']
                 $summary.ProxyText = $summary.Proxy.Display
+                # Адрес 127.0.0.1:<порт туннеля> — личность этого туннеля: ядро запускается
+                # перед проверкой и запуском так же, как у tunnel:имя.
+                $localTunnel = Find-TunnelByLocalProxy $document['proxy']
+                if ($localTunnel) {
+                    $summary.Tunnel = $localTunnel
+                    $summary.Proxy | Add-Member -NotePropertyName Tunnel -NotePropertyValue $localTunnel -Force
+                } elseif ($retired = Find-RetiredTunnelPort $document['proxy']) {
+                    $retiredNote = "прокси 127.0.0.1:$retired — порт удалённого туннеля: браузер не выйдет в сеть. Задайте личности туннель (tunnel:имя) или другой прокси"
+                }
             }
         }
         if ($document.Contains('proxyPin')) { $summary.ProxyPin = ConvertTo-ProxyPin $document['proxyPin'] }
@@ -1556,6 +1595,9 @@ function Get-ProfileSummary([string]$Path) {
         $summary.Switches = $switchRead.Values
         $markRead = Read-IdentityMark $document
         $summary.Mark = $markRead.Key
+        $noteRead = Read-IdentityNote $document
+        $summary.Note = $noteRead.Note
+        $summary.Tags = @($noteRead.Tags)
         $config = $merged.Config
         $prefs  = $merged.Prefs
         # UA — с версией движка (файл не меняется, меняется то, что передаётся браузеру).
@@ -1653,6 +1695,7 @@ function Get-ProfileSummary([string]$Path) {
         if ($switchRead.Errors.Count) { $problems.Errors = @($problems.Errors) + $switchRead.Errors }
         if ($switchRead.Warnings.Count) { $problems.Warnings = @($problems.Warnings) + $switchRead.Warnings }
         if ($markRead.Error) { $problems.Warnings = @($problems.Warnings) + $markRead.Error }
+        if ($noteRead.Error) { $problems.Warnings = @($problems.Warnings) + $noteRead.Error }
         $display = Get-DisplayScreen
         if ($display -and (Test-Number $config['screen.width']) -and (Test-Number $config['screen.height'])) {
             $w = [int]$config['screen.width']; $h = [int]$config['screen.height']
@@ -1678,6 +1721,7 @@ function Get-ProfileSummary([string]$Path) {
         if ($summary.BrowserCheck -and $summary.BrowserCheck['ok'] -eq $false) {
             $summary.Warnings = @($summary.Warnings) + "браузер не открыл страницу через прокси (проверка $($summary.BrowserCheck['date'])): $($summary.BrowserCheck['error']). Проверить снова: «Проверить браузер» или -CheckBrowser"
         }
+        if ($retiredNote) { $summary.Warnings = @($summary.Warnings) + $retiredNote }
         $summary.WarnCount = @($summary.Warnings).Count
         $summary.StrictOk = $summary.Complete -and !$summary.Errors.Count -and !$summary.WarnCount
         if ($problems.Errors.Count) { $summary.Problem = Shorten $problems.Errors[0] 50 }
@@ -3151,22 +3195,112 @@ function Set-Favorite([string]$Name, [bool]$On) {
 # identities\.folders — индекс папок. Это метаданные, а не подкаталоги: файлы
 # личностей, профили браузера, ярлыки, .last, избранное и журнал IP от папок не
 # зависят. Формат:
-#   { "version": 2, "folders": ["ID", "Пустая"], "collapsed": ["ID"],
-#     "items": { "имя личности": "папка" } }
-# folders — все папки, и пустые тоже: папка живёт, пока её не удалят. collapsed —
-# свёрнутые в списке окна. Старый формат { "имя личности": "папка" } читается как
-# items (папки — из значений) и при первой записи переводится в новый.
+#   { "version": 2, "folders": ["ID", "Работа", "Работа/PH"], "collapsed": ["ID"],
+#     "items": { "имя личности": "Работа/PH" },
+#     "meta": { "Работа/PH": { "note": "комментарий", "tags": ["outlook"] } } }
+# Вложенная папка — путь через «/»: «Работа/PH» лежит в «Работа». Родительские папки
+# добавляются в folders сами. folders — все папки, и пустые тоже: папка живёт, пока
+# её не удалят. collapsed — свёрнутые в списке окна. meta — комментарий и теги папки.
+# Старый формат { "имя личности": "папка" } читается как items (папки — из значений)
+# и при первой записи переводится в новый.
 
+$FolderSegmentMax = 60
+$FolderPathMax = 200
+
+# Имя папки: пробелы схлопываются, части пути через «/» без пустых и крайних пробелов.
 function ConvertTo-FolderName([string]$Name) {
     $n = ([string]$Name -replace '\s+', ' ').Trim()
-    if ($n.Length -gt 60) { throw 'папка: не длиннее 60 знаков' }
     if ($n -match '[\x00-\x1f]') { throw 'папка: без управляющих символов' }
+    $parts = @($n -split '/' | ForEach-Object { $_.Trim() } | Where-Object { $_ })
+    foreach ($p in $parts) { if ($p.Length -gt $FolderSegmentMax) { throw "папка: имя «$(Shorten $p 30)» длиннее $FolderSegmentMax знаков" } }
+    $n = $parts -join '/'
+    if ($n.Length -gt $FolderPathMax) { throw "папка: путь длиннее $FolderPathMax знаков" }
     return $n
 }
 
-# Индекс папок: Items (имя -> папка), Folders (все папки, без повторов), Collapsed.
+# Родительская папка ('' — верхний уровень), последняя часть пути, глубина (0 — верхний уровень).
+function Get-FolderParent([string]$Folder) { $i = $Folder.LastIndexOf('/'); if ($i -lt 0) { return '' }; return $Folder.Substring(0, $i) }
+function Get-FolderLeaf([string]$Folder) { $i = $Folder.LastIndexOf('/'); if ($i -lt 0) { return $Folder }; return $Folder.Substring($i + 1) }
+function Get-FolderDepth([string]$Folder) { if (-not $Folder) { return 0 }; return ($Folder.ToCharArray() | Where-Object { $_ -eq '/' }).Count }
+
+# Папка $Folder — это $Root или вложена в неё (на любую глубину).
+function Test-FolderWithin([string]$Folder, [string]$Root) {
+    if (-not $Root) { return $true }
+    return $Folder -ceq $Root -or $Folder.StartsWith($Root + '/', [StringComparison]::Ordinal)
+}
+
+# 'A/B/C' -> 'A', 'A/B' (без самой папки).
+function Get-FolderAncestors([string]$Folder) {
+    $out = @()
+    $parts = @($Folder -split '/')
+    for ($i = 1; $i -lt $parts.Count; $i++) { $out += ($parts[0..($i - 1)] -join '/') }
+    return $out
+}
+
+# Папки в порядке дерева: родитель, затем его вложенные по алфавиту (по последней части пути).
+function Get-FolderTreeOrder($Folders) {
+    $all = @($Folders | Where-Object { $_ } | Select-Object -Unique)
+    $children = @{}
+    foreach ($f in $all) {
+        $p = Get-FolderParent $f
+        if (-not $children.ContainsKey($p)) { $children[$p] = New-Object System.Collections.ArrayList }
+        [void]$children[$p].Add($f)
+    }
+    # Вложенные без родителя в списке (родитель не добавлен) — на верхний уровень.
+    foreach ($p in @($children.Keys)) {
+        if ($p -and $all -cnotcontains $p) {
+            if (-not $children.ContainsKey('')) { $children[''] = New-Object System.Collections.ArrayList }
+            foreach ($c in $children[$p]) { [void]$children[''].Add($c) }
+            $children.Remove($p)
+        }
+    }
+    $out = New-Object System.Collections.ArrayList
+    $walk = $null
+    $walk = {
+        param($parent)
+        if (-not $children.ContainsKey($parent)) { return }
+        foreach ($c in @($children[$parent] | Sort-Object @{ Expression = { Get-FolderLeaf $_ } }, @{ Expression = { $_ } })) {
+            [void]$out.Add($c)
+            & $walk $c
+        }
+    }
+    & $walk ''
+    return @($out)
+}
+
+# Комментарий и теги: теги — через запятую или точку с запятой, «#» в начале убирается,
+# повторы (без учёта регистра) отбрасываются, до 40 знаков и до 20 тегов.
+function ConvertTo-TagList($Value) {
+    $raw = if ($Value -is [string]) { @($Value -split '[,;]') } else { @($Value) }
+    $out = New-Object System.Collections.Generic.List[string]
+    foreach ($t in $raw) {
+        $s = ([string]$t -replace '\s+', ' ').Trim().TrimStart('#').Trim()
+        if (-not $s) { continue }
+        if ($s -match '[\x00-\x1f]') { throw 'тег: без управляющих символов' }
+        if ($s.Length -gt 40) { throw "тег «$(Shorten $s 20)» длиннее 40 знаков" }
+        if (@($out | Where-Object { $_ -ieq $s }).Count) { continue }
+        $out.Add($s)
+    }
+    if ($out.Count -gt 20) { throw 'не больше 20 тегов' }
+    return @($out)
+}
+
+function ConvertTo-NoteText($Value) {
+    $s = ([string]$Value -replace "`r`n", "`n").Trim()
+    if ($s.Length -gt 2000) { throw 'комментарий: не длиннее 2000 знаков' }
+    return $s
+}
+
+# '#a #b' для списка и заголовков.
+function Format-TagList($Tags) { return (@($Tags | Where-Object { $_ } | ForEach-Object { "#$_" }) -join ' ') }
+
+# Индекс папок: Items (имя -> папка), Folders (все папки с родителями, без повторов), Collapsed,
+# Meta (папка -> @{ note; tags }).
 function Read-FolderIndex {
-    $index = [pscustomobject]@{ Items = [ordered]@{}; Folders = New-Object System.Collections.Generic.List[string]; Collapsed = New-Object System.Collections.Generic.List[string] }
+    $index = [pscustomobject]@{
+        Items = [ordered]@{}; Folders = New-Object System.Collections.Generic.List[string]
+        Collapsed = New-Object System.Collections.Generic.List[string]; Meta = [ordered]@{}
+    }
     if (-not (Test-Path -LiteralPath $FoldersPath)) { return $index }
     try { $doc = ConvertTo-DeepHashtable (ConvertFrom-Json ([IO.File]::ReadAllText($FoldersPath, [Text.Encoding]::UTF8).TrimStart([char]0xFEFF))) } catch { return $index }
     if ($doc -isnot [System.Collections.IDictionary]) { return $index }
@@ -3183,20 +3317,49 @@ function Read-FolderIndex {
     if ($v2) {
         foreach ($f in @($doc['folders'])) { if ($f -is [string]) { & $add $index.Folders $f } }
         foreach ($f in @($doc['collapsed'])) { if ($f -is [string]) { & $add $index.Collapsed $f } }
+        if ($doc['meta'] -is [System.Collections.IDictionary]) {
+            foreach ($k in $doc['meta'].Keys) {
+                $m = $doc['meta'][$k]
+                if ($m -isnot [System.Collections.IDictionary]) { continue }
+                try {
+                    $f = ConvertTo-FolderName $k
+                    $note = ConvertTo-NoteText $m['note']
+                    $tags = @(ConvertTo-TagList $m['tags'])
+                } catch { continue }
+                if ($f -and ($note -or $tags.Count)) { $index.Meta[$f] = [ordered]@{ note = $note; tags = $tags } }
+            }
+        }
     }
     foreach ($k in $index.Items.Keys) { & $add $index.Folders $index.Items[$k] }
+    foreach ($f in @($index.Folders)) { foreach ($a in (Get-FolderAncestors $f)) { & $add $index.Folders $a } }
     return $index
 }
 
 # Записывает индекс (всегда в новом формате); пустой — удаляет файл.
 function Save-FolderIndex($Index) {
-    $folders = @($Index.Folders | Where-Object { $_ } | Select-Object -Unique)
-    foreach ($k in $Index.Items.Keys) { if ($Index.Items[$k] -and $folders -cnotcontains $Index.Items[$k]) { $folders += $Index.Items[$k] } }
+    $folders = New-Object System.Collections.Generic.List[string]
+    $addAll = { param($f) foreach ($x in @(@(Get-FolderAncestors $f) + $f)) { if ($x -and -not $folders.Contains($x)) { $folders.Add($x) } } }
+    foreach ($f in @($Index.Folders)) { if ($f) { & $addAll $f } }
+    foreach ($k in $Index.Items.Keys) { if ($Index.Items[$k]) { & $addAll $Index.Items[$k] } }
     $items = [ordered]@{}
     foreach ($k in @($Index.Items.Keys | Sort-Object)) { if ($Index.Items[$k]) { $items[$k] = $Index.Items[$k] } }
-    $collapsed = @($Index.Collapsed | Where-Object { $folders -ccontains $_ } | Select-Object -Unique)
+    $collapsed = @($Index.Collapsed | Where-Object { $folders.Contains($_) } | Select-Object -Unique)
+    $meta = [ordered]@{}
+    if ($Index.PSObject.Properties['Meta'] -and $Index.Meta) {
+        foreach ($k in @($Index.Meta.Keys | Sort-Object)) {
+            $m = $Index.Meta[$k]
+            if (-not $folders.Contains($k) -or -not $m) { continue }
+            $tags = @($m['tags'] | Where-Object { $_ })
+            if (-not $m['note'] -and -not $tags.Count) { continue }
+            $o = [ordered]@{}
+            if ($m['note']) { $o['note'] = [string]$m['note'] }
+            if ($tags.Count) { $o['tags'] = $tags }
+            $meta[$k] = $o
+        }
+    }
     if (-not $folders.Count -and -not $items.Count) { Remove-Item -LiteralPath $FoldersPath -Force -ErrorAction SilentlyContinue; return }
-    $doc = [ordered]@{ version = 2; folders = @($folders | Sort-Object); collapsed = @($collapsed | Sort-Object); items = $items }
+    $doc = [ordered]@{ version = 2; folders = @(Get-FolderTreeOrder $folders); collapsed = @($collapsed | Sort-Object); items = $items }
+    if ($meta.Count) { $doc['meta'] = $meta }
     [void][IO.Directory]::CreateDirectory($ProfilesDir)
     $tmp = "$FoldersPath.$([guid]::NewGuid().ToString('N')).tmp"
     try {
@@ -3208,7 +3371,7 @@ function Save-FolderIndex($Index) {
 # имя личности -> папка (только личности в папках).
 function Get-IdentityFolders { return (Read-FolderIndex).Items }
 
-# Переписывает соответствие «личность -> папка»; список папок и свёрнутые не теряются.
+# Переписывает соответствие «личность -> папка»; список папок, свёрнутые и комментарии не теряются.
 function Set-IdentityFoldersMap($Map) {
     $index = Read-FolderIndex
     $index.Items = [ordered]@{}
@@ -3222,15 +3385,20 @@ function Get-IdentityFolder([string]$Name) {
     return ''
 }
 
-# Имя папки как в индексе: «id» при существующей «ID» — это «ID» (папки не различаются регистром).
+# Имя папки как в индексе: «id» при существующей «ID» — это «ID» (папки не различаются
+# регистром); у вложенной — каждая часть пути по существующим папкам.
 function Resolve-FolderName($Index, [string]$Name) {
     if (-not $Name) { return $Name }
-    $same = @($Index.Folders | Where-Object { $_ -ieq $Name })
-    if ($same.Count) { return $same[0] }
-    return $Name
+    $out = ''
+    foreach ($part in @($Name -split '/')) {
+        $candidate = if ($out) { "$out/$part" } else { $part }
+        $same = @($Index.Folders | Where-Object { $_ -ieq $candidate })
+        $out = if ($same.Count) { $same[0] } else { $candidate }
+    }
+    return $out
 }
 
-# Помещает личности в папку (папки нет — появится); пустое имя — в корень, без папки.
+# Помещает личности в папку (папки нет — появится вместе с родительскими); пустое имя — в корень.
 function Set-IdentityFolder([string[]]$Names, [string]$Folder) {
     $index = Read-FolderIndex
     $folder = Resolve-FolderName $index (ConvertTo-FolderName $Folder)
@@ -3241,44 +3409,64 @@ function Set-IdentityFolder([string[]]$Names, [string]$Folder) {
     Save-FolderIndex $index
 }
 
-# Новая пустая папка. Итог — имя (после чистки пробелов).
+# Новая пустая папка ('Работа/PH' — вложенная, родительские появятся сами). Итог — имя.
 function New-IdentityFolder([string]$Name) {
     $folder = ConvertTo-FolderName $Name
     if (-not $folder) { throw 'имя папки пустое' }
     $index = Read-FolderIndex
     $same = @($index.Folders | Where-Object { $_ -ieq $folder })
     if ($same.Count) { throw "папка «$($same[0])» уже есть" }
+    $folder = Resolve-FolderName $index $folder
     $index.Folders.Add($folder)
     Save-FolderIndex $index
     return $folder
 }
 
-# Удаляет папку; её личности переносятся в корень (сами не удаляются). Итог — сколько их было.
+# Удаляет папку вместе с вложенными; их личности переносятся в родительскую папку
+# (у папки верхнего уровня — в корень), сами не удаляются. Итог — сколько перенесено.
 function Remove-IdentityFolder([string]$Name) {
     $index = Read-FolderIndex
     if (-not $index.Folders.Contains($Name)) { throw "папки «$Name» нет" }
+    $parent = Get-FolderParent $Name
     $moved = 0
-    foreach ($k in @($index.Items.Keys)) { if ($index.Items[$k] -ceq $Name) { $index.Items.Remove($k); $moved++ } }
-    [void]$index.Folders.Remove($Name)
-    [void]$index.Collapsed.Remove($Name)
+    foreach ($k in @($index.Items.Keys)) {
+        if (-not (Test-FolderWithin $index.Items[$k] $Name)) { continue }
+        if ($parent) { $index.Items[$k] = $parent } else { $index.Items.Remove($k) }
+        $moved++
+    }
+    foreach ($f in @($index.Folders | Where-Object { Test-FolderWithin $_ $Name })) {
+        [void]$index.Folders.Remove($f); [void]$index.Collapsed.Remove($f); [void]$index.Meta.Remove($f)
+    }
     Save-FolderIndex $index
     return $moved
 }
 
-# Переименовывает папку (в существующую — сливает). Итог — сколько личностей перенесено.
+# Переименовывает или переносит папку вместе с вложенными ('A' -> 'B/A' — внутрь B;
+# в существующую — сливает). Итог — сколько личностей перенесено.
 function Rename-IdentityFolder([string]$Old, [string]$New) {
     $new = ConvertTo-FolderName $New
     if (-not $new) { throw 'новое имя папки пустое' }
     $index = Read-FolderIndex
     if (-not $index.Folders.Contains($Old)) { throw "папки «$Old» нет" }
+    if ($new.StartsWith($Old + '/', [StringComparison]::OrdinalIgnoreCase)) { throw "папку «$Old» нельзя перенести в её же вложенную папку" }
     # Сменить только регистр можно; иначе папка с тем же именем (без учёта регистра) — слияние в неё.
     if ($new -ine $Old) { $new = Resolve-FolderName $index $new }
+    $map = { param($f) if ($f -ceq $Old) { $new } else { $new + $f.Substring($Old.Length) } }
     $moved = 0
-    foreach ($k in @($index.Items.Keys)) { if ($index.Items[$k] -ceq $Old) { $index.Items[$k] = $new; $moved++ } }
-    $wasCollapsed = $index.Collapsed.Remove($Old)
-    [void]$index.Folders.Remove($Old)
-    if (-not $index.Folders.Contains($new)) { $index.Folders.Add($new) }
-    if ($wasCollapsed -and -not $index.Collapsed.Contains($new)) { $index.Collapsed.Add($new) }
+    foreach ($k in @($index.Items.Keys)) {
+        if (Test-FolderWithin $index.Items[$k] $Old) { $index.Items[$k] = & $map $index.Items[$k]; $moved++ }
+    }
+    foreach ($f in @($index.Folders | Where-Object { Test-FolderWithin $_ $Old })) {
+        $to = & $map $f
+        [void]$index.Folders.Remove($f)
+        if (-not $index.Folders.Contains($to)) { $index.Folders.Add($to) }
+        if ($index.Collapsed.Remove($f) -and -not $index.Collapsed.Contains($to)) { $index.Collapsed.Add($to) }
+        if ($index.Meta.Contains($f)) {
+            # Слияние: комментарий и теги папки-цели остаются, если они есть.
+            if (-not $index.Meta.Contains($to)) { $index.Meta[$to] = $index.Meta[$f] }
+            $index.Meta.Remove($f)
+        }
+    }
     Save-FolderIndex $index
     return $moved
 }
@@ -3295,17 +3483,75 @@ function Set-IdentityFolderCollapsed([string[]]$Names, [bool]$Collapsed) {
     if ($changed) { Save-FolderIndex $index }
 }
 
-# Все папки по алфавиту, и пустые тоже.
-function Get-FolderNames { return @((Read-FolderIndex).Folders | Sort-Object) }
+# Комментарий и теги папки: @{ Note; Tags } (пустые, если не заданы).
+function Get-FolderMeta([string]$Folder) {
+    $m = (Read-FolderIndex).Meta[$Folder]
+    return [pscustomobject]@{ Note = $(if ($m) { [string]$m['note'] } else { '' }); Tags = @(if ($m) { $m['tags'] | Where-Object { $_ } }) }
+}
 
-# Папка -> сколько в ней существующих личностей (пустые — 0).
+# Задаёт комментарий и теги папки (пустые — снимает). $Tags — строка через запятую или список.
+function Set-FolderMeta([string]$Folder, [string]$Note, $Tags) {
+    $index = Read-FolderIndex
+    if (-not $index.Folders.Contains($Folder)) { throw "папки «$Folder» нет" }
+    $n = ConvertTo-NoteText $Note
+    $t = @(ConvertTo-TagList $Tags)
+    if ($n -or $t.Count) { $index.Meta[$Folder] = [ordered]@{ note = $n; tags = $t } } else { [void]$index.Meta.Remove($Folder) }
+    Save-FolderIndex $index
+}
+
+# Все папки в порядке дерева, и пустые тоже.
+function Get-FolderNames { return @(Get-FolderTreeOrder (Read-FolderIndex).Folders) }
+
+# Папка -> сколько в ней существующих личностей, без вложенных (пустые — 0).
 function Get-FolderCounts {
     $index = Read-FolderIndex
     $names = @(Get-ProfileNames)
     $counts = [ordered]@{}
-    foreach ($f in @($index.Folders | Sort-Object)) { $counts[$f] = 0 }
+    foreach ($f in @(Get-FolderTreeOrder $index.Folders)) { $counts[$f] = 0 }
     foreach ($k in $index.Items.Keys) { if ($names -ccontains $k) { $counts[$index.Items[$k]]++ } }
     return $counts
+}
+
+# ---- комментарий и теги личности ----------------------------------------
+#
+# В файле личности: "note": "текст", "tags": ["outlook", "PH"] — рядом с "mark".
+# Браузеру не передаются.
+
+function Read-IdentityNote($Document) {
+    $res = [pscustomobject]@{ Note = ''; Tags = @(); Error = $null }
+    try {
+        if ($null -ne $Document['note'] -and $Document['note'] -isnot [string]) { throw 'note: комментарий — строка' }
+        $res.Note = ConvertTo-NoteText $Document['note']
+        if ($null -ne $Document['tags'] -and $Document['tags'] -isnot [System.Collections.IList] -and $Document['tags'] -isnot [string]) { throw 'tags: список строк' }
+        $res.Tags = @(ConvertTo-TagList $Document['tags'])
+    } catch { $res.Error = $_.Exception.Message }
+    return $res
+}
+
+# Задаёт комментарий и теги личности (пустые — удаляет поля). Поля — после mark, в начале файла.
+function Set-IdentityNote([string]$Name, [string]$Note, $Tags) {
+    $n = ConvertTo-NoteText $Note
+    $t = @(ConvertTo-TagList $Tags)
+    $doc = Read-ProfileDocument (Get-IdentityPath $Name)
+    $new = [ordered]@{}
+    if ($doc.Contains('mark')) { $new['mark'] = $doc['mark'] }
+    if ($n) { $new['note'] = $n }
+    if ($t.Count) { $new['tags'] = $t }
+    foreach ($k in $doc.Keys) { if ($k -notin 'mark', 'note', 'tags') { $new[$k] = $doc[$k] } }
+    return Save-IdentityText $Name (ConvertTo-IdentityText $new)
+}
+
+# Все теги личностей и папок (для подсказки в диалоге), по алфавиту без повторов.
+function Get-AllTags {
+    $all = New-Object System.Collections.Generic.List[string]
+    $push = { param($t) if ($t -and -not @($all | Where-Object { $_ -ieq $t }).Count) { $all.Add($t) } }
+    foreach ($n in @(Get-ProfileNames)) {
+        try { $doc = Read-ProfileDocument (Get-IdentityPath $n) } catch { continue }
+        foreach ($t in @((Read-IdentityNote $doc).Tags)) { & $push $t }
+    }
+    $meta = (Read-FolderIndex).Meta
+    foreach ($k in $meta.Keys) { foreach ($t in @($meta[$k]['tags'])) { & $push $t } }
+    return @($all | Sort-Object)
 }
 
 # ---- ярлыки на рабочем столе -------------------------------------------

@@ -48,21 +48,63 @@ $PrefDefaults   = [ordered]@{
     'webgl.enable-webgl2' = $true
 }
 
-# В VM (VirtualBox 80EE, VMware 15AD) Firefox блокирует D3D11 по производителю
-# адаптера (BLOCKLIST_FEATURE_FAILURE_VM_VENDOR) и отрисовывает страницы процессором.
-# С включённым 3D-ускорением VM эти две настройки переводят WebRender на GPU
-# (WebGL всё равно остаётся на WARP). На обычном хосте не добавляются.
+# Видеоадаптеры машины и вид VM. Итог:
+#   VmKind     — 'VirtualBox', 'VMware', 'Hyper-V' или '' (не VM);
+#   Software   — VM без настоящей видеокарты: отрисовка программная (WARP);
+#   D3dPrefs   — VM, где Firefox блокирует D3D11 по производителю адаптера (VirtualBox
+#                80EE, VMware 15AD, BLOCKLIST_FEATURE_FAILURE_VM_VENDOR);
+#   MachineGpu — видеокарты, которые выполняют отрисовку (пишутся в generated.gpu).
+# Hyper-V: адаптер «Microsoft Hyper-V Video» (VMBUS\ или PCI\VEN_1414&DEV_5353) только
+# выводит изображение. С разделением видеокарты (GPU-P) у гостя появляется настоящая карта
+# под своим названием — она и выполняет отрисовку, как на хосте. «Microsoft Basic Display
+# Adapter» — устройство без драйвера (в том числе карта GPU-P, если файлы драйвера хоста не
+# скопированы в гостя): отрисовка программная.
+# Экраны удалённого доступа (ROOT\, SWD\) не учитываются.
+function Get-MachineVideoInfo($Controllers) {
+    $list = @($Controllers | Where-Object { $_ -and $_.Name -and [string]$_.PNPDeviceID -notmatch '^(ROOT|SWD)\\' })
+    $isHyperVDisplay = { param($c) [string]$c.PNPDeviceID -match '^VMBUS\\|VEN_1414&DEV_5353|VEN_5333&DEV_8811' -or [string]$c.Name -match 'Hyper-V' }
+    $isSoftware = { param($c) [string]$c.Name -match '^Microsoft Basic (Display Adapter|Render Driver)' }
+    $kind = ''
+    if (@($list | Where-Object { [string]$_.PNPDeviceID -match 'VEN_80EE' }).Count) { $kind = 'VirtualBox' }
+    elseif (@($list | Where-Object { [string]$_.PNPDeviceID -match 'VEN_15AD' }).Count) { $kind = 'VMware' }
+    elseif (@($list | Where-Object { & $isHyperVDisplay $_ }).Count) { $kind = 'Hyper-V' }
+    $names = { param($items) (@($items | ForEach-Object { ([string]$_.Name).Trim() } | Sort-Object -Unique) -join '; ') }
+    if ($kind -eq 'Hyper-V') {
+        $real = @($list | Where-Object { -not (& $isHyperVDisplay $_) -and -not (& $isSoftware $_) })
+        $gpu = if ($real.Count) { & $names $real } else { & $names @($list | Where-Object { & $isHyperVDisplay $_ }) }
+        return [pscustomobject]@{ VmKind = $kind; Software = (-not $real.Count); D3dPrefs = $false; MachineGpu = $gpu; GpuPartition = [bool]$real.Count }
+    }
+    $vbox = $kind -in 'VirtualBox', 'VMware'
+    return [pscustomobject]@{ VmKind = $kind; Software = $vbox; D3dPrefs = $vbox; MachineGpu = (& $names $list); GpuPartition = $false }
+}
+
+# В VirtualBox и VMware Firefox блокирует D3D11 по производителю адаптера и отрисовывает
+# страницы процессором. С включённым 3D-ускорением VM эти две настройки переводят WebRender
+# на GPU (WebGL всё равно остаётся на WARP). На обычном хосте и в Hyper-V не добавляются.
 # Профиль может перекрыть их своими prefs.
-try {
-    $videoControllers = @(Get-CimInstance Win32_VideoController -ErrorAction Stop)
-    $vmGpu = @($videoControllers | Where-Object { $_.PNPDeviceID -match 'VEN_(80EE|15AD)' }).Count -gt 0
-} catch { $videoControllers = @(); $vmGpu = $false }
-# Видеокарты машины (без виртуальных экранов удалённого доступа): пишутся в
-# generated.gpu при создании личности и сверяются при открытии — canvas и WebGL
-# отрисовывает та машина, где запущен браузер, а не та, где личность создана.
-$MachineGpu = (@($videoControllers | Where-Object { $_.Name -and $_.PNPDeviceID -notmatch '^(ROOT|SWD)\\' } |
-    ForEach-Object { $_.Name.Trim() } | Sort-Object -Unique) -join '; ')
-if ($vmGpu) {
+try { $videoControllers = @(Get-CimInstance Win32_VideoController -ErrorAction Stop) } catch { $videoControllers = @() }
+$MachineVideo = Get-MachineVideoInfo $videoControllers
+$VmKind = $MachineVideo.VmKind
+# $vmGpu — VM без настоящей видеокарты (отрисовка программная): настоящую видеокарту
+# личности по умолчанию не включать, предупреждать о расхождении отрисовки.
+$vmGpu = [bool]$MachineVideo.Software
+# Видеокарты машины: пишутся в generated.gpu при создании личности и сверяются при
+# открытии — canvas и WebGL отрисовывает та машина, где запущен браузер, а не та, где
+# личность создана. В Hyper-V с GPU-P — только настоящая карта, без адаптера Hyper-V Video.
+$MachineGpu = $MachineVideo.MachineGpu
+
+# Как закрепить разрешение экрана VM (оно меняется вместе с окном). -Short — для замечания
+# при создании личности.
+function Get-VmScreenHint([string]$Kind = $VmKind, [switch]$Short) {
+    if ($Kind -eq 'Hyper-V') {
+        if ($Short) { return 'в Hyper-V в расширенном сеансе это размер окна подключения' }
+        return 'В Hyper-V в расширенном сеансе разрешение следует за окном подключения: задайте его при подключении («Показать параметры» → «Экран») или на хосте командой Set-VMVideo, потом подгоняйте личность'
+    }
+    if ($Short) { return 'в VirtualBox это размер окна VM' }
+    return 'В VM разрешение меняется вместе с окном VirtualBox: сначала зафиксируйте его (полный экран или «Вид» → снять «Автоподстройку размера экрана гостевой ОС»), потом подгоняйте личность'
+}
+
+if ($MachineVideo.D3dPrefs) {
     $PrefDefaults['layers.d3d11.enable-blacklist'] = $false
     $PrefDefaults['gfx.webrender.all']             = $true
 }
@@ -677,8 +719,8 @@ function New-GeneratedIdentity {
         $seenText = Format-IpUses $exit.Ip $seen
         if ($seenText) { $notes += $seenText; & $say "внимание: $seenText" }
     }
-    if ($display -and $vmGpu) {
-        $notes += "экран личности взят с монитора VM ($($display.Text)): в VirtualBox это размер окна VM. Если такого разрешения не бывает у реальных мониторов, зафиксируйте разрешение VM и пересоздайте личность или нажмите «Экран по монитору»"
+    if ($display -and $VmKind) {
+        $notes += "экран личности взят с монитора VM ($($display.Text)): $(Get-VmScreenHint -Short). Если такого разрешения не бывает у реальных мониторов, зафиксируйте разрешение VM и пересоздайте личность или нажмите «Экран по монитору»"
     }
     return [pscustomobject]@{
         Name = $Name; Saved = $saved.Saved; Summary = $saved.Summary
@@ -701,7 +743,7 @@ function Get-RenderMismatchNote([string]$Renderer, $Generated, $Prefs, [string]$
     if ($IsVm) { return "в VM отрисовка программная, а личность заявляет ${claimed}: антифрод-системы (Microsoft, банки) это обнаруживают. Для регистраций используйте личность, созданную на хосте" }
     $made = if ($Generated) { [string]$Generated['gpu'] } else { '' }
     if ($made -and $MachineGpuNow -and $made -ne $MachineGpuNow) {
-        $where = if ($made -match 'VirtualBox|VMware') { 'в VM' } else { "на машине с $made" }
+        $where = if ($made -match 'VirtualBox|VMware|Hyper-V') { 'в VM' } else { "на машине с $made" }
         return "личность создана $where, а здесь отрисовку выполняет ${MachineGpuNow}: WebGL и canvas не совпадут с $claimed. Запускайте личность на той машине, где она создана"
     }
     # Старые личности без generated.gpu: шум canvas camoucore включает, когда
@@ -1527,6 +1569,7 @@ function Get-ProfileSummary([string]$Path) {
         Note     = ''             # комментарий личности (поле note)
         Tags     = @()            # теги личности (поле tags)
         RenderNote = $null        # видеокарта личности не та, что выполняет отрисовку (Get-RenderMismatchNote)
+        Transfer = $null          # личность импортирована из файла переноса (transfer.ps1): from, exported, imported
     }
     try {
         $file = Get-Item $Path
@@ -1591,6 +1634,7 @@ function Get-ProfileSummary([string]$Path) {
         if ($document['browserCheck'] -is [System.Collections.IDictionary]) {
             $summary.BrowserCheck = $document['browserCheck']
         }
+        if ($document['transfer'] -is [System.Collections.IDictionary]) { $summary.Transfer = $document['transfer'] }
         $switchRead = Read-IdentitySwitches $document
         $summary.Switches = $switchRead.Values
         $markRead = Read-IdentityMark $document
@@ -1708,8 +1752,8 @@ function Get-ProfileSummary([string]$Path) {
             # В VirtualBox разрешение гостя по умолчанию следует за размером окна VM
             # (1920 × 984 и т.п.) — подгонять под него личность значит дать ей
             # экран, которого у людей не бывает.
-            if ($vmGpu -and ($w -ne $display.Width -or $h -ne $display.Height)) {
-                $problems.Warnings[-1] += '. В VM разрешение меняется вместе с окном VirtualBox: сначала зафиксируйте его (полный экран или «Вид» → снять «Автоподстройку размера экрана гостевой ОС»), потом подгоняйте личность'
+            if ($VmKind -and ($w -ne $display.Width -or $h -ne $display.Height)) {
+                $problems.Warnings[-1] += '. ' + (Get-VmScreenHint)
             }
         }
         $gpuNote = Get-RenderMismatchNote $renderer $summary.Generated $prefs -RealGpu ([bool]$summary.Switches['realGpu'])
@@ -3911,3 +3955,5 @@ function Restore-Identity([string]$TrashDir, [string]$NewName) {
 . (Join-Path $PSScriptRoot 'passwords.ps1')
 # 2FA: коды TOTP по секретам, сохранённым для личности, QR для приложения, файл кодов на срок.
 . (Join-Path $PSScriptRoot 'totp.ps1')
+# Перенос личности на другую машину или в VM: файл .camoufox-identity (профиль браузера, 2FA по паролю).
+. (Join-Path $PSScriptRoot 'transfer.ps1')

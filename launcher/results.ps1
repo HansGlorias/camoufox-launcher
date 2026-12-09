@@ -71,7 +71,7 @@ function Save-Results($Entries, [string]$Path = $ResultsPath) {
 
 # Снимок условий для записи. Пароли и логины прокси не записываются.
 function New-ResultContext($Summary) {
-    $ctx = [ordered]@{ machine = $env:COMPUTERNAME; vm = [bool]$vmGpu }
+    $ctx = [ordered]@{ machine = $env:COMPUTERNAME; vm = [bool]$VmKind }
     if ($Summary.ProxyRef) { $ctx['proxy'] = '@' + [string]$Summary.ProxyRef.Account }
     elseif ($Summary.Proxy) { $ctx['proxy'] = 'свой' }
     else { $ctx['proxy'] = 'нет' }

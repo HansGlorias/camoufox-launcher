@@ -723,6 +723,9 @@
                   <Button x:Name="BtnRefresh" Style="{StaticResource BtnGhost}" ToolTip="Перечитать личности с диска (F5)">
                     <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE72C;" FontSize="12" Margin="0,1,0,0"/>
                   </Button>
+                  <Button x:Name="BtnImport" Style="{StaticResource BtnGhost}" AutomationProperties.Name="Импорт личности" ToolTip="Импорт личности из файла переноса (.camoufox-identity) с другого компьютера или VM. Экспорт — меню личности → «Экспорт для переноса…»">
+                    <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE8B5;" FontSize="12" Margin="0,1,0,0"/>
+                  </Button>
                   <Button x:Name="BtnBackup" Style="{StaticResource BtnGhost}" ToolTip="Резервная копия личностей: zip с identities\ и своими пресетами (личности в git не хранятся)">
                     <TextBlock FontFamily="{StaticResource IconFont}" Text="&#xE74E;" FontSize="12" Margin="0,1,0,0"/>
                   </Button>

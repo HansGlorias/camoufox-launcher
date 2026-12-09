@@ -242,7 +242,8 @@ Describe 'Пароли: расшифровка через nss3.dll' {
         $j = Join-Path $TestDrive 'fx-j'
         [IO.Compression.ZipFile]::ExtractToDirectory($FixtureZip, $j)
         [IO.File]::WriteAllText((Join-Path $j 'logins.json'), '{"nextId":2,"logins":[{"id":1,"hostname":"https://x.example.com"}]}')
-        (Get-Item (Join-Path $j 'logins.json')).LastWriteTimeUtc = (Get-Date).ToUniversalTime().AddDays(-1)
+        # Старше logins.db: у logins.db из фикстуры — дата создания фикстуры, а не сегодняшняя.
+        (Get-Item (Join-Path $j 'logins.json')).LastWriteTimeUtc = (Get-Item (Join-Path $j 'logins.db')).LastWriteTimeUtc.AddDays(-1)
         { Invoke-LoginsWriter $j @(@{ op = 'add'; origin = 'https://y.example.com'; username = 'y'; password = 'y' }) } | Should Throw 'about:logins'
     }
 

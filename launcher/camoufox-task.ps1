@@ -26,6 +26,9 @@
       runtime         {args: [...]}                       install-runtime.ps1 с этими ключами
       update-check    {}                                  Test-LauncherUpdate (последний релиз лаунчера)
       self-update     {}                                  Install-LauncherUpdate (установить его поверх)
+      identity-export {name, path, password, noProfile, removeAfter}  Export-IdentityPackage (файл переноса)
+      identity-import {path, name, password, skipSecrets, folder}     Import-IdentityPackage
+                      (password — зашифрован DPAPI на время передачи: Protect-TransferTaskPassword)
 #>
 [CmdletBinding()]
 param(
@@ -167,6 +170,20 @@ try {
         }
         'self-update' {
             $data = Install-LauncherUpdate -Progress { param($t) Add-Log $t }
+        }
+        'identity-export' {
+            Add-Log "экспорт личности $($req['name'])..."
+            $r = Export-IdentityPackage -Name $req['name'] -Path $req['path'] -Password (Unprotect-TransferTaskPassword $req['password']) `
+                -NoProfile:([bool]$req['noProfile']) -RemoveAfter:([bool]$req['removeAfter']) -Progress { param($t) Add-Log $t }
+            $data = [ordered]@{ path = $r.Path; size = $r.Size; files = $r.Files; profileSize = $r.ProfileSize; totp = $r.Totp; results = $r.Results
+                journal = $r.Journal; account = $r.Account; tunnel = $r.Tunnel; secrets = $r.Secrets; notes = @($r.Notes); removed = $r.Removed }
+        }
+        'identity-import' {
+            Add-Log "импорт личности из $($req['path'])..."
+            $r = Import-IdentityPackage -Path $req['path'] -NewName $req['name'] -Password (Unprotect-TransferTaskPassword $req['password']) `
+                -SkipSecrets:([bool]$req['skipSecrets']) -Folder $req['folder'] -Progress { param($t) Add-Log $t }
+            $data = [ordered]@{ name = $r.Name; profile = $r.ProfileRestored; files = $r.Files; totp = $r.Totp; results = $r.Results; journal = $r.Journal
+                account = $r.Account; tunnel = $r.Tunnel; folder = $r.Folder; from = $r.From; notes = @($r.Notes) }
         }
         default { throw "неизвестная задача '$Kind'" }
     }

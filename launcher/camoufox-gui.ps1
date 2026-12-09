@@ -3330,6 +3330,8 @@ function Show-ActionsMenu($Target, [switch]$AtMouse) {
         (New-MenuItem 'Добавить 2FA…' 0xE72E { Show-AddTotpDialog $script:Current.Name })
         (New-MenuItem 'Папка профиля браузера' 0xE8B7 { Start-Process explorer.exe -ArgumentList ('"' + $script:Current.BrowserDataDir + '"') } -Enabled:([bool]($dir -and (Test-Path -LiteralPath $dir))))
         (New-MenuItem 'Показать файл личности' 0xE8A5 { Start-Process explorer.exe -ArgumentList ('/select,"' + (Get-IdentityPath $script:Current.Name) + '"') })
+        (New-MenuItem 'Экспорт для переноса…' 0xEDE1 { Show-ExportIdentityDialog $script:Current.Name })
+        (New-MenuItem 'Импорт личности из файла…' 0xE8B5 { Show-ImportIdentityDialog })
         $(
             $trashMenu = New-MenuItem 'Удалённые личности' 0xE7A7 { }
             foreach ($ti in @(New-TrashMenuItems)) { [void]$trashMenu.Items.Add($ti) }
@@ -3774,6 +3776,234 @@ function Restore-IdentityUi([string]$Dir) {
     Import-Summaries
     Open-Identity $r.Name
     Set-Status ("«$($r.Name)» восстановлена" + $(if ($r.Folder) { " в папку «$($r.Folder)»" }) + $(if (-not $r.ProfileRestored) { '; профиля браузера в папке удалённых не было' })) 'ok'
+}
+
+# ---- перенос личности на другой компьютер или в VM ----------------------------
+
+function New-TransferPassField {
+    $p = New-Object System.Windows.Controls.PasswordBox
+    $p.Style = $script:Window.FindResource('PassField')
+    return $p
+}
+
+function New-TransferCheck([string]$Text, [bool]$On, [bool]$Enabled = $true) {
+    $c = New-Object System.Windows.Controls.CheckBox
+    $t = New-Text $Text 'TextBrush' 13
+    $t.TextWrapping = 'Wrap'
+    $c.Content = $t
+    $c.IsChecked = $On
+    $c.IsEnabled = $Enabled
+    $c.Margin = '0,10,0,0'
+    return $c
+}
+
+# «Экспорт для переноса…»: что войдёт, пароль для секретов, затем путь файла и фоновая задача.
+function Show-ExportIdentityDialog([string]$Name) {
+    if ($script:Tasks.Contains("identity-export:$Name")) { Set-Status "Экспорт «$Name» уже выполняется" 'warn'; return }
+    $browser = Get-IdentityBrowserDir $Name
+    $hasProfile = [bool]($browser.Path -and (Test-Path -LiteralPath $browser.Path))
+    $sec = Get-IdentityTransferSecretsInfo $Name
+    $body = New-Object System.Windows.Controls.StackPanel
+    $intro = New-Text ('Файл .camoufox-identity переносит личность на другой компьютер или в VM: файл личности, папку, комментарий, журнал результатов и журнал IP. ' +
+        'На другой машине — кнопка «Импорт личности» под списком личностей. canvas и WebGL отрисовывает видеокарта той машины, где запущен браузер: для той же картины в VM нужна та же видеокарта (в Hyper-V — разделение видеокарты, GPU-P).') 'DimBrush' 12.5
+    [void]$body.Children.Add($intro)
+    $profText = if ($hasProfile) { "Профиль браузера: куки, хранилища сайтов, история, сохранённые пароли, сеанс ($(Format-Size (Get-FolderSize $browser.Path)) вместе с кэшем; кэш не переносится)" }
+                elseif (-not $browser.Path) { 'Профиль браузера зарегистрирован в Firefox и не переносится' }
+                else { 'Профиля браузера ещё нет: личность не запускалась' }
+    $prof = New-TransferCheck $profText $hasProfile $hasProfile
+    [void]$body.Children.Add($prof)
+    $what = @()
+    if ($sec.Totp) { $what += "2FA ($($sec.Totp))" }
+    if ($sec.Account) { $what += "учётная запись прокси «$($sec.Account)»" }
+    if ($sec.Tunnel) { $what += "туннель «$($sec.Tunnel)»" }
+    $secText = if ($what.Count) { "Секреты под паролем: $($what -join ', ')" } else { 'Секреты под паролем: 2FA, учётная запись прокси, туннель (у этой личности их нет)' }
+    $secBox = New-TransferCheck $secText $sec.Any
+    [void]$body.Children.Add($secBox)
+    $passPanel = New-Object System.Windows.Controls.StackPanel
+    $passPanel.Margin = '24,6,0,0'
+    $l1 = New-Text "Пароль экспорта (не короче $TransferPasswordMin знаков; при импорте его нужно ввести)" 'DimBrush' 12.5
+    $l1.Margin = '0,0,0,4'
+    [void]$passPanel.Children.Add($l1)
+    $p1 = New-TransferPassField
+    [void]$passPanel.Children.Add($p1)
+    $l2 = New-Text 'Пароль ещё раз' 'DimBrush' 12.5
+    $l2.Margin = '0,8,0,4'
+    [void]$passPanel.Children.Add($l2)
+    $p2 = New-TransferPassField
+    [void]$passPanel.Children.Add($p2)
+    [void]$body.Children.Add($passPanel)
+    $remove = New-TransferCheck 'После экспорта переместить личность в удалённые: здесь её не запустить по ошибке, вернуть — «Удалённые личности»' $false
+    [void]$body.Children.Add($remove)
+    $err = New-Text '' 'ErrBrush' 12.5
+    $err.Margin = '0,10,0,0'
+    $err.TextWrapping = 'Wrap'
+    [void]$body.Children.Add($err)
+    $script:ExportDlg = @{ Name = $Name; Browser = $browser; Profile = $prof; Secrets = $secBox; P1 = $p1; P2 = $p2; PassPanel = $passPanel; Remove = $remove; Error = $err; Result = $null }
+    $passPanel.IsEnabled = [bool]$secBox.IsChecked
+    $secBox.Add_Click({ $script:ExportDlg.PassPanel.IsEnabled = [bool]$this.IsChecked })
+    if ($sec.Any) { $p1.Add_Loaded({ [void]$this.Focus() }) }
+    $choice = Show-PanelDialog "Экспорт «$Name» для переноса" $body @('Далее…', 'Отмена') {
+        param($i)
+        $d = $script:ExportDlg
+        $d.Error.Text = ''
+        $withProfile = [bool]$d.Profile.IsChecked
+        if ($withProfile -and (Test-BrowserProfileInUse $d.Browser.Path)) { $d.Error.Text = "Браузер с «$($d.Name)» открыт: закройте его, профиль переносится только закрытым"; return $true }
+        $pass = ''
+        if ($d.Secrets.IsChecked) {
+            $pass = $d.P1.Password
+            $bad = Test-TransferPassword $pass
+            if ($bad) { $d.Error.Text = "Пароль: $bad"; return $true }
+            if ($d.P2.Password -cne $pass) { $d.Error.Text = 'Пароли не совпадают'; return $true }
+        }
+        $d.Result = @{ Password = $pass; NoProfile = -not $withProfile; RemoveAfter = [bool]$d.Remove.IsChecked }
+        return $false
+    } 560
+    $opts = $script:ExportDlg.Result
+    $script:ExportDlg = $null
+    if ($choice -ne 0 -or -not $opts) { return }
+    $dialog = New-Object Microsoft.Win32.SaveFileDialog
+    $dialog.Title = "Файл переноса «$Name»"
+    $default = Get-DefaultTransferPath $Name
+    $dialog.InitialDirectory = Split-Path $default
+    $dialog.FileName = Split-Path $default -Leaf
+    $dialog.Filter = "Файл переноса личности (*$TransferExtension)|*$TransferExtension"
+    $dialog.OverwritePrompt = $true
+    if (-not $dialog.ShowDialog($script:Window)) { return }
+    $req = @{ name = $Name; path = $dialog.FileName; password = (Protect-TransferTaskPassword $opts.Password); noProfile = [bool]$opts.NoProfile; removeAfter = [bool]$opts.RemoveAfter }
+    if (Start-BackgroundTask "identity-export:$Name" 'identity-export' $req 'Complete-ExportIdentityUi' $Name) {
+        Set-Status "Экспорт «$Name» для переноса…"
+    }
+}
+
+function Complete-ExportIdentityUi($Result, $Context) {
+    if (-not $Result['ok']) { Set-Status "Экспорт «$Context» не выполнен: $($Result['error'])" 'err'; return }
+    $d = $Result['data']
+    $parts = @("Файл: $($d['path']) ($(Format-Size ([long]$d['size'])))")
+    $parts += $(if ([int]$d['files']) { "Профиль браузера: $($d['files']) файлов, $(Format-Size ([long]$d['profileSize']))." } else { 'Профиль браузера в файл не вошёл.' })
+    $inside = @()
+    if ([int]$d['totp']) { $inside += "2FA: $($d['totp'])" }
+    if ($d['account']) { $inside += "учётная запись прокси «$($d['account'])»" }
+    if ($d['tunnel']) { $inside += "туннель «$($d['tunnel'])»" }
+    if ([int]$d['results']) { $inside += "записей журнала результатов: $($d['results'])" }
+    if ([int]$d['journal']) { $inside += "записей журнала IP: $($d['journal'])" }
+    if ($inside.Count) { $parts += ($inside -join '; ') + '.' }
+    if ($d['secrets']) { $parts += 'Секреты зашифрованы паролем экспорта: без него их не прочитать. Файл с профилем содержит куки и сохранённые пароли сайтов — передавайте его как пароль.' }
+    foreach ($n in @($d['notes'])) { if ($n) { $parts += "Замечание: $n." } }
+    if ($d['removed']) { $parts += "Личность перемещена в удалённые: $($d['removed'])."; Import-Summaries }
+    Set-Status "«$Context» экспортирована: $($d['path'])" 'ok'
+    $answer = Show-Dialog -Title "«$Context» экспортирована" -Message ($parts -join "`n") -Buttons @('Показать файл', 'Закрыть')
+    if ($answer.Index -eq 0) { Start-Process explorer.exe -ArgumentList ('/select,"' + $d['path'] + '"') }
+}
+
+# «Импорт»: выбор файла, состав и сверка оборудования, имя, папка, пароль — затем фоновая задача.
+function Show-ImportIdentityDialog([string]$Path) {
+    if (-not $Path) {
+        $open = New-Object Microsoft.Win32.OpenFileDialog
+        $open.Title = 'Импорт личности'
+        $open.InitialDirectory = [Environment]::GetFolderPath('MyDocuments')
+        $open.Filter = "Файл переноса личности (*$TransferExtension)|*$TransferExtension|Все файлы (*.*)|*.*"
+        if (-not $open.ShowDialog($script:Window)) { return }
+        $Path = $open.FileName
+    }
+    $pkg = Read-IdentityPackage $Path
+    $m = $pkg.Manifest
+    $c = $m['contents']
+    $body = New-Object System.Windows.Controls.StackPanel
+    $label = { param($t) $x = New-Text $t 'DimBrush' 12.5; $x.Margin = '0,10,0,4'; $x }
+    $lines = @("Экспорт $($m['exported']), движок $($m['engine'])", "Исходная машина: $($pkg.Machine)", "Эта машина: $(Format-TransferMachine (Get-TransferMachineInfo))")
+    $inside = @($(if ($c['profile']) { "профиль браузера ($($c['profileFiles']) файлов, $(Format-Size ([long]$c['profileSize'])))" } else { 'без профиля браузера' }))
+    if ([int]$c['totp']) { $inside += "2FA: $($c['totp'])" }
+    if ($c['account']) { $inside += "учётная запись прокси «$($c['account'])»" }
+    if ($c['tunnel']) { $inside += "туннель «$($c['tunnel'])»" }
+    if ([int]$c['results']) { $inside += "результатов: $($c['results'])" }
+    if ([int]$c['journal']) { $inside += "журнал IP: $($c['journal'])" }
+    $lines += 'В файле: ' + ($inside -join '; ')
+    $info = New-Text ($lines -join "`n") 'DimBrush' 12.5
+    $info.TextWrapping = 'Wrap'
+    [void]$body.Children.Add($info)
+    if ($pkg.EngineNote) {
+        $e = New-Text $pkg.EngineNote 'ErrBrush' 12.5; $e.TextWrapping = 'Wrap'; $e.Margin = '0,10,0,0'
+        [void]$body.Children.Add($e)
+    }
+    foreach ($n in $pkg.Notes) {
+        $w = New-Text "• $n" 'WarnBrush' 12.5; $w.TextWrapping = 'Wrap'; $w.Margin = '0,8,0,0'
+        [void]$body.Children.Add($w)
+    }
+    [void]$body.Children.Add((& $label 'Имя личности'))
+    $nameBox = New-Object System.Windows.Controls.TextBox
+    $nameBox.Style = $script:Window.FindResource('Field')
+    $nameBox.Text = Get-FreeImportName $pkg.Name
+    [void]$body.Children.Add($nameBox)
+    [void]$body.Children.Add((& $label 'Папка (пусто — без папки)'))
+    $folderBox = New-Object System.Windows.Controls.TextBox
+    $folderBox.Style = $script:Window.FindResource('Field')
+    $folderBox.Text = $pkg.Folder
+    [void]$body.Children.Add($folderBox)
+    $passBox = $null; $skip = $null
+    if ($pkg.Encrypted) {
+        [void]$body.Children.Add((& $label 'Пароль экспорта (секреты: 2FA, учётная запись прокси, туннель)'))
+        $passBox = New-TransferPassField
+        [void]$body.Children.Add($passBox)
+        $skip = New-TransferCheck 'Импортировать без секретов (пароль не нужен)' $false
+        [void]$body.Children.Add($skip)
+        $skip.Add_Click({ $script:ImportDlg.Pass.IsEnabled = -not [bool]$this.IsChecked })
+    }
+    $err = New-Text '' 'ErrBrush' 12.5
+    $err.Margin = '0,10,0,0'
+    $err.TextWrapping = 'Wrap'
+    [void]$body.Children.Add($err)
+    $script:ImportDlg = @{ Path = $Path; Pkg = $pkg; Name = $nameBox; Folder = $folderBox; Pass = $passBox; Skip = $skip; Error = $err; Result = $null }
+    if ($passBox) { $passBox.Add_Loaded({ [void]$this.Focus() }) } else { $nameBox.Add_Loaded({ [void]$this.Focus(); $this.SelectAll() }) }
+    $choice = Show-PanelDialog "Импорт личности «$($pkg.Name)»" $body @('Импортировать', 'Отмена') {
+        param($i)
+        $d = $script:ImportDlg
+        $d.Error.Text = ''
+        if ($d.Pkg.EngineNote) { $d.Error.Text = 'Сначала установите движок не старше исходного (см. выше)'; return $true }
+        $n = $d.Name.Text.Trim()
+        if (-not (Test-ProfileName $n)) { $d.Error.Text = 'Имя: буквы, цифры, точка, «-», «_»'; return $true }
+        if (Test-Path -LiteralPath (Get-IdentityPath $n)) { $d.Error.Text = "Личность «$n» уже есть: задайте другое имя"; return $true }
+        if ($d.Pkg.Manifest['contents']['profile'] -and (Test-Path -LiteralPath (Join-Path $BrowserProfilesRoot $n))) { $d.Error.Text = "Профиль браузера с именем «$n» уже есть: задайте другое имя"; return $true }
+        try { $f = ConvertTo-FolderName $d.Folder.Text } catch { $d.Error.Text = $_.Exception.Message; return $true }
+        $pass = ''; $skipSecrets = $false
+        if ($d.Pass) {
+            if ($d.Skip.IsChecked) { $skipSecrets = $true }
+            else {
+                $pass = $d.Pass.Password
+                $bad = Test-IdentityPackagePassword $d.Path $pass $d.Pkg.Manifest
+                if ($bad) { $d.Error.Text = "Пароль: $bad"; return $true }
+            }
+        }
+        $d.Result = @{ Name = $n; Folder = $(if ($f) { $f } else { '-' }); Password = $pass; Skip = $skipSecrets }
+        return $false
+    } 600
+    $opts = $script:ImportDlg.Result
+    $script:ImportDlg = $null
+    if ($choice -ne 0 -or -not $opts) { return }
+    $req = @{ path = $Path; name = $opts.Name; folder = $opts.Folder; password = (Protect-TransferTaskPassword $opts.Password); skipSecrets = [bool]$opts.Skip }
+    if (Start-BackgroundTask "identity-import:$($opts.Name)" 'identity-import' $req 'Complete-ImportIdentityUi' $opts.Name) {
+        Set-Status "Импорт личности «$($opts.Name)»…"
+    }
+}
+
+function Complete-ImportIdentityUi($Result, $Context) {
+    if (-not $Result['ok']) { Set-Status "Импорт «$Context» не выполнен: $($Result['error'])" 'err'; return }
+    $d = $Result['data']
+    Import-Summaries $d['name']
+    Open-Identity $d['name']
+    $parts = @("С машины: $($d['from'])")
+    $parts += $(if ($d['profile']) { "Профиль браузера: $($d['files']) файлов." } else { 'Профиля браузера в файле не было.' })
+    $inside = @()
+    if ($d['folder']) { $inside += "папка «$($d['folder'])»" }
+    if ([int]$d['totp']) { $inside += "2FA: $($d['totp'])" }
+    if ($d['account']) { $inside += "учётная запись прокси «$($d['account'])»" }
+    if ($d['tunnel']) { $inside += "туннель «$($d['tunnel'])»" }
+    if ([int]$d['results']) { $inside += "записей журнала результатов: $($d['results'])" }
+    if ([int]$d['journal']) { $inside += "записей журнала IP: $($d['journal'])" }
+    if ($inside.Count) { $parts += ($inside -join '; ') + '.' }
+    $notes = @($d['notes'] | Where-Object { $_ })
+    if ($notes.Count) { $parts += ''; $parts += 'Замечания:'; foreach ($n in $notes) { $parts += "• $n" } }
+    Set-Status "Личность «$($d['name'])» импортирована$(if ($notes.Count) { ", замечаний: $($notes.Count)" })" $(if ($notes.Count) { 'warn' } else { 'ok' })
+    [void](Show-Dialog -Title "«$($d['name'])» импортирована" -Message ($parts -join "`n") -Buttons @('OK'))
 }
 
 function New-CurrentShortcut {
@@ -4833,6 +5063,8 @@ function Get-TaskTitle([string]$Key, [string]$Kind, $Context, $Request) {
         'engine'         { if ($Context -is [System.Collections.IDictionary] -and $Context['Title']) { return [string]$Context['Title'] } else { return 'Движок' } }
         'runtime'        { if ($Context -is [System.Collections.IDictionary] -and $Context['Title']) { return [string]$Context['Title'] } else { return 'Установка генератора' } }
         'update-check'   { return 'Проверка обновлений лаунчера' }
+        'identity-export' { return "Экспорт «$n» для переноса" }
+        'identity-import' { return "Импорт личности$(if ($n) { " «$n»" })" }
         'self-update'    { return 'Обновление лаунчера' }
         default          { return $Kind }
     }
@@ -7785,7 +8017,8 @@ try {
         $ui.EngineText.ToolTip = "Нет $ExePath. Положите релиз в engine\<версия>\ или укажите путь в engine\current.txt."
     }
     $right = @(if ($Properties) { 'схема ключей: есть' } else { 'схема ключей: нет' })
-    if ($vmGpu) { $right += 'VM: отрисовка на GPU' }
+    if ($MachineVideo.D3dPrefs) { $right += 'VM: отрисовка на GPU' }
+    elseif ($VmKind -eq 'Hyper-V') { $right += $(if ($MachineVideo.GpuPartition) { "Hyper-V: видеокарта $MachineGpu" } else { 'Hyper-V: программная отрисовка' }) }
     $ui.StatusRight.Text = $right -join ' · '
     Import-UpdateState
     Set-Status 'Готово'
@@ -7810,6 +8043,7 @@ try {
     $ui.NavPresets.Add_Checked({ Invoke-Safe { Show-Page 'presets' } })
     $ui.BtnNew.Add_Click({ Invoke-Safe { Open-Generator '' '' '' } })
     $ui.BtnBackup.Add_Click({ Invoke-Safe { Backup-IdentitiesUi } })
+    $ui.BtnImport.Add_Click({ Invoke-Safe { Show-ImportIdentityDialog } })
     $ui.BtnTrash.Add_Click({ Invoke-Safe { Show-TrashMenu $script:Ui.BtnTrash } })
     # Щелчок по кнопке при открытом журнале сначала закрывает его (StaysOpen=False):
     # повторно не открывать, иначе кнопка не работала бы как переключатель.

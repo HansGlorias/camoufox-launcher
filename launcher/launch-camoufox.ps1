@@ -38,6 +38,14 @@
       -CheckUpdate        есть ли новая версия лаунчера на GitHub
       -Update             установить её поверх этой папки (личности, движок, генератор не изменяются)
       -Backup [-BackupPath x.zip]  zip с identities\ и своими пресетами (по умолчанию — в Документы)
+      Перенос личности на другой компьютер или в VM (файл .camoufox-identity):
+      -ExportIdentity -Profile x [-Out файл] [-Password пароль | -NoSecrets] [-NoBrowserProfile] [-RemoveAfter]
+                          личность, профиль браузера (куки, хранилища, сохранённые пароли, сеанс;
+                          браузер должен быть закрыт), папка, журналы результатов и IP. Секреты (2FA,
+                          учётная запись прокси, туннель) — под паролем экспорта (без -Password он
+                          запрашивается). -RemoveAfter — затем переместить личность в удалённые
+      -ImportIdentity файл [-Profile новое_имя] [-Password пароль | -NoSecrets] [-Folder y]
+                          импорт; -DryRun — только состав файла и сверка оборудования этой машины
       -CheckProxy -Profile x [-ApplyProxy] [-NewIp]  адрес выхода прокси, страна, пояс и что в личности
       -CheckBrowser -Profile x                     открывает ли браузер личности страницы через прокси (без окна)
                           не сходится; -ApplyProxy вписывает пояс, координаты и WebRTC (как в окне).
@@ -201,6 +209,11 @@ param(
     [switch]$Update,
     [switch]$Backup,
     [string]$BackupPath,
+    [switch]$ExportIdentity,
+    [string]$ImportIdentity,
+    [switch]$NoSecrets,
+    [switch]$NoBrowserProfile,
+    [switch]$RemoveAfter,
     [switch]$CheckProxy,
     [switch]$CheckBrowser,
     [switch]$NoBrowserCheck,
@@ -790,6 +803,7 @@ function Show-ProfileInfo([string]$Path) {
     if (@($s.Tags).Count) { Write-Host ('Теги     : ' + (Format-TagList $s.Tags)) }
     if ($s.Note) { Write-Host ('Коммент. : ' + (($s.Note -split "`n") -join "`n           ")) }
     if ($s.BrowserDataDir) { Write-Host ('Прогрев  : ' + (Get-WarmupState $s).Text) }
+    if ($s.Transfer) { Write-Host ('Перенос  : ' + (Format-IdentityTransfer $s.Transfer)) }
     $res = Get-IdentityResultsState $s
     Write-Host ('Результаты: ' + $res.Text) -ForegroundColor $(if ($res.Error) { 'Red' } else { 'Gray' })
     foreach ($r in $res.Reminders) { Write-Host ('  ' + (Format-ResultReminder $r)) -ForegroundColor $(if ($r.IsDue) { 'Yellow' } else { 'DarkGray' }) }
@@ -904,17 +918,22 @@ if ($EnglishFirst -and !$New) { Fail '-EnglishFirst — только для -New
 $noteMode = $PSBoundParameters.ContainsKey('Comment') -or $PSBoundParameters.ContainsKey('Tags')
 # -Folder как цель: пароли и 2FA папки, комментарий и теги папки, перенос папки, папка туннеля.
 $folderScoped = $Passwords -or $TotpExport -or ($noteMode -and -not $Profile) -or $RenameFolder -or $AddTunnel -or $Tunnels
-$folderMove = $PSBoundParameters.ContainsKey('Folder') -and $Profile -and !$New -and !$List -and !$Generate -and !$folderScoped -and !$noteMode
-if ($PSBoundParameters.ContainsKey('Folder') -and !$New -and !$List -and !$Generate -and !$folderMove -and !$folderScoped) { Fail '-Folder — с -New, -Generate, -List, -Passwords, -TotpExport или с -Profile (переложить личность в папку)' }
+$transferMode = $ExportIdentity -or $ImportIdentity
+$folderMove = $PSBoundParameters.ContainsKey('Folder') -and $Profile -and !$New -and !$List -and !$Generate -and !$folderScoped -and !$noteMode -and !$transferMode
+if ($PSBoundParameters.ContainsKey('Folder') -and !$New -and !$List -and !$Generate -and !$folderMove -and !$folderScoped -and !$ImportIdentity) { Fail '-Folder — с -New, -Generate, -List, -Passwords, -TotpExport, -ImportIdentity или с -Profile (переложить личность в папку)' }
+if ($NoSecrets -and $Password) { Fail '-Password и -NoSecrets — по одному' }
+if (($NoBrowserProfile -or $RemoveAfter) -and !$ExportIdentity) { Fail '-NoBrowserProfile и -RemoveAfter — только с -ExportIdentity' }
+if ($NoSecrets -and !$transferMode) { Fail '-NoSecrets — только с -ExportIdentity и -ImportIdentity' }
 if ($folderScoped -and $Profile -and $PSBoundParameters.ContainsKey('Folder')) { Fail '-Profile и -Folder — по одному: личность или папка' }
 if (($ShowPasswords -or $Export) -and !$Passwords) { Fail '-ShowPasswords и -Export — только с -Passwords' }
 if ($Account -and !$AddTotp) { Fail '-Account — только с -AddTotp' }
 $loginEdit = $AddLogin -or $SetLogin -or $RemoveLogin
-if (($PSBoundParameters.ContainsKey('Login') -or $Password -or $RandomPassword) -and -not ($AddLogin -or $SetLogin)) { Fail '-Login, -Password и -RandomPassword — только с -AddLogin и -SetLogin' }
+if (($PSBoundParameters.ContainsKey('Login') -or $RandomPassword) -and -not ($AddLogin -or $SetLogin)) { Fail '-Login и -RandomPassword — только с -AddLogin и -SetLogin' }
+if ($Password -and -not ($AddLogin -or $SetLogin -or $transferMode)) { Fail '-Password — только с -AddLogin, -SetLogin, -ExportIdentity и -ImportIdentity' }
 if ($Site -and !$SetLogin) { Fail '-Site — только с -SetLogin (новый адрес сайта записи)' }
 if ($Password -and $RandomPassword) { Fail '-Password и -RandomPassword — по одному' }
 if (($PSBoundParameters.ContainsKey('Hours')) -and !$TotpCodes) { Fail '-Hours — только с -TotpCodes' }
-if ($Out -and !$TotpQr -and !$TotpCodes) { Fail '-Out — только с -TotpQr и -TotpCodes' }
+if ($Out -and !$TotpQr -and !$TotpCodes -and !$ExportIdentity) { Fail '-Out — только с -TotpQr, -TotpCodes и -ExportIdentity' }
 if ($NewFolder -and $RemoveFolder) { Fail '-NewFolder и -RemoveFolder — по одному' }
 if ($Count -and !$New -and !$ProxyLines) { Fail '-Count — только с -New (пакет) и -ProxyLines' }
 if ($NoBrowserCheck -and !$New) { Fail '-NoBrowserCheck — только с -New' }
@@ -926,7 +945,7 @@ if ($Profile -and !(Test-ProfileName $Profile)) { Fail "недопустимое
 if (($NewIp -or $Repin) -and ($List -or $Presets -or $Validate -or $New -or $Generate -or $Edit -or $Info -or $ProxyAccounts -or $DryRun)) {
     Fail '-NewIp и -Repin — только с -CheckProxy или при запуске личности'
 }
-$modeNames = 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'IpLog', 'Mark', 'AddResult', 'Results',
+$modeNames = 'ExportIdentity', 'ImportIdentity', 'List', 'Presets', 'Validate', 'ProxyAccounts', 'ProxyLines', 'IpLog', 'Mark', 'AddResult', 'Results',
     'Passwords', 'AddLogin', 'SetLogin', 'RemoveLogin', 'Totp', 'AddTotp', 'RemoveTotp', 'TotpQr', 'TotpCodes', 'TotpExport',
     'Tunnels', 'AddTunnel', 'RemoveTunnel', 'RenameTunnel', 'CheckTunnel', 'TunnelStart', 'TunnelStop', 'Subscription', 'CheckProxy', 'CheckBrowser', 'New', 'Generate', 'Edit', 'Info', 'Menu'
 $given = @($modeNames | Where-Object { $PSBoundParameters.ContainsKey($_) })
@@ -1307,6 +1326,72 @@ if ($CheckUpdate -or $Update) {
 if ($Backup) {
     try { $r = Backup-Identities $BackupPath } catch { Fail $_.Exception.Message }
     Write-Host ('Резервная копия: {0} ({1} файлов, {2:N0} КБ). Профили браузера в него не входят.' -f $r.Path, $r.Count, ($r.Size / 1KB)) -ForegroundColor Green
+    return
+}
+
+# Пароль экспорта: из -Password или с клавиатуры (ввод скрыт).
+function Read-TransferPasswordCli([string]$Prompt, [switch]$Twice) {
+    if ($Password) { return $Password }
+    if (-not [Environment]::UserInteractive -or [Console]::IsInputRedirected) { Fail 'укажите -Password <пароль> или -NoSecrets' }
+    $read = {
+        param($p)
+        $sec = Read-Host -AsSecureString $p
+        $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($sec)
+        try { [Runtime.InteropServices.Marshal]::PtrToStringBSTR($bstr) } finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+    }
+    $first = & $read $Prompt
+    if ($Twice) {
+        $bad = Test-TransferPassword $first
+        if ($bad) { Fail $bad }
+        if ((& $read 'повторите пароль') -cne $first) { Fail 'пароли не совпадают' }
+    }
+    return $first
+}
+
+if ($ExportIdentity) {
+    if (-not $Profile) { Fail 'укажите -Profile <имя>' }
+    $pass = if ($NoSecrets) { '' } else { Read-TransferPasswordCli 'пароль экспорта (для 2FA, учётной записи прокси и туннеля)' -Twice }
+    try {
+        $r = Export-IdentityPackage -Name $Profile -Path $Out -Password $pass -NoProfile:$NoBrowserProfile -RemoveAfter:$RemoveAfter -Progress { param($t) Write-Host "  $t" }
+    } catch { Fail $_.Exception.Message }
+    Write-Host ('Файл переноса: {0} ({1:N0} КБ)' -f $r.Path, ($r.Size / 1KB)) -ForegroundColor Green
+    Write-Host ('  профиль браузера: {0}' -f $(if ($r.Files) { '{0} файлов, {1:N1} МБ' -f $r.Files, ($r.ProfileSize / 1MB) } else { 'нет' }))
+    Write-Host ('  2FA: {0}; результатов: {1}; записей журнала IP: {2}' -f $r.Totp, $r.Results, $r.Journal)
+    if ($r.Account) { Write-Host "  учётная запись прокси: $($r.Account)" }
+    if ($r.Tunnel) { Write-Host "  туннель: $($r.Tunnel)" }
+    $r.Notes | ForEach-Object { Write-Host "  замечание: $_" -ForegroundColor Yellow }
+    if ($r.Removed) { Write-Host "Личность перемещена в удалённые: $($r.Removed)" }
+    return
+}
+
+if ($ImportIdentity) {
+    try { $pkg = Read-IdentityPackage $ImportIdentity } catch { Fail $_.Exception.Message }
+    $m = $pkg.Manifest
+    if ($DryRun) {
+        Write-Host "Личность: $($pkg.Name), экспорт $($m['exported']), движок $($m['engine'])"
+        Write-Host "Исходная машина: $($pkg.Machine)"
+        Write-Host "Эта машина:      $(Format-TransferMachine (Get-TransferMachineInfo))"
+        $c = $m['contents']
+        Write-Host ('Состав: профиль браузера {0}; 2FA {1}; результатов {2}; журнал IP {3}{4}{5}' -f
+            $(if ($c['profile']) { '{0} файлов, {1:N1} МБ' -f $c['profileFiles'], ([double]$c['profileSize'] / 1MB) } else { 'нет' }), $c['totp'], $c['results'], $c['journal'],
+            $(if ($c['account']) { "; учётная запись прокси $($c['account'])" }), $(if ($c['tunnel']) { "; туннель $($c['tunnel'])" }))
+        if ($pkg.Encrypted) { Write-Host 'Секреты зашифрованы паролем экспорта.' }
+        if ($pkg.EngineNote) { Write-Host "ОШИБКА: $($pkg.EngineNote)" -ForegroundColor Red }
+        $pkg.Notes | ForEach-Object { Write-Host "замечание: $_" -ForegroundColor Yellow }
+        return
+    }
+    $pass = if ($NoSecrets -or -not $pkg.Encrypted) { '' } else { Read-TransferPasswordCli 'пароль экспорта' }
+    $folderArg = if ($PSBoundParameters.ContainsKey('Folder')) { if ($Folder) { $Folder } else { '-' } } else { '' }
+    try {
+        $r = Import-IdentityPackage -Path $ImportIdentity -NewName $Profile -Password $pass -SkipSecrets:$NoSecrets -Folder $folderArg -Progress { param($t) Write-Host "  $t" }
+    } catch { Fail $_.Exception.Message }
+    Write-Host "Импортирована личность «$($r.Name)» (с $($r.From))" -ForegroundColor Green
+    Write-Host ('  профиль браузера: {0}' -f $(if ($r.ProfileRestored) { "$($r.Files) файлов" } else { 'нет' }))
+    Write-Host ('  2FA: {0}; результатов: {1}; записей журнала IP: {2}' -f $r.Totp, $r.Results, $r.Journal)
+    if ($r.Folder) { Write-Host "  папка: $($r.Folder)" }
+    if ($r.Account) { Write-Host "  учётная запись прокси: $($r.Account)" }
+    if ($r.Tunnel) { Write-Host "  туннель: $($r.Tunnel)" }
+    $r.Notes | ForEach-Object { Write-Host "  замечание: $_" -ForegroundColor Yellow }
     return
 }
 
